@@ -25,7 +25,6 @@ type runnerSettings struct {
 	filenameTemplate        string
 	albumFilenameTemplate   string
 	useSeparateAlbumFile    bool
-	applyFolderToSingle     bool
 	trackNumber             bool
 	useFirstArtistOnly      bool
 	useSingleGenre          bool
@@ -82,7 +81,6 @@ func (a *App) loadRunnerSettings() runnerSettings {
 		filenameTemplate:      settingsString(m, "filenameTemplate", "{title}"),
 		albumFilenameTemplate: settingsString(m, "albumFilenameTemplate", ""),
 		useSeparateAlbumFile:  settingsBool(m, "useSeparateAlbumFilename", false),
-		applyFolderToSingle:   settingsBool(m, "applyFolderToSingleTrack", false),
 		trackNumber:           settingsBool(m, "trackNumber", false),
 		useFirstArtistOnly:    settingsBool(m, "useFirstArtistOnly", false),
 		useSingleGenre:        settingsBool(m, "useSingleGenre", false),
@@ -260,7 +258,9 @@ func (a *App) backfillItemMetadata(item *backend.DownloadItem) {
 // resolveItemOutputDir computes the destination folder from settings + item.
 func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, displayArtist, displayAlbumArtist string) (outputDir string, trackForTemplate int) {
 	outputDir = rs.downloadPath
-	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != "" && (item.ApplyFolder || rs.applyFolderToSingle)
+	// Everything files into its template folder — nothing lands loose at the
+	// download root just because it was queued as a single.
+	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != ""
 	trackForTemplate = item.Position
 	if hasSubfolder && item.TrackNo > 0 {
 		trackForTemplate = item.TrackNo
@@ -365,7 +365,9 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	}
 
 	outputDir, trackForTemplate := resolveItemOutputDir(rs, &item, displayArtist, displayAlbumArtist)
-	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != "" && (item.ApplyFolder || rs.applyFolderToSingle)
+	// Everything files into its template folder — nothing lands loose at the
+	// download root just because it was queued as a single.
+	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != ""
 	filenameFormat := rs.filenameTemplate
 	if item.ApplyFolder && rs.useSeparateAlbumFile && strings.TrimSpace(rs.albumFilenameTemplate) != "" {
 		filenameFormat = rs.albumFilenameTemplate

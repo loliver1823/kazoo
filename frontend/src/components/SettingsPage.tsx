@@ -638,10 +638,6 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
               <Label htmlFor="separate-album-filename" className="text-sm cursor-pointer font-normal">Separate Filename</Label>
               <Switch id="separate-album-filename" checked={tempSettings.useSeparateAlbumFilename} onCheckedChange={(checked) => setTempSettings((prev) => ({ ...prev, useSeparateAlbumFilename: checked }))}/>
             </div>);
-            const folderSingleTrackToggle = (<div className="flex items-center gap-2">
-              <Label htmlFor="apply-folder-single-track" className="text-sm cursor-pointer font-normal">Single Track</Label>
-              <Switch id="apply-folder-single-track" checked={tempSettings.applyFolderToSingleTrack} onCheckedChange={(checked) => setTempSettings((prev) => ({ ...prev, applyFolderToSingleTrack: checked }))}/>
-            </div>);
             return (<div className="space-y-6">
               <FormatEditor tokens={TEMPLATE_VARIABLES} fields={[
                     ...(tempSettings.useSeparateAlbumFilename ? [
@@ -650,7 +646,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                     ] : [
                         { title: "Filename", titleAccessory: separateToggle, value: tempSettings.filenameTemplate, defaultValue: DEFAULT_SETTINGS.filenameTemplate, suffix: ".flac", placeholder: "{track}. {artist} - {title}", column: "left" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, filenameTemplate: next })) },
                     ]),
-                    { title: "Folder Structure", titleAccessory: folderSingleTrackToggle, value: tempSettings.folderTemplate, defaultValue: DEFAULT_SETTINGS.folderTemplate, suffix: "/", placeholder: "{album_artist}/{album}", column: "right" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, folderTemplate: next })) },
+                    { title: "Folder Structure", value: tempSettings.folderTemplate, defaultValue: DEFAULT_SETTINGS.folderTemplate, suffix: "/", placeholder: "{album_artist}/{album}", column: "right" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, folderTemplate: next })) },
                 ]}/>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 lg:gap-8 items-start border-t pt-6">

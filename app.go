@@ -3165,6 +3165,8 @@ func (a *App) CreateM3U8File(m3u8Name string, outputDir string, filePaths []stri
 		return nil
 	}
 
+	// Playlists get their own subfolder — nothing loose at the library root.
+	outputDir = filepath.Join(outputDir, "Playlists")
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return err
 	}
@@ -3214,6 +3216,9 @@ func (a *App) CreateLogFile(fileName string, outputDir string, logs []string) er
 		return nil
 	}
 
+	// Failure reports get their own subfolder — nothing loose at the
+	// library root.
+	outputDir = filepath.Join(outputDir, "Logs")
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return err
 	}

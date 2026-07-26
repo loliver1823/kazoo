@@ -55,8 +55,9 @@ type DownloadItem struct {
 	Position    int    `json:"position,omitempty"`
 	// Service pin: "" = follow settings; "qobuz" = Qobuz-direct search result.
 	Service string `json:"service,omitempty"`
-	// ApplyFolder: render the folder template for this item (batch downloads
-	// always do; singles follow the applyFolderToSingleTrack setting).
+	// ApplyFolder: this item is part of an album/playlist batch. Folder
+	// filing no longer depends on it (a set folder template always applies);
+	// it still selects the album filename template for batch tracks.
 	ApplyFolder bool `json:"apply_folder,omitempty"`
 }
 

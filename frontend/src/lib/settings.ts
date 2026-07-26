@@ -31,7 +31,6 @@ export interface Settings {
     customFonts: CustomFontOption[];
     folderPreset: FolderPreset;
     folderTemplate: string;
-    applyFolderToSingleTrack: boolean;
     filenamePreset: FilenamePreset;
     filenameTemplate: string;
     albumFilenameTemplate: string;
@@ -199,7 +198,6 @@ export const DEFAULT_SETTINGS: Settings = {
     customFonts: [],
     folderPreset: "none",
     folderTemplate: "{album_artist}/{album}",
-    applyFolderToSingleTrack: false,
     filenamePreset: "title-artist",
     filenameTemplate: "{artist} - {title}",
     albumFilenameTemplate: "{track}. {title}",

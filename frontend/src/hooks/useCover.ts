@@ -47,7 +47,7 @@ export function useCover() {
             if (settings.createPlaylistFolder && playlistName && !useAlbumSubfolder && !isAlbum) {
                 outputDir = joinPath(os, outputDir, sanitizePath(playlistName.replace(/\//g, " "), os));
             }
-            if (settings.folderTemplate && (isAlbum || settings.applyFolderToSingleTrack)) {
+            if (settings.folderTemplate) {
                 const folderPath = parseTemplate(settings.folderTemplate, templateData);
                 if (folderPath) {
                     const parts = folderPath.split("/").filter((p: string) => p.trim());
@@ -152,7 +152,7 @@ export function useCover() {
                 if (settings.createPlaylistFolder && playlistName && !useAlbumSubfolder && !isAlbum) {
                     outputDir = joinPath(os, outputDir, sanitizePath(playlistName.replace(/\//g, " "), os));
                 }
-                if (settings.folderTemplate && (isAlbum || settings.applyFolderToSingleTrack)) {
+                if (settings.folderTemplate) {
                     const folderPath = parseTemplate(settings.folderTemplate, templateData);
                     if (folderPath) {
                         const parts = folderPath.split("/").filter((p: string) => p.trim());
