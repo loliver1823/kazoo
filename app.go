@@ -505,11 +505,22 @@ func (a *App) GetEditableMetadata(path string) (backend.TrackMeta, error) {
 }
 
 func (a *App) WriteTrackMetadata(m backend.TrackMeta) error {
-	return backend.WriteTrackMetadata(m)
+	err := backend.WriteTrackMetadata(m)
+	if err == nil {
+		// Edits that change album identity move the file to its new
+		// template folder right away — organizing is automatic, not a
+		// separate chore. No-op when nothing needs to move.
+		a.organizeTrackIDs(backend.TrackIDsForPaths([]string{m.Path}))
+	}
+	return err
 }
 
 func (a *App) WriteBulkTrackMetadata(trackIDs []int64, m backend.BulkMeta) (int, error) {
-	return backend.WriteBulkTrackMetadata(trackIDs, m)
+	n, err := backend.WriteBulkTrackMetadata(trackIDs, m)
+	if err == nil && n > 0 {
+		a.organizeTrackIDs(trackIDs)
+	}
+	return n, err
 }
 
 func (a *App) GetCommonMetadata(trackIDs []int64) (backend.CommonMeta, error) {
@@ -521,7 +532,18 @@ func (a *App) GetArtistMeta(name string) (backend.ArtistMeta, error) {
 }
 
 func (a *App) WriteArtistMetadata(oldName, newName, genre string, fields []string) (int, error) {
-	return backend.WriteArtistMetadata(oldName, newName, genre, fields)
+	n, err := backend.WriteArtistMetadata(oldName, newName, genre, fields)
+	if err == nil && n > 0 {
+		// Renaming an artist re-homes their files under the new folder name.
+		name := newName
+		if strings.TrimSpace(name) == "" {
+			name = oldName
+		}
+		if ids, idErr := backend.TrackIDsForArtists([]string{name}); idErr == nil {
+			a.organizeTrackIDs(ids)
+		}
+	}
+	return n, err
 }
 
 func (a *App) GetArtistImage(name string) (string, error) {
@@ -844,6 +866,8 @@ func (a *App) DeleteAlbumRefs(albumID string) error {
 func (a *App) RefreshTrackMetadata(ids []int64) (int, error) {
 	n, err := backend.RefreshTracks(ids)
 	if err == nil && n > 0 {
+		// Re-read tags may have changed album identity — re-file to match.
+		a.organizeTrackIDs(ids)
 		a.emit("library:changed", map[string]any{"kind": "refresh"})
 	}
 	return n, err

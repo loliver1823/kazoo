@@ -1410,10 +1410,43 @@ type OrganizeTrackRow struct {
 
 // TracksForOrganize returns every track's location + album identity.
 func TracksForOrganize() ([]OrganizeTrackRow, error) {
+	return organizeRowsQuery("SELECT id, path, album, album_artist, year FROM tracks")
+}
+
+// TracksForOrganizeByIDs is TracksForOrganize for a specific set of tracks —
+// used to re-file just what an edit touched.
+func TracksForOrganizeByIDs(ids []int64) ([]OrganizeTrackRow, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return organizeRowsQuery("SELECT id, path, album, album_artist, year FROM tracks WHERE id IN ("+inPlaceholders(len(ids))+")", args...)
+}
+
+// TrackIDsForPaths maps file paths back to library row ids (case-insensitive,
+// matching the filesystem).
+func TrackIDsForPaths(paths []string) []int64 {
+	out := []int64{}
+	if libDB == nil {
+		return out
+	}
+	for _, p := range paths {
+		var id int64
+		if libDB.QueryRow("SELECT id FROM tracks WHERE path=? COLLATE NOCASE", p).Scan(&id) == nil && id > 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func organizeRowsQuery(q string, args ...any) ([]OrganizeTrackRow, error) {
 	if libDB == nil {
 		return nil, fmt.Errorf("library not initialized")
 	}
-	rows, err := libDB.Query("SELECT id, path, album, album_artist, year FROM tracks")
+	rows, err := libDB.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}

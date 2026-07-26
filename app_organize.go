@@ -44,6 +44,26 @@ func libraryRootFor(roots []string, path string) string {
 // ride along, album art follows when a folder empties, and emptied folders
 // are removed.
 func (a *App) OrganizeLibraryFolders() (OrganizeResult, error) {
+	tracks, err := backend.TracksForOrganize()
+	if err != nil {
+		return OrganizeResult{}, err
+	}
+	return a.organizeRows(tracks)
+}
+
+// organizeTrackIDs re-files just the given tracks — the auto-trigger after
+// metadata edits, so a renamed album's files follow it immediately.
+func (a *App) organizeTrackIDs(ids []int64) {
+	rows, err := backend.TracksForOrganizeByIDs(ids)
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	if _, err := a.organizeRows(rows); err != nil {
+		backend.Dbgf("auto-organize failed: %v\n", err)
+	}
+}
+
+func (a *App) organizeRows(tracks []backend.OrganizeTrackRow) (OrganizeResult, error) {
 	res := OrganizeResult{}
 	rs := a.loadRunnerSettings()
 	if strings.TrimSpace(rs.folderTemplate) == "" {
@@ -56,10 +76,6 @@ func (a *App) OrganizeLibraryFolders() (OrganizeResult, error) {
 	roots := make([]string, 0, len(rootList))
 	for _, f := range rootList {
 		roots = append(roots, f.Path)
-	}
-	tracks, err := backend.TracksForOrganize()
-	if err != nil {
-		return res, err
 	}
 
 	// old album dir -> the dir its tracks moved to (for art carry + cleanup).

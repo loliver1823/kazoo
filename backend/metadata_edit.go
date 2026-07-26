@@ -422,6 +422,9 @@ func ReindexFile(path string) error {
 		return nil
 	}
 	if _, err := libDB.Exec(trackUpsertSQL, vals...); err != nil {
+		// Callers mostly ignore this; without a trace a schema/columns
+		// mismatch would silently leave every edited row stale.
+		Dbgf("reindex failed for %s: %v\n", path, err)
 		return err
 	}
 	np := norm.NFC.String(path)
@@ -456,12 +459,16 @@ func readTrackRow(path string) ([]any, []TrackArtist, bool) {
 	}
 	album := tagFirst(tags, taglib.Album)
 	codec := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+	// Must match trackUpsertSQL's column list exactly — a short list makes
+	// every reindex fail silently and the row goes stale.
 	vals := []any{
 		np, title, display, albumArtist, album, albumKey(albumArtist, album),
 		tagFirst(tags, taglib.Genre), parseYear(tagFirst(tags, taglib.Date)),
 		parseIntPrefix(tagFirst(tags, taglib.TrackNumber)), parseIntPrefix(tagFirst(tags, taglib.DiscNumber)),
 		int(props.Length.Seconds()), int(props.Bitrate), int(props.SampleRate),
-		codec, st.Size(), releaseBucket(tags), time.Now().Unix(), st.ModTime().Unix(),
+		codec, st.Size(), releaseBucket(tags),
+		strings.ToUpper(strings.TrimSpace(tagFirst(tags, taglib.ISRC))),
+		parseTrackTotal(tags), time.Now().Unix(), st.ModTime().Unix(),
 	}
 	return vals, arts, true
 }
