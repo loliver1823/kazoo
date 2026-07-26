@@ -512,11 +512,20 @@ func RepairLibraryGenres(ctx context.Context, mode string, useSingleGenre bool, 
 		// an artist's genres are broader than a track's, so adopting them
 		// over a specific value that merely looks odd is a downgrade.
 		if fresh == "" && row.Issue != GenreIssueOutlier {
-			name := strings.TrimSpace(row.Artist)
-			if name == "" {
-				name = strings.TrimSpace(row.AlbumArtist)
+			// Track artist first, album artist second. Not a nicety: only ";"
+			// splits an artist field — a comma is part of the name, or
+			// "Chunk! No, Captain Chunk!" becomes two artists — so a track
+			// imported with comma-separated credits arrives as one
+			// unsearchable string ("Bring Me the Horizon, JJ Peters"). The
+			// album artist is the clean handle in exactly that case.
+			for _, name := range []string{row.Artist, row.AlbumArtist} {
+				if strings.TrimSpace(name) == "" {
+					continue
+				}
+				if fresh = strings.TrimSpace(ArtistGenresByName(name, useSingleGenre)); fresh != "" {
+					break
+				}
 			}
-			fresh = strings.TrimSpace(ArtistGenresByName(name, useSingleGenre))
 		}
 		if fresh == "" && row.Issue == GenreIssueNotGenre {
 			// Nothing from MusicBrainz, but dropping a value that is not a
