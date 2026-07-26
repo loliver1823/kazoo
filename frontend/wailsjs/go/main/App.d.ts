@@ -233,6 +233,8 @@ export function MarkDownloadItemFailed(arg1:string,arg2:string):Promise<void>;
 
 export function MatchSpotifyPlaylist(arg1:string):Promise<backend.PlaylistMatchResult>;
 
+export function MaterializeAlbumRef(arg1:string,arg2:number):Promise<string>;
+
 export function OpenConfigFolder():Promise<void>;
 
 export function OpenFolder(arg1:string):Promise<void>;

@@ -338,6 +338,34 @@ func (a *App) EnqueueDownload(item backend.DownloadItem) string {
 	return backend.AddToQueueEx(item)
 }
 
+// MaterializeAlbumRef turns a linked (borrowed) album track into a real
+// file: the recording is already on disk under another album, so it's
+// copied into this album's folder and retagged — nothing is re-downloaded.
+func (a *App) MaterializeAlbumRef(albumID string, trackID int64) (string, error) {
+	rs := a.loadRunnerSettings()
+	ref, err := backend.GetAlbumRef(albumID, trackID)
+	if err != nil {
+		return "", err
+	}
+	// Fallback folder for albums with no real files yet — derived exactly
+	// like the queue runner would for a download into this album.
+	releaseDate := ""
+	if ref.Year > 0 {
+		releaseDate = fmt.Sprintf("%d", ref.Year)
+	}
+	item := backend.DownloadItem{
+		AlbumName: ref.Album, AlbumArtist: ref.AlbumArtist,
+		ReleaseDate: releaseDate, TrackNo: ref.TrackNo, ApplyFolder: true,
+	}
+	fallbackDir, _ := resolveItemOutputDir(rs, &item, ref.AlbumArtist, ref.AlbumArtist)
+	path, err := backend.MaterializeAlbumRef(albumID, trackID, fallbackDir, rs.downloadPath, rs.filenameTemplate, rs.trackNumber)
+	if err != nil {
+		return "", err
+	}
+	a.emit("library:changed", map[string]any{"kind": "albumref"})
+	return path, nil
+}
+
 // ---- Auto-update ------------------------------------------------------------
 
 func (a *App) GetAppVersion() string {

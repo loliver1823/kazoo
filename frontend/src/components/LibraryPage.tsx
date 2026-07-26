@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import {
     Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from "@/components/ui/dialog";
-import { FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Check, Link2, Sparkles, Download } from "lucide-react";
+import { FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Check, Link2, Sparkles, Download, Copy } from "lucide-react";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent } from "@/components/ui/context-menu";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -18,7 +18,7 @@ import {
     GetArtistArtCandidates, GetAlbumArtCandidates, GetArtistSpotifyPlaylists,
     WriteBulkTrackMetadata, TrackIDsForAlbums, TrackIDsForArtists, GetImageInfo, EmbedCoverFromSource, SelectFile, GetPlaylists,
     GetPlaylistTracks, CreatePlaylist, RenamePlaylist, DeletePlaylist, AddTracksToPlaylist, RemoveTrackFromPlaylist, SelectFolder,
-    FindLibraryAlbum, GetArtistNewReleases, DeleteLibraryTracks, GetTrackDetails, RefreshTrackMetadata, OpenFolder, DeleteAlbumRefs,
+    FindLibraryAlbum, GetArtistNewReleases, DeleteLibraryTracks, GetTrackDetails, RefreshTrackMetadata, OpenFolder, DeleteAlbumRefs, MaterializeAlbumRef,
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
 } from "../../wailsjs/go/main/App";
 import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
@@ -492,6 +492,13 @@ export function LibraryPage() {
             case "refresh":
                 RefreshTrackMetadata([Number(t.id)])
                     .then(() => { toast.success("Metadata refreshed"); load(); loadStats(); })
+                    .catch((e) => toast.error(`${e}`));
+                break;
+            case "materialize":
+                // Linked (borrowed) track → real copy in this album's folder.
+                if (route.kind !== "album") break;
+                MaterializeAlbumRef(route.album.id, Number(t.id))
+                    .then(() => { toast.success("Copied into this album's folder"); load(); loadStats(); })
                     .catch((e) => toast.error(`${e}`));
                 break;
         }
@@ -1694,6 +1701,7 @@ function SongList({ tracks, numbered, onAction, onPlay, playlists, playlistId, s
             <ContextMenuContent className="w-52">
                 <ContextMenuItem onSelect={() => onPlay(i)}><Play className="h-4 w-4 mr-2" /> Play</ContextMenuItem>
                 <ContextMenuItem onSelect={() => onAction("queue", t)}><ListEnd className="h-4 w-4 mr-2" /> Add to queue</ContextMenuItem>
+                {(t as any).borrowed && <ContextMenuItem onSelect={() => onAction("materialize", t)} title="The file lives in another album's folder — make this album a real copy (no re-download)"><Copy className="h-4 w-4 mr-2" /> Copy into this album</ContextMenuItem>}
                 <ContextMenuSeparator />
                 <ContextMenuItem onSelect={() => onAction("metadata", t)}><Pencil className="h-4 w-4 mr-2" /> Metadata</ContextMenuItem>
                 <ContextMenuSub>

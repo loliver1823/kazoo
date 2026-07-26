@@ -332,9 +332,9 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 				isrc = backend.ResolveTrackISRC(item.SpotifyID)
 			}
 			if t := backend.FindTrackByISRC(isrc); t != nil {
-				if t.AlbumID != item.AlbumID {
-					backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
-				}
+				// Keyed by the library album key inside; no-ops when the
+				// recording already belongs to this album.
+				backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
 				note := "Same recording already in library"
 				if t.Album != "" {
 					note = "Same recording already in library on “" + t.Album + "” — linked to this album"

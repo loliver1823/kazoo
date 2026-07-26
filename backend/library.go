@@ -239,6 +239,7 @@ func InitLibraryDB() error {
 	}
 	backfillFolders(db)
 	libDB = db
+	rekeyAlbumRefs()
 	return nil
 }
 
@@ -622,15 +623,19 @@ func releaseBucket(tags map[string][]string) string {
 	}
 }
 
+// albumKey identifies an album by (album artist, album), folded via
+// normalizeMatch so Unicode punctuation variants (blink‐182 vs blink-182,
+// curly vs straight apostrophes) land on one album entry no matter which
+// source tagged the files.
 func albumKey(albumArtist, album string) string {
-	if album == "" {
+	if strings.TrimSpace(album) == "" {
 		return ""
 	}
 	a := albumArtist
-	if a == "" {
+	if strings.TrimSpace(a) == "" {
 		a = "various"
 	}
-	return normKey(a) + "\x00" + normKey(album)
+	return normalizeMatch(a) + "\x00" + normalizeMatch(album)
 }
 
 // ScanLibraryFolder walks root, reads tags+properties for each audio file, and
@@ -1269,13 +1274,27 @@ func FindTrackByISRC(isrc string) *LibraryTrack {
 }
 
 // AddAlbumRef links an existing library track into another album's view —
-// the virtual membership behind cross-album dedup.
+// the virtual membership behind cross-album dedup. Refs are keyed by the
+// library's own album key (not the store's album id) so they merge with the
+// album's real entry in the grid and track list even when the album is only
+// partly virtual. No-op when the track already belongs to that album.
 func AddAlbumRef(albumID, album, albumArtist, releaseDate string, trackNo, discNo int, trackID int64) {
-	if libDB == nil || strings.TrimSpace(albumID) == "" || trackID <= 0 {
+	if libDB == nil || trackID <= 0 {
+		return
+	}
+	key := albumKey(albumArtist, album)
+	if key == "" {
+		key = strings.TrimSpace(albumID)
+	}
+	if key == "" {
+		return
+	}
+	var own string
+	if libDB.QueryRow("SELECT album_id FROM tracks WHERE id=?", trackID).Scan(&own) == nil && own == key {
 		return
 	}
 	libDB.Exec(`INSERT OR REPLACE INTO album_refs(album_id, album, album_artist, year, track_no, disc_no, track_id)
-		VALUES(?,?,?,?,?,?,?)`, albumID, album, albumArtist, parseYear(releaseDate), trackNo, discNo, trackID)
+		VALUES(?,?,?,?,?,?,?)`, key, album, albumArtist, parseYear(releaseDate), trackNo, discNo, trackID)
 }
 
 // DeleteAlbumRefs removes an album's virtual memberships (used when the
@@ -1287,6 +1306,37 @@ func DeleteAlbumRefs(albumID string) error {
 	}
 	_, err := libDB.Exec("DELETE FROM album_refs WHERE album_id=?", albumID)
 	return err
+}
+
+// DeleteAlbumRef drops a single virtual membership (album, track) pair.
+func DeleteAlbumRef(albumID string, trackID int64) {
+	if libDB != nil {
+		libDB.Exec("DELETE FROM album_refs WHERE album_id=? AND track_id=?", albumID, trackID)
+	}
+}
+
+// rekeyAlbumRefs migrates refs stored under the store's album id (v1.2.9 —
+// v1.2.12) to the library album key, so old virtual memberships merge with
+// real album entries like new ones do.
+func rekeyAlbumRefs() {
+	rows, err := libDB.Query("SELECT DISTINCT album_id, album, album_artist FROM album_refs")
+	if err != nil {
+		return
+	}
+	type rk struct{ old, new string }
+	todo := []rk{}
+	for rows.Next() {
+		var id, al, aa string
+		if rows.Scan(&id, &al, &aa) == nil {
+			if key := albumKey(aa, al); key != "" && key != id {
+				todo = append(todo, rk{id, key})
+			}
+		}
+	}
+	rows.Close()
+	for _, r := range todo {
+		libDB.Exec("UPDATE OR REPLACE album_refs SET album_id=? WHERE album_id=?", r.new, r.old)
+	}
 }
 
 func GetAlbumTracks(albumID string) ([]LibraryTrack, error) {
@@ -1421,7 +1471,8 @@ type LibraryFolder struct {
 // roleSchemaVersion bumps whenever artist-role derivation changes (e.g. the
 // first-artist-is-primary rule). A mismatch forces one full tag re-read so
 // existing rows pick up the new rules; unchanged files are skipped otherwise.
-const roleSchemaVersion = 6
+// v7: album keys fold Unicode punctuation (albumKey via normalizeMatch).
+const roleSchemaVersion = 7
 
 func RescanAllFolders(onProgress func(done, total int, current string)) (ScanResult, error) {
 	var agg ScanResult

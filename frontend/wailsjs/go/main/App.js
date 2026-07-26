@@ -462,6 +462,10 @@ export function MatchSpotifyPlaylist(arg1) {
   return window['go']['main']['App']['MatchSpotifyPlaylist'](arg1);
 }
 
+export function MaterializeAlbumRef(arg1, arg2) {
+  return window['go']['main']['App']['MaterializeAlbumRef'](arg1, arg2);
+}
+
 export function OpenConfigFolder() {
   return window['go']['main']['App']['OpenConfigFolder']();
 }
