@@ -16,16 +16,20 @@ import (
 
 type AmazonDownloader struct {
 	client    *http.Client
-	regions   []string
 	SourceURL string
 }
 
+// Downloads always request the US territory. A dead `regions` field here
+// once suggested territory switching was implemented; it never was, and
+// measurement says it wouldn't help: the same ASIN refused in US, GB and DE
+// alike, the non-US answers naming the real cause outright ("Cached Amazon
+// Music session is expired or revoked"). The provider's credentials, not
+// our territory, decide this.
 func NewAmazonDownloader() *AmazonDownloader {
 	return &AmazonDownloader{
 		client: &http.Client{
 			Timeout: 120 * time.Second,
 		},
-		regions: []string{"us", "eu"},
 	}
 }
 
