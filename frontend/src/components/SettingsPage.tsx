@@ -646,7 +646,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                     ] : [
                         { title: "Filename", titleAccessory: separateToggle, value: tempSettings.filenameTemplate, defaultValue: DEFAULT_SETTINGS.filenameTemplate, suffix: ".flac", placeholder: "{track}. {artist} - {title}", column: "left" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, filenameTemplate: next })) },
                     ]),
-                    { title: "Folder Structure", value: tempSettings.folderTemplate, defaultValue: DEFAULT_SETTINGS.folderTemplate, suffix: "/", placeholder: "{album_artist}/{album}", column: "right" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, folderTemplate: next })) },
+                    { title: "Folder Structure", value: tempSettings.folderTemplate, defaultValue: DEFAULT_SETTINGS.folderTemplate, suffix: "/", placeholder: "{album_artist}/[{year}] {album}", column: "right" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, folderTemplate: next })) },
                 ]}/>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 lg:gap-8 items-start border-t pt-6">

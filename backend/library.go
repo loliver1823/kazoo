@@ -240,7 +240,52 @@ func InitLibraryDB() error {
 	backfillFolders(db)
 	libDB = db
 	rekeyAlbumRefs()
+	// Windows filesystems are case-insensitive but UNIQUE(path) wasn't:
+	// tag-cased vs disk-cased spellings of one file could become two rows.
+	// Merge any such phantoms, then enforce uniqueness case-insensitively.
+	dedupeCaseVariantPaths()
+	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_path_nocase ON tracks(path COLLATE NOCASE)")
 	return nil
+}
+
+// dedupeCaseVariantPaths merges track rows whose paths differ only by case
+// (the same physical file on Windows). The kept row absorbs the best rating
+// / play stats and any playlist memberships.
+func dedupeCaseVariantPaths() {
+	rows, err := libDB.Query("SELECT id, path FROM tracks ORDER BY id")
+	if err != nil {
+		return
+	}
+	keep := map[string]int64{}
+	drop := map[int64]int64{} // dup id -> kept id
+	for rows.Next() {
+		var id int64
+		var p string
+		if rows.Scan(&id, &p) != nil {
+			continue
+		}
+		key := strings.ToLower(p)
+		if first, ok := keep[key]; ok {
+			drop[id] = first
+		} else {
+			keep[key] = id
+		}
+	}
+	rows.Close()
+	for dup, kept := range drop {
+		libDB.Exec(`UPDATE tracks SET
+			rating = MAX(rating, (SELECT rating FROM tracks WHERE id=?)),
+			play_count = MAX(play_count, (SELECT play_count FROM tracks WHERE id=?))
+			WHERE id=?`, dup, dup, kept)
+		libDB.Exec("UPDATE OR IGNORE playlist_tracks SET track_id=? WHERE track_id=?", kept, dup)
+		libDB.Exec("DELETE FROM playlist_tracks WHERE track_id=?", dup)
+		libDB.Exec("UPDATE OR REPLACE album_refs SET track_id=? WHERE track_id=?", kept, dup)
+		libDB.Exec("DELETE FROM track_artists WHERE track_id=?", dup)
+		libDB.Exec("DELETE FROM tracks WHERE id=?", dup)
+	}
+	if len(drop) > 0 {
+		Dbgf("merged %d case-variant duplicate track rows\n", len(drop))
+	}
 }
 
 // backfillFolders seeds library_folders for libraries scanned before folder
@@ -828,7 +873,8 @@ func ImportDownloadedFile(root, path string) {
 const trackUpsertSQL = `INSERT INTO tracks
 	(path,title,artist,album_artist,album,album_id,genre,year,track_no,disc_no,duration,bitrate,sample_rate,codec,size,release_type,isrc,total_tracks,date_added,mtime)
 	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-	ON CONFLICT(path) DO UPDATE SET
+	ON CONFLICT(path COLLATE NOCASE) DO UPDATE SET
+	  path=excluded.path,
 	  title=excluded.title, artist=excluded.artist, album_artist=excluded.album_artist,
 	  album=excluded.album, album_id=excluded.album_id, genre=excluded.genre, year=excluded.year,
 	  track_no=excluded.track_no, disc_no=excluded.disc_no, duration=excluded.duration,
@@ -1352,6 +1398,66 @@ func PurgeArtistArt(name string) {
 	}
 }
 
+// OrganizeTrackRow is the minimal slice of a track the folder organizer
+// needs to compute and apply its correct location.
+type OrganizeTrackRow struct {
+	ID          int64
+	Path        string
+	Album       string
+	AlbumArtist string
+	Year        int
+}
+
+// TracksForOrganize returns every track's location + album identity.
+func TracksForOrganize() ([]OrganizeTrackRow, error) {
+	if libDB == nil {
+		return nil, fmt.Errorf("library not initialized")
+	}
+	rows, err := libDB.Query("SELECT id, path, album, album_artist, year FROM tracks")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []OrganizeTrackRow{}
+	for rows.Next() {
+		var t OrganizeTrackRow
+		if rows.Scan(&t.ID, &t.Path, &t.Album, &t.AlbumArtist, &t.Year) == nil {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// UpdateTrackPath points an existing library row at a file's new location —
+// a move, not a delete+re-add, so ratings/play counts/date-added survive.
+func UpdateTrackPath(id int64, newPath string) {
+	if libDB != nil {
+		libDB.Exec("UPDATE tracks SET path=? WHERE id=?", newPath, id)
+	}
+}
+
+// FinishAlbumDirMove carries album-level art sidecars (cover.jpg etc.) from
+// an emptied album folder to its successor, then removes the leftover folder
+// (and its artist folder when that empties too).
+func FinishAlbumDirMove(oldDir, newDir string) {
+	for _, base := range []string{"cover", "folder", "front"} {
+		for _, ext := range []string{".jpg", ".jpeg", ".png"} {
+			src := filepath.Join(oldDir, base+ext)
+			if _, err := os.Stat(src); err != nil {
+				continue
+			}
+			dst := filepath.Join(newDir, base+ext)
+			if _, err := os.Stat(dst); err == nil {
+				continue // destination already has one
+			}
+			os.Rename(src, dst)
+		}
+	}
+	if removeDirIfDisposable(oldDir) {
+		removeDirIfDisposable(filepath.Dir(oldDir))
+	}
+}
+
 // rekeyAlbumRefs migrates refs stored under the store's album id (v1.2.9 —
 // v1.2.12) to the library album key, so old virtual memberships merge with
 // real album entries like new ones do.
@@ -1817,7 +1923,8 @@ func dirIsDisposable(dir string) bool {
 		ext := strings.ToLower(filepath.Ext(e.Name()))
 		switch ext {
 		case ".jpg", ".jpeg", ".png", ".webp", ".txt", ".lrc", ".nfo", ".m3u8", ".m3u",
-			".cue", ".log", ".accurip", ".sfv", ".md5", ".pdf":
+			".cue", ".log", ".accurip", ".sfv", ".md5", ".pdf",
+			".reapeaks", ".pkf", ".asd": // DAW waveform caches
 			// disposable sidecars
 		default:
 			return false

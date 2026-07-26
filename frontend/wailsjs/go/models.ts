@@ -2001,6 +2001,24 @@ export namespace main {
 	        this.disc_number = source["disc_number"];
 	    }
 	}
+	export class OrganizeResult {
+	    moved: number;
+	    skipped: number;
+	    deep: number;
+	    errors?: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new OrganizeResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.moved = source["moved"];
+	        this.skipped = source["skipped"];
+	        this.deep = source["deep"];
+	        this.errors = source["errors"];
+	    }
+	}
 	export class ResampleAudioRequest {
 	    input_files: string[];
 	    sample_rate: string;

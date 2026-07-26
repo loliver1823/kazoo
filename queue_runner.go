@@ -125,17 +125,24 @@ func categoryLabel(albumType string) string {
 // {album_artist} {title} {isrc} {track} {total_tracks} {total_discs} {year}
 // {date} {playlist}. Slashes inside values become spaces; each rendered
 // segment is sanitized for the filesystem.
+// reEmptyBrackets: leftovers when a token rendered empty — "[] Album" from
+// "[{year}] {album}" with no year.
+var reEmptyBrackets = regexp.MustCompile(`\[\s*\]|\(\s*\)|\{\s*\}`)
+
 func renderFolderTemplate(tpl string, values map[string]string) []string {
 	if strings.TrimSpace(tpl) == "" {
 		return nil
 	}
 	out := tpl
 	for k, v := range values {
+		// Fold Unicode punctuation so tag-spelling variants (blink‐182 vs
+		// blink-182) can't split one artist across look-alike folders.
+		v = backend.FoldPunctuation(v)
 		out = strings.ReplaceAll(out, "{"+k+"}", strings.ReplaceAll(v, "/", " "))
 	}
 	segs := []string{}
 	for _, part := range strings.Split(out, "/") {
-		part = strings.TrimSpace(part)
+		part = strings.TrimSpace(reEmptyBrackets.ReplaceAllString(part, ""))
 		if part == "" {
 			continue
 		}

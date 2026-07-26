@@ -197,7 +197,7 @@ export const DEFAULT_SETTINGS: Settings = {
     fontFamily: "google-sans",
     customFonts: [],
     folderPreset: "none",
-    folderTemplate: "{album_artist}/{album}",
+    folderTemplate: "{album_artist}/[{year}] {album}",
     filenamePreset: "title-artist",
     filenameTemplate: "{artist} - {title}",
     albumFilenameTemplate: "{track}. {title}",

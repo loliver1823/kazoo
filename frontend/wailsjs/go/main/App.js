@@ -478,6 +478,10 @@ export function OpenSpotifyPlaylist(arg1) {
   return window['go']['main']['App']['OpenSpotifyPlaylist'](arg1);
 }
 
+export function OrganizeLibraryFolders() {
+  return window['go']['main']['App']['OrganizeLibraryFolders']();
+}
+
 export function PreviewRenameFiles(arg1, arg2) {
   return window['go']['main']['App']['PreviewRenameFiles'](arg1, arg2);
 }
