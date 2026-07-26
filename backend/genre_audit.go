@@ -56,15 +56,16 @@ const (
 )
 
 type GenreAuditRow struct {
-	TrackID  int64  `json:"trackId"`
-	Path     string `json:"path"`
-	Title    string `json:"title"`
-	Artist   string `json:"artist"`
-	Album    string `json:"album"`
-	ISRC     string `json:"isrc"`
-	Current  string `json:"current"`
-	Proposed string `json:"proposed"`
-	Issue    string `json:"issue"`
+	TrackID     int64  `json:"trackId"`
+	Path        string `json:"path"`
+	Title       string `json:"title"`
+	Artist      string `json:"artist"`
+	AlbumArtist string `json:"albumArtist"`
+	Album       string `json:"album"`
+	ISRC        string `json:"isrc"`
+	Current     string `json:"current"`
+	Proposed    string `json:"proposed"`
+	Issue       string `json:"issue"`
 }
 
 type GenreAuditReport struct {
@@ -78,11 +79,12 @@ type GenreAuditReport struct {
 }
 
 type auditTrack struct {
-	id     int64
-	path   string
-	title  string
-	artist string
-	album  string
+	id          int64
+	path        string
+	title       string
+	artist      string
+	albumArtist string
+	album       string
 	// albumKey groups by the album identity the library uses, so two albums
 	// with the same title by different artists are not compared to each other.
 	albumKey string
@@ -358,7 +360,8 @@ func classifyGenres(tracks []auditTrack, vocab map[string]bool) []GenreAuditRow 
 	for _, t := range tracks {
 		row := GenreAuditRow{
 			TrackID: t.id, Path: t.path, Title: t.title,
-			Artist: t.artist, Album: t.album, ISRC: t.isrc, Current: t.genre,
+			Artist: t.artist, AlbumArtist: t.albumArtist,
+			Album: t.album, ISRC: t.isrc, Current: t.genre,
 		}
 		switch {
 		case strings.TrimSpace(t.genre) == "":
@@ -413,8 +416,8 @@ func loadAuditTracks() ([]auditTrack, error) {
 		return nil, fmt.Errorf("library not initialized")
 	}
 	rows, err := libDB.Query(`SELECT id, path, COALESCE(title,''), COALESCE(artist,''),
-		COALESCE(album,''), COALESCE(album_id,''), COALESCE(isrc,''), COALESCE(genre,'')
-		FROM tracks ORDER BY path`)
+		COALESCE(album_artist,''), COALESCE(album,''), COALESCE(album_id,''),
+		COALESCE(isrc,''), COALESCE(genre,'') FROM tracks ORDER BY path`)
 	if err != nil {
 		return nil, err
 	}
@@ -422,8 +425,8 @@ func loadAuditTracks() ([]auditTrack, error) {
 	var out []auditTrack
 	for rows.Next() {
 		var t auditTrack
-		if err := rows.Scan(&t.id, &t.path, &t.title, &t.artist, &t.album,
-			&t.albumKey, &t.isrc, &t.genre); err != nil {
+		if err := rows.Scan(&t.id, &t.path, &t.title, &t.artist, &t.albumArtist,
+			&t.album, &t.albumKey, &t.isrc, &t.genre); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -469,7 +472,8 @@ func RepairLibraryGenres(ctx context.Context, mode string, useSingleGenre bool, 
 		for _, t := range tracks {
 			work = append(work, GenreAuditRow{
 				TrackID: t.id, Path: t.path, Title: t.title,
-				Artist: t.artist, Album: t.album, ISRC: t.isrc,
+				Artist: t.artist, AlbumArtist: t.albumArtist,
+				Album: t.album, ISRC: t.isrc,
 				Current: t.genre, Issue: GenreModeAll,
 			})
 		}
@@ -500,6 +504,19 @@ func RepairLibraryGenres(ctx context.Context, mode string, useSingleGenre bool, 
 			if meta, err := FetchMusicBrainzMetadata(row.ISRC, row.Title, row.Artist, row.Album, useSingleGenre, true); err == nil {
 				fresh = strings.TrimSpace(meta.Genre)
 			}
+		}
+		// No ISRC at all, or nothing on the recording. A track that was
+		// imported rather than downloaded usually has no ISRC — 82% of the
+		// ones still wearing a streaming service's shelf label here — and
+		// for those the artist is the only handle left. Not for outliers:
+		// an artist's genres are broader than a track's, so adopting them
+		// over a specific value that merely looks odd is a downgrade.
+		if fresh == "" && row.Issue != GenreIssueOutlier {
+			name := strings.TrimSpace(row.Artist)
+			if name == "" {
+				name = strings.TrimSpace(row.AlbumArtist)
+			}
+			fresh = strings.TrimSpace(ArtistGenresByName(name, useSingleGenre))
 		}
 		if fresh == "" && row.Issue == GenreIssueNotGenre {
 			// Nothing from MusicBrainz, but dropping a value that is not a

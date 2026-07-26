@@ -522,6 +522,10 @@ export function ReadTextFile(arg1) {
   return window['go']['main']['App']['ReadTextFile'](arg1);
 }
 
+export function ReconcileLibraryGenres() {
+  return window['go']['main']['App']['ReconcileLibraryGenres']();
+}
+
 export function RefreshArtistMetadata(arg1) {
   return window['go']['main']['App']['RefreshArtistMetadata'](arg1);
 }

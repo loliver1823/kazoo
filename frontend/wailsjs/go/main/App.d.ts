@@ -263,6 +263,8 @@ export function ReadImageAsBase64(arg1:string):Promise<string>;
 
 export function ReadTextFile(arg1:string):Promise<string>;
 
+export function ReconcileLibraryGenres():Promise<number>;
+
 export function RefreshArtistMetadata(arg1:string):Promise<backend.EnrichResult>;
 
 export function RefreshTrackMetadata(arg1:Array<number>):Promise<number>;

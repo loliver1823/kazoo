@@ -238,43 +238,182 @@ func artistGenres(client *http.Client, artistID string) []mbTag {
 	if cached, ok := artistGenreCache.Load(artistID); ok {
 		return cached.([]mbTag)
 	}
-	tags := fetchMusicBrainzGenres(client,
+	tags, ok := fetchMusicBrainzGenres(client,
 		fmt.Sprintf("%s/artist/%s?fmt=json&inc=genres", musicBrainzAPIBase, url.PathEscape(artistID)))
-	artistGenreCache.Store(artistID, tags)
+	// Only a real answer is worth remembering. Caching a failed request as
+	// "this artist has no genres" would blank that artist for the rest of
+	// the run off one transient 503.
+	if ok {
+		artistGenreCache.Store(artistID, tags)
+	}
 	return tags
 }
 
-// fetchMusicBrainzGenres reads the "genres" list off any MusicBrainz entity,
-// highest count first. Best-effort: any failure means no genres, never a
-// wrong one.
-func fetchMusicBrainzGenres(client *http.Client, reqURL string) []mbTag {
-	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("User-Agent", fmt.Sprintf("Kazoo Music Manager/%s ( https://github.com/loliver1823 )", AppVersion))
-	req.Header.Set("Accept", "application/json")
-
-	waitForMusicBrainzRequestSlot()
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusServiceUnavailable {
-			noteMusicBrainzThrottle()
+// formatGenreTags renders MusicBrainz genres into the tag value: title case,
+// most-used first, capped at five so a heavily tagged record does not fill
+// the field. Shared so a repaired file is worded exactly like a fresh
+// download's — otherwise the same genre reads as two different ones in the
+// library's facet list.
+func formatGenreTags(tags []mbTag, useSingleGenre bool) string {
+	caser := cases.Title(language.English)
+	if useSingleGenre {
+		maxCount := -1
+		var bestTag string
+		for _, tag := range tags {
+			if tag.Count > maxCount {
+				maxCount = tag.Count
+				bestTag = tag.Name
+			}
 		}
+		if bestTag == "" {
+			return ""
+		}
+		return caser.String(bestTag)
+	}
+	genres := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		genres = append(genres, caser.String(tag.Name))
+	}
+	if len(genres) == 0 {
+		return ""
+	}
+	if len(genres) > 5 {
+		genres = genres[:5]
+	}
+	return strings.Join(genres, GetSeparator())
+}
+
+var artistIDByNameCache sync.Map // folded artist name -> mbid ("" when unknown)
+
+// ArtistGenresByName resolves an artist by name and returns their curated
+// genres. The recording path needs an ISRC, and a track that was imported
+// rather than downloaded usually has none — for those the artist is the only
+// handle there is, and an artist's curated genres beat a streaming service's
+// localised shelf label ("Musica alternativa e indie").
+//
+// The name must match what MusicBrainz came back with. A search always
+// returns its best guess, and accepting that unchecked is how one artist
+// ends up wearing another's genres.
+func ArtistGenresByName(name string, useSingleGenre bool) string {
+	client := &http.Client{Timeout: musicBrainzRequestTimeout}
+	return formatGenreTags(artistGenresByName(client, name), useSingleGenre)
+}
+
+func artistGenresByName(client *http.Client, name string) []mbTag {
+	// First credit is the primary artist, the rule the library uses
+	// everywhere else.
+	if i := strings.Index(name, ";"); i >= 0 {
+		name = name[:i]
+	}
+	folded := normalizeMatch(name)
+	if folded == "" {
 		return nil
 	}
-	var parsed struct {
-		Tags []mbTag `json:"genres"`
+	if cached, ok := artistIDByNameCache.Load(folded); ok {
+		return artistGenres(client, cached.(string))
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed) != nil {
+
+	id, ok := searchArtistID(client, name, folded)
+	if !ok {
+		// The search never answered. Leaving it uncached lets the next
+		// track by this artist try again instead of inheriting the failure.
 		return nil
 	}
-	sort.SliceStable(parsed.Tags, func(i, j int) bool { return parsed.Tags[i].Count > parsed.Tags[j].Count })
-	return parsed.Tags
+	artistIDByNameCache.Store(folded, id)
+	if id == "" {
+		return nil
+	}
+	return artistGenres(client, id)
+}
+
+// searchArtistID resolves a name to an MBID. The bool reports whether the
+// search answered at all; an empty id with ok=true means MusicBrainz
+// answered and nothing matched the name exactly.
+func searchArtistID(client *http.Client, name, folded string) (string, bool) {
+	reqURL := fmt.Sprintf("%s/artist?query=%s&fmt=json&limit=5", musicBrainzAPIBase,
+		url.QueryEscape(`artist:"`+strings.ReplaceAll(name, `"`, "")+`"`))
+	for attempt := 0; attempt < musicBrainzRequestRetries; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+		if err != nil {
+			return "", false
+		}
+		req.Header.Set("User-Agent", fmt.Sprintf("Kazoo Music Manager/%s ( https://github.com/loliver1823 )", AppVersion))
+		req.Header.Set("Accept", "application/json")
+
+		waitForMusicBrainzRequestSlot()
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			time.Sleep(musicBrainzRequestRetryWait)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				noteMusicBrainzThrottle()
+			}
+			resp.Body.Close()
+			time.Sleep(musicBrainzRequestRetryWait)
+			continue
+		}
+		var parsed struct {
+			Artists []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"artists"`
+		}
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed)
+		resp.Body.Close()
+		if decodeErr != nil {
+			return "", false
+		}
+		for _, a := range parsed.Artists {
+			if normalizeMatch(a.Name) == folded {
+				return a.ID, true
+			}
+		}
+		return "", true
+	}
+	return "", false
+}
+
+// fetchMusicBrainzGenres reads the "genres" list off any MusicBrainz entity,
+// highest count first. The bool separates "this entity has no genres" from
+// "the request did not work" — they are not the same, and callers that cache
+// must not remember a failure as an answer.
+func fetchMusicBrainzGenres(client *http.Client, reqURL string) ([]mbTag, bool) {
+	for attempt := 0; attempt < musicBrainzRequestRetries; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, false
+		}
+		req.Header.Set("User-Agent", fmt.Sprintf("Kazoo Music Manager/%s ( https://github.com/loliver1823 )", AppVersion))
+		req.Header.Set("Accept", "application/json")
+
+		waitForMusicBrainzRequestSlot()
+		resp, err := client.Do(req)
+		if err != nil {
+			time.Sleep(musicBrainzRequestRetryWait)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				noteMusicBrainzThrottle()
+			}
+			resp.Body.Close()
+			time.Sleep(musicBrainzRequestRetryWait)
+			continue
+		}
+		var parsed struct {
+			Tags []mbTag `json:"genres"`
+		}
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed)
+		resp.Body.Close()
+		if decodeErr != nil {
+			return nil, false
+		}
+		sort.SliceStable(parsed.Tags, func(i, j int) bool { return parsed.Tags[i].Count > parsed.Tags[j].Count })
+		return parsed.Tags, true
+	}
+	return nil, false
 }
 
 // matchingReleaseGroupID finds the release group for the album actually being
@@ -313,9 +452,11 @@ func releaseGroupTags(client *http.Client, releaseGroupID string) []mbTag {
 	// vocabulary, while tags are free folksonomy and carry things like
 	// "1-4 Wochen", "Offizielle Charts" and "English" — chart bookkeeping
 	// that is not a genre and should never reach a file.
-	tags := fetchMusicBrainzGenres(client,
+	tags, ok := fetchMusicBrainzGenres(client,
 		fmt.Sprintf("%s/release-group/%s?fmt=json&inc=genres", musicBrainzAPIBase, url.PathEscape(releaseGroupID)))
-	releaseGroupTagCache.Store(releaseGroupID, tags)
+	if ok {
+		releaseGroupTagCache.Store(releaseGroupID, tags)
+	}
 	return tags
 }
 
@@ -469,37 +610,7 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 		tags = artistGenres(client, primaryArtistID(recording))
 	}
 
-	var genres []string
-	caser := cases.Title(language.English)
-
-	if useSingleGenre {
-
-		maxCount := -1
-		var bestTag string
-
-		for _, tag := range tags {
-			if tag.Count > maxCount {
-				maxCount = tag.Count
-				bestTag = tag.Name
-			}
-		}
-
-		if bestTag != "" {
-			meta.Genre = caser.String(bestTag)
-		}
-	} else {
-		for _, tag := range tags {
-
-			genres = append(genres, caser.String(tag.Name))
-		}
-		if len(genres) > 0 {
-
-			if len(genres) > 5 {
-				genres = genres[:5]
-			}
-			meta.Genre = strings.Join(genres, GetSeparator())
-		}
-	}
+	meta.Genre = formatGenreTags(tags, useSingleGenre)
 
 	if meta.Genre == "" {
 		resultErr = fmt.Errorf("no genre tags found in MusicBrainz")

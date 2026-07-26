@@ -719,6 +719,7 @@ export namespace backend {
 	    path: string;
 	    title: string;
 	    artist: string;
+	    albumArtist: string;
 	    album: string;
 	    isrc: string;
 	    current: string;
@@ -735,6 +736,7 @@ export namespace backend {
 	        this.path = source["path"];
 	        this.title = source["title"];
 	        this.artist = source["artist"];
+	        this.albumArtist = source["albumArtist"];
 	        this.album = source["album"];
 	        this.isrc = source["isrc"];
 	        this.current = source["current"];

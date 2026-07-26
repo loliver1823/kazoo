@@ -804,6 +804,22 @@ func (a *App) AuditLibraryGenres() (backend.GenreAuditReport, error) {
 	return backend.AuditLibraryGenres()
 }
 
+// ReconcileLibraryGenres makes every copy of the same recording agree,
+// including copies on albums too small for the audit to judge.
+func (a *App) ReconcileLibraryGenres() (int, error) {
+	rs := a.loadRunnerSettings()
+	n, err := backend.ReconcileGenresByISRC(context.Background(), rs.useSingleGenre,
+		func(done, total int, note string) {
+			a.emit("library:genre-progress", map[string]any{
+				"done": done, "total": total, "current": note,
+			})
+		})
+	if n > 0 {
+		a.emit("library:changed", map[string]any{"kind": "genre"})
+	}
+	return n, err
+}
+
 // RepairLibraryGenres rewrites the genres the audit flags. mode "all"
 // re-derives every track instead, which costs one MusicBrainz request per
 // track and takes hours on a large library.
