@@ -617,18 +617,23 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	for _, svc := range order {
 		serviceURL := ""
 		switch svc {
-		case "tidal":
+		case "tidal", "amazon":
+			// A songlink URL saves a lookup, but its absence doesn't mean
+			// the source lacks the track — each downloader can resolve a
+			// Spotify ID itself (Amazon via its own ISRC search, which finds
+			// releases songlink doesn't map). Skipping on a missing URL made
+			// a source look exhausted when it was never asked.
 			ensureURLs()
-			if urls == nil || urls.TidalURL == "" {
-				continue
+			if urls != nil {
+				if svc == "tidal" {
+					serviceURL = urls.TidalURL
+				} else {
+					serviceURL = urls.AmazonURL
+				}
 			}
-			serviceURL = urls.TidalURL
-		case "amazon":
-			ensureURLs()
-			if urls == nil || urls.AmazonURL == "" {
-				continue
+			if serviceURL == "" && item.SpotifyID == "" {
+				continue // nothing to resolve from
 			}
-			serviceURL = urls.AmazonURL
 		}
 		tried++
 		resp := tryService(svc, serviceURL)

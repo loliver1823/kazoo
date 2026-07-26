@@ -50,7 +50,11 @@ func (q *QobuzDownloader) getQobuzCommunityDownloadURL(trackID int64, quality st
 		return "", err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("qobuz community API returned status %d", resp.StatusCode)
+		// The server explains itself in the body ("not available in this
+		// region", a quality complaint, …). Dropping it left a bare status
+		// code that says nothing about which side the problem is on.
+		return "", fmt.Errorf("qobuz community API returned status %d: %s",
+			resp.StatusCode, previewQobuzResponseBody(body, 200))
 	}
 
 	downloadURL := extractQobuzStreamingURL(body)

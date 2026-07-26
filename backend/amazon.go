@@ -103,7 +103,11 @@ func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality s
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("Amazon API returned status %d", resp.StatusCode)
+		// The body carries the actual reason (upstream auth failure, region
+		// restriction, …); a bare status code hides whose problem it is.
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("Amazon API returned status %d: %s",
+			resp.StatusCode, previewQobuzResponseBody(detail, 200))
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
