@@ -2911,6 +2911,10 @@ func normalizeExistingFileIdentifier(value string) string {
 	return strings.ToUpper(strings.TrimSpace(value))
 }
 
+// buildExistingFileLookupIndex answers "do I already have this track?" from
+// the library database rather than the filesystem. The DB already indexes
+// every path and ISRC, so the old walk re-derived identical data for every
+// queued item — ~900ms each here, and 12s when the folder is cloud-synced.
 func buildExistingFileLookupIndex(scanRoot string, mode string) existingFileLookupIndex {
 	index := existingFileLookupIndex{
 		byFilename: make(map[string]string),
@@ -2922,35 +2926,28 @@ func buildExistingFileLookupIndex(scanRoot string, mode string) existingFileLook
 		return index
 	}
 
-	_ = filepath.Walk(scanRoot, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() || !isAudioFileForExistenceCheck(path) {
-			return nil
+	for _, row := range backend.TracksForExistenceCheck(scanRoot) {
+		// Same guard the walk used: stubs aren't a real copy of the track.
+		if row.Size > 0 && row.Size <= 100*1024 {
+			continue
 		}
-		if info.Size() <= 100*1024 {
-			return nil
+		if !isAudioFileForExistenceCheck(row.Path) {
+			continue
 		}
-
-		if _, exists := index.byFilename[info.Name()]; !exists {
-			index.byFilename[info.Name()] = path
-		}
-
-		if mode == "filename" {
-			return nil
-		}
-
-		metadata, metadataErr := backend.ExtractFullMetadataFromFile(path)
-		if metadataErr != nil {
-			return nil
-		}
-
-		if normalizedISRC := normalizeExistingFileIdentifier(metadata.ISRC); normalizedISRC != "" {
-			if _, exists := index.byISRC[normalizedISRC]; !exists {
-				index.byISRC[normalizedISRC] = path
+		if base := filepath.Base(row.Path); base != "" {
+			if _, exists := index.byFilename[base]; !exists {
+				index.byFilename[base] = row.Path
 			}
 		}
-
-		return nil
-	})
+		if mode == "filename" {
+			continue
+		}
+		if normalizedISRC := normalizeExistingFileIdentifier(row.ISRC); normalizedISRC != "" {
+			if _, exists := index.byISRC[normalizedISRC]; !exists {
+				index.byISRC[normalizedISRC] = row.Path
+			}
+		}
+	}
 
 	return index
 }

@@ -1461,6 +1461,40 @@ func organizeRowsQuery(q string, args ...any) ([]OrganizeTrackRow, error) {
 	return out, nil
 }
 
+// ExistingFileRow is one indexed file, for "do I already have this?" checks.
+type ExistingFileRow struct {
+	Path string
+	ISRC string
+	Size int64
+}
+
+// TracksForExistenceCheck lists indexed tracks under root (all of them when
+// root is empty). The library database already knows every path and ISRC, so
+// existence checks read from it instead of walking the filesystem.
+func TracksForExistenceCheck(root string) []ExistingFileRow {
+	out := []ExistingFileRow{}
+	if libDB == nil {
+		return out
+	}
+	rows, err := libDB.Query("SELECT path, isrc, size FROM tracks")
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	prefix := strings.ToLower(strings.TrimRight(root, `\/`))
+	for rows.Next() {
+		var r ExistingFileRow
+		if rows.Scan(&r.Path, &r.ISRC, &r.Size) != nil {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(strings.ToLower(r.Path), prefix) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // UpdateTrackPath points an existing library row at a file's new location —
 // a move, not a delete+re-add, so ratings/play counts/date-added survive.
 func UpdateTrackPath(id int64, newPath string) {
