@@ -113,6 +113,7 @@ type MusicBrainzRecordingResponse struct {
 			Count int    `json:"count"`
 			Name  string `json:"name"`
 		} `json:"tags"`
+		Genres []mbTag `json:"genres"`
 	} `json:"recordings"`
 }
 
@@ -183,6 +184,50 @@ type mbTag = struct {
 
 var releaseGroupTagCache sync.Map // release-group id -> []mbTag
 
+// matchingReleaseGroupID finds the release group for the album actually being
+// downloaded. Without this the first listed release wins, which for a widely
+// compiled track is some unrelated chart compilation whose tags have nothing
+// to do with the record. Returns "" when nothing matches, so an uncertain
+// guess never supplies a genre.
+func matchingReleaseGroupID(releases []struct {
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	Status       string `json:"status"`
+	ReleaseGroup struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		PrimaryType string `json:"primary-type"`
+	} `json:"release-group"`
+	Date    string `json:"date"`
+	Country string `json:"country"`
+	Media   []struct {
+		Format string `json:"format"`
+	} `json:"media"`
+	LabelInfo []struct {
+		Label struct {
+			Name string `json:"name"`
+		} `json:"label"`
+	} `json:"label-info"`
+}, album string) string {
+	want := normalizeMatch(album)
+	if want == "" {
+		return ""
+	}
+	for _, rel := range releases {
+		if normalizeMatch(rel.ReleaseGroup.Title) == want || normalizeMatch(rel.Title) == want {
+			return rel.ReleaseGroup.ID
+		}
+	}
+	// Same record with an edition suffix ("… (Deluxe)") still counts.
+	for _, rel := range releases {
+		if t := normalizeMatch(rel.ReleaseGroup.Title); t != "" &&
+			(strings.HasPrefix(t, want) || strings.HasPrefix(want, t)) {
+			return rel.ReleaseGroup.ID
+		}
+	}
+	return ""
+}
+
 // releaseGroupTags fetches an album's tags once and reuses them for every
 // track on it, which is what keeps a downloaded album's genre uniform.
 // Best-effort: no tags simply means the recording's own tags are used.
@@ -190,7 +235,11 @@ func releaseGroupTags(client *http.Client, releaseGroupID string) []mbTag {
 	if cached, ok := releaseGroupTagCache.Load(releaseGroupID); ok {
 		return cached.([]mbTag)
 	}
-	reqURL := fmt.Sprintf("%s/release-group/%s?fmt=json&inc=tags", musicBrainzAPIBase, url.PathEscape(releaseGroupID))
+	// "genres", not "tags": MusicBrainz curates genres against a controlled
+	// vocabulary, while tags are free folksonomy and carry things like
+	// "1-4 Wochen", "Offizielle Charts" and "English" — chart bookkeeping
+	// that is not a genre and should never reach a file.
+	reqURL := fmt.Sprintf("%s/release-group/%s?fmt=json&inc=genres", musicBrainzAPIBase, url.PathEscape(releaseGroupID))
 	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil
@@ -207,7 +256,7 @@ func releaseGroupTags(client *http.Client, releaseGroupID string) []mbTag {
 		return nil
 	}
 	var parsed struct {
-		Tags []mbTag `json:"tags"`
+		Tags []mbTag `json:"genres"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed) != nil {
 		return nil
@@ -218,7 +267,7 @@ func releaseGroupTags(client *http.Client, releaseGroupID string) []mbTag {
 }
 
 func queryMusicBrainzRecordings(client *http.Client, query string) (*MusicBrainzRecordingResponse, error) {
-	reqURL := fmt.Sprintf("%s/recording?query=%s&fmt=json&inc=releases+artist-credits+tags+media+release-groups+labels", musicBrainzAPIBase, url.QueryEscape(query))
+	reqURL := fmt.Sprintf("%s/recording?query=%s&fmt=json&inc=releases+artist-credits+tags+genres+media+release-groups+labels", musicBrainzAPIBase, url.QueryEscape(query))
 
 	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -338,13 +387,19 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 	// recordings carry none at all. The release group is tagged far more
 	// consistently, so it decides the genre and the recording is the
 	// fallback. Cached per release group: one lookup per album, not per track.
-	tags := recording.Tags
-	if len(recording.Releases) > 0 {
-		if rg := recording.Releases[0].ReleaseGroup.ID; rg != "" {
-			if rgTags := releaseGroupTags(client, rg); len(rgTags) > 0 {
-				tags = rgTags
-			}
-		}
+	// Curated genres only, never free tags: the tag cloud carries chart
+	// bookkeeping ("1-4 Wochen", "Offizielle Charts", "English") that is not
+	// a genre. Album level first for consistency, then the recording's own.
+	// Pick the release that is actually the album being downloaded. A popular
+	// recording appears on dozens of releases and Releases[0] is arbitrary —
+	// it resolved to a German chart compilation here, whose tags ("1-4
+	// Wochen", "Offizielle Charts") then became the track's "genre".
+	var tags []mbTag
+	if rg := matchingReleaseGroupID(recording.Releases, album); rg != "" {
+		tags = releaseGroupTags(client, rg)
+	}
+	if len(tags) == 0 {
+		tags = recording.Genres
 	}
 
 	var genres []string

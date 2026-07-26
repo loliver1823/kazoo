@@ -379,10 +379,13 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		lastPhase = now
 	}
 
-	// Cross-album recording dedup: if this exact recording (same ISRC)
-	// already lives in the library under another album, link it into this
-	// album instead of downloading a second copy. Different versions
-	// (remix/live/re-record) carry different ISRCs and are never deduped.
+	// Cross-album recording dedup: if this exact recording (same ISRC) is
+	// already in the library, copy that file into this album and retag the
+	// copy rather than downloading it a second time. The download is what's
+	// expensive (rate limits, scheduled breaks) — the bytes are already on
+	// disk. Copying keeps every album folder self-contained, so the library
+	// reads correctly in other players too, not just in Kazoo. Different
+	// versions (remix/live/re-record) carry different ISRCs and never dedupe.
 	if item.AlbumID != "" {
 		isrc := strings.TrimSpace(item.ISRC)
 		if !strings.HasPrefix(strings.ToLower(isrc), "qobuz_") {
@@ -390,14 +393,23 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 				isrc = backend.ResolveTrackISRC(item.SpotifyID)
 			}
 			if t := backend.FindTrackByISRC(isrc); t != nil {
-				// Keyed by the library album key inside; no-ops when the
-				// recording already belongs to this album.
+				// Record the membership first: it carries this album's
+				// track/disc position, which the copy is retagged from.
 				backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
-				note := "Same recording already in library"
-				if t.Album != "" {
-					note = "Same recording already in library on “" + t.Album + "” — linked to this album"
+				from := t.Album
+				if from == "" {
+					from = "another album"
 				}
-				backend.SkipDownloadItemWithNote(item.ID, t.Path, note)
+				if path, err := a.MaterializeAlbumRef(backend.AlbumKeyFor(item.AlbumArtist, item.AlbumName), t.ID); err == nil {
+					backend.SkipDownloadItemWithNote(item.ID, path,
+						"Already in library on “"+from+"” — copied here instead of downloading again")
+				} else {
+					// Copy failed (permissions, disk, name clash): the link
+					// still stands, so the track shows up in the album.
+					backend.Dbgf("dedup copy failed, keeping link: %v\n", err)
+					backend.SkipDownloadItemWithNote(item.ID, t.Path,
+						"Already in library on “"+from+"” — linked to this album")
+				}
 				a.emit("library:changed", map[string]any{"kind": "albumref"})
 				return
 			}

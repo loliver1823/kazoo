@@ -19,6 +19,9 @@ type AlbumRef struct {
 	Album       string `json:"album"`
 	AlbumArtist string `json:"albumArtist"`
 	Year        int    `json:"year"`
+	// ReleaseDate: the full date when known. The copy should carry the same
+	// precision as its downloaded siblings, not be truncated to a year.
+	ReleaseDate string `json:"releaseDate"`
 	TrackNo     int    `json:"trackNo"`
 	DiscNo      int    `json:"discNo"`
 }
@@ -30,8 +33,8 @@ func GetAlbumRef(albumID string, trackID int64) (*AlbumRef, error) {
 	}
 	r := &AlbumRef{}
 	err := libDB.QueryRow(
-		"SELECT album, album_artist, year, track_no, disc_no FROM album_refs WHERE album_id=? AND track_id=?",
-		albumID, trackID).Scan(&r.Album, &r.AlbumArtist, &r.Year, &r.TrackNo, &r.DiscNo)
+		"SELECT album, album_artist, year, COALESCE(release_date,''), track_no, disc_no FROM album_refs WHERE album_id=? AND track_id=?",
+		albumID, trackID).Scan(&r.Album, &r.AlbumArtist, &r.Year, &r.ReleaseDate, &r.TrackNo, &r.DiscNo)
 	if err != nil {
 		return nil, fmt.Errorf("this track isn't linked into that album")
 	}
@@ -76,6 +79,11 @@ func MaterializeAlbumRef(albumID string, trackID int64, fallbackDir, downloadRoo
 	if ref.Year > 0 {
 		year = strconv.Itoa(ref.Year)
 	}
+	// Prefer the full release date so the copy matches its siblings.
+	dateTag := year
+	if d := strings.TrimSpace(ref.ReleaseDate); d != "" {
+		dateTag = d
+	}
 	name := BuildExpectedFilename(src.Title, src.Artist, ref.Album, ref.AlbumArtist, year,
 		filenameFormat, "", "", includeTrackNumber && ref.TrackNo > 0, ref.TrackNo, ref.DiscNo, true, src.ISRC)
 	name = strings.TrimSuffix(name, ".flac") + filepath.Ext(src.Path)
@@ -110,8 +118,8 @@ func MaterializeAlbumRef(albumID string, trackID int64, fallbackDir, downloadRoo
 	if ref.DiscNo > 0 {
 		changes[taglib.DiscNumber] = []string{strconv.Itoa(ref.DiscNo)}
 	}
-	if ref.Year > 0 {
-		changes[taglib.Date] = []string{year}
+	if dateTag != "" {
+		changes[taglib.Date] = []string{dateTag}
 	}
 	if err := taglib.WriteTags(destPath, changes, 0); err != nil {
 		os.Remove(destPath)

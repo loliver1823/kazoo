@@ -140,6 +140,7 @@ func InitLibraryDB() error {
 		album TEXT NOT NULL,
 		album_artist TEXT DEFAULT '',
 		year INTEGER DEFAULT 0,
+		release_date TEXT DEFAULT '',
 		track_no INTEGER DEFAULT 0,
 		disc_no INTEGER DEFAULT 0,
 		track_id INTEGER NOT NULL,
@@ -234,6 +235,7 @@ func InitLibraryDB() error {
 		"CREATE INDEX IF NOT EXISTS idx_isrc ON tracks(isrc)",
 		"ALTER TABLE tracks ADD COLUMN total_tracks INTEGER DEFAULT 0",
 		"ALTER TABLE synced_playlists ADD COLUMN synced INTEGER DEFAULT 1",
+		"ALTER TABLE album_refs ADD COLUMN release_date TEXT DEFAULT ''",
 	} {
 		db.Exec(m)
 	}
@@ -1053,6 +1055,12 @@ func LibraryFacets(field string) ([]Facet, error) {
 	return out, nil
 }
 
+// AlbumKeyFor exposes the library's album key so callers outside the package
+// can address an album the same way its rows and refs are keyed.
+func AlbumKeyFor(albumArtist, album string) string {
+	return albumKey(albumArtist, album)
+}
+
 // splitGenres splits a multi-genre tag. Only ";" separates values — the
 // same rule artist fields follow — because real genre names contain the
 // other candidates ("Pop/Rock", "Punk / New Wave", "Alternative & Indie").
@@ -1427,8 +1435,8 @@ func AddAlbumRef(albumID, album, albumArtist, releaseDate string, trackNo, discN
 	if libDB.QueryRow("SELECT album_id FROM tracks WHERE id=?", trackID).Scan(&own) == nil && own == key {
 		return
 	}
-	libDB.Exec(`INSERT OR REPLACE INTO album_refs(album_id, album, album_artist, year, track_no, disc_no, track_id)
-		VALUES(?,?,?,?,?,?,?)`, key, album, albumArtist, parseYear(releaseDate), trackNo, discNo, trackID)
+	libDB.Exec(`INSERT OR REPLACE INTO album_refs(album_id, album, album_artist, year, release_date, track_no, disc_no, track_id)
+		VALUES(?,?,?,?,?,?,?,?)`, key, album, albumArtist, parseYear(releaseDate), strings.TrimSpace(releaseDate), trackNo, discNo, trackID)
 }
 
 // DeleteAlbumRefs removes an album's virtual memberships (used when the
