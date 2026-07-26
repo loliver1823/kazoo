@@ -61,6 +61,59 @@ type APIStatusReport struct {
 	Details    []APIStatusTargetResult `json:"details"`
 }
 
+// CommunityBreakStatus mirrors the community API's /api/break response: the
+// server takes scheduled breaks, and knowing one is on (and for how long)
+// beats watching downloads sit in the queue wondering why.
+type CommunityBreakStatus struct {
+	Enabled          bool   `json:"enabled"`
+	IsBreak          bool   `json:"is_break"`
+	RemainingMinutes int    `json:"remaining_minutes"`
+	Available        bool   `json:"available"`
+	Error            string `json:"error,omitempty"`
+}
+
+func fetchCommunityBreakStatus(downloadURL string) CommunityBreakStatus {
+	breakURL := strings.TrimSuffix(downloadURL, "/api/dl") + "/api/break"
+	resp, err := (&http.Client{Timeout: checkOperationTimeout}).Get(breakURL)
+	if err != nil {
+		return CommunityBreakStatus{Error: err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return CommunityBreakStatus{Error: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	}
+	var result CommunityBreakStatus
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&result); err != nil {
+		return CommunityBreakStatus{Error: err.Error()}
+	}
+	result.Available = true
+	return result
+}
+
+// GetCommunityBreakStatuses reports each source's scheduled-break state.
+func (a *App) GetCommunityBreakStatuses() map[string]CommunityBreakStatus {
+	targets := map[string]string{
+		"tidal":  backend.GetTidalCommunityDownloadURL(),
+		"qobuz":  backend.GetQobuzCommunityDownloadURL(),
+		"amazon": backend.GetAmazonCommunityDownloadURL(),
+	}
+	results := make(map[string]CommunityBreakStatus, len(targets))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for name, url := range targets {
+		wg.Add(1)
+		go func(name, url string) {
+			defer wg.Done()
+			status := fetchCommunityBreakStatus(url)
+			mu.Lock()
+			results[name] = status
+			mu.Unlock()
+		}(name, url)
+	}
+	wg.Wait()
+	return results
+}
+
 const checkOperationTimeout = 10 * time.Second
 const kazooNextStatusURL = "https://gist.githubusercontent.com/afkarxyz/6e57cd362cbd67f889e3a91a76254a5e/raw"
 const kazooCurrentStatusURL = "https://gist.githubusercontent.com/afkarxyz/7e392bc94ec2faaf74ef7d80025636eb/raw"

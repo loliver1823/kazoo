@@ -258,6 +258,10 @@ export function GetCommonMetadata(arg1) {
   return window['go']['main']['App']['GetCommonMetadata'](arg1);
 }
 
+export function GetCommunityBreakStatuses() {
+  return window['go']['main']['App']['GetCommunityBreakStatuses']();
+}
+
 export function GetConfigPath() {
   return window['go']['main']['App']['GetConfigPath']();
 }
