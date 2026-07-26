@@ -336,6 +336,17 @@ func (a *App) runDownloadQueue() {
 }
 
 func (a *App) processQueueItem(item backend.DownloadItem) {
+	// Phase timings: "preparing" stalls are invisible without them.
+	// KAZOO_DEBUG=1 to see where an item's startup latency goes.
+	phaseStart := time.Now()
+	lastPhase := phaseStart
+	phase := func(name string) {
+		now := time.Now()
+		backend.Dbgf("queue[%s] %s: %dms (total %dms)\n", item.TrackName, name,
+			now.Sub(lastPhase).Milliseconds(), now.Sub(phaseStart).Milliseconds())
+		lastPhase = now
+	}
+
 	// Cross-album recording dedup: if this exact recording (same ISRC)
 	// already lives in the library under another album, link it into this
 	// album instead of downloading a second copy. Different versions
@@ -360,8 +371,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			}
 		}
 	}
+	phase("dedup-check")
 	rs := a.loadRunnerSettings()
 	a.backfillItemMetadata(&item)
+	phase("metadata-backfill")
 
 	displayArtist := item.ArtistName
 	if displayArtist == "" {
@@ -411,6 +424,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			IncludeTrackNumber:  rs.trackNumber,
 			AudioFormat:         "flac",
 		}})
+		phase("exists-check")
 		if len(checks) > 0 && checks[0].Exists {
 			backend.SkipDownloadItem(item.ID, checks[0].FilePath)
 			return
@@ -461,10 +475,12 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	}
 
 	tryService := func(svc, serviceURL string) DownloadResponse {
+		phase("start-download:" + svc)
 		req := baseReq
 		req.Service = svc
 		req.ServiceURL = serviceURL
 		resp, err := a.DownloadTrack(req)
+		phase("download-done:" + svc)
 		if err != nil && resp.Error == "" {
 			resp.Error = err.Error()
 		}
@@ -545,6 +561,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		case <-time.After(12 * time.Second):
 			backend.Dbgln("badge-source probe timed out, using source order")
 		}
+		phase("badge-probe")
 		if probed && probe.err == nil && probe.q.Found && probe.q.Source != "" {
 			q := probe.q
 			svc := strings.ToLower(q.Source)

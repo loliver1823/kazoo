@@ -120,6 +120,30 @@ func qobuzTrackSupportsHiRes(track QobuzTrack) bool {
 	return track.MaximumBitDepth >= 24 || track.MaximumSamplingRate > 48
 }
 
+// clampQobuzQuality lowers a requested quality code to what this track
+// actually offers. Asking for hi-res on a CD-quality track earns an HTTP
+// 400, and those wasted calls are what trips the community API's rate
+// limiter — costing ~30s of backoff per track. Track metadata is already in
+// hand here, so the doomed attempts are simply never made. Codes: 5 = MP3,
+// 6 = 16-bit lossless, 7 = 24-bit ≤96 kHz, 27 = 24-bit >96 kHz. Unknown
+// metadata (all zero) keeps the request as-is so nothing regresses.
+func clampQobuzQuality(requested string, track QobuzTrack) string {
+	if requested != "7" && requested != "27" {
+		return requested
+	}
+	if track.MaximumBitDepth == 0 && track.MaximumSamplingRate == 0 &&
+		!track.Hires && !track.HiresStreamable {
+		return requested
+	}
+	if !qobuzTrackSupportsHiRes(track) {
+		return "6"
+	}
+	if requested == "27" && track.MaximumSamplingRate > 0 && track.MaximumSamplingRate <= 96 {
+		return "7"
+	}
+	return requested
+}
+
 func scoreQobuzSearchCandidate(track QobuzTrack, spotifyTrackName string, spotifyArtistName string, spotifyAlbumName string) int {
 	score := 0
 
@@ -600,6 +624,10 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 	Dbgf("Quality: %s\n", qualityInfo)
 
 	Dbgln("Getting download URL...")
+	if clamped := clampQobuzQuality(quality, *track); clamped != quality {
+		Dbgf("Quality %s unavailable for this track — requesting %s directly\n", quality, clamped)
+		quality = clamped
+	}
 	downloadURL, err := q.GetDownloadURL(track.ID, quality, allowFallback)
 	if err != nil {
 		return "", fmt.Errorf("failed to get download URL: %w", err)
