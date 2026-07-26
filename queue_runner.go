@@ -99,11 +99,12 @@ func (a *App) loadRunnerSettings() runnerSettings {
 	return rs
 }
 
+// firstArtist returns the primary (first) credited artist. Only ";" splits a
+// multi-artist field — real band names contain commas ("Chunk! No, Captain
+// Chunk!"), ampersands and slashes, so splitting on those mangles them.
 func firstArtist(artists string) string {
-	for _, sep := range []string{";", ","} {
-		if i := strings.Index(artists, sep); i >= 0 {
-			return strings.TrimSpace(artists[:i])
-		}
+	if i := strings.Index(artists, ";"); i >= 0 {
+		return strings.TrimSpace(artists[:i])
 	}
 	return strings.TrimSpace(artists)
 }
@@ -135,6 +136,13 @@ func renderFolderTemplate(tpl string, values map[string]string) []string {
 	}
 	out := tpl
 	for k, v := range values {
+		// Folders belong to the PRIMARY artist. A collaboration credited to
+		// "A; B" must land in A's folder, not a combined "A; B" folder —
+		// the library still knows both own the release. ({artists} stays
+		// full for anyone who explicitly wants every name.)
+		if k == "artist" || k == "album_artist" {
+			v = firstArtist(v)
+		}
 		// Fold Unicode punctuation so tag-spelling variants (blink‐182 vs
 		// blink-182) can't split one artist across look-alike folders.
 		v = backend.FoldPunctuation(v)
