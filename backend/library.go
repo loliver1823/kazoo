@@ -346,6 +346,29 @@ func tagFirst(m map[string][]string, key string) string {
 	return ""
 }
 
+// tagAll joins every value of a multi-value tag with "; ". Vorbis comments
+// repeat the field once per value (GENRE=Rock, GENRE=Punk, …), so reading
+// only the first silently discarded the rest — an album tagged with the same
+// five genres indexed as whichever one happened to be listed first, making a
+// uniformly tagged album look inconsistent.
+func tagAll(m map[string][]string, key string) string {
+	values, ok := m[key]
+	if !ok {
+		return ""
+	}
+	out := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[strings.ToLower(v)] {
+			continue
+		}
+		seen[strings.ToLower(v)] = true
+		out = append(out, v)
+	}
+	return strings.Join(out, "; ")
+}
+
 func parseIntPrefix(s string) int {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexAny(s, "/-"); i > 0 {
@@ -823,7 +846,7 @@ func upsertTrackFile(stmt *sql.Stmt, p string, now int64, force bool) int {
 	album := tagFirst(tags, taglib.Album)
 	codec := strings.TrimPrefix(strings.ToLower(filepath.Ext(p)), ".")
 	if _, err := stmt.Exec(np, title, display, albumArtist, album, albumKey(albumArtist, album),
-		tagFirst(tags, taglib.Genre), parseYear(tagFirst(tags, taglib.Date)),
+		tagAll(tags, taglib.Genre), parseYear(tagFirst(tags, taglib.Date)),
 		parseIntPrefix(tagFirst(tags, taglib.TrackNumber)),
 		parseIntPrefix(tagFirst(tags, taglib.DiscNumber)),
 		int(props.Length.Seconds()), int(props.Bitrate), int(props.SampleRate),
@@ -915,6 +938,11 @@ func QueryLibrary(q LibraryQuery) ([]LibraryTrack, error) {
 			variants := artistNameVariants(v)
 			where = append(where, "id IN (SELECT track_id FROM track_artists WHERE name IN ("+inPlaceholders(len(variants))+"))")
 			args = append(args, artistArgs(variants)...)
+		} else if f == "genre" {
+			// A genre filter must match one entry of a multi-genre list, not
+			// the whole tag, or "Rock; Punk" disappears from "Rock".
+			where = append(where, genreMatchExpr)
+			args = append(args, v)
 		} else if trackFilterable[f] {
 			where = append(where, f+"=?")
 			args = append(args, v)
@@ -996,11 +1024,14 @@ func LibraryFacets(field string) ([]Facet, error) {
 	if libDB == nil {
 		return nil, fmt.Errorf("library not initialized")
 	}
+	if field == "genre" {
+		return genreFacets()
+	}
 	var query string
 	switch field {
 	case "artist":
 		query = "SELECT name, COUNT(DISTINCT track_id) FROM track_artists WHERE name != '' GROUP BY name ORDER BY 2 DESC, 1 ASC LIMIT 2000"
-	case "album", "genre", "year", "album_artist":
+	case "album", "year", "album_artist":
 		query = fmt.Sprintf("SELECT %s, COUNT(*) FROM tracks WHERE %s IS NOT NULL AND %s != '' GROUP BY %s ORDER BY 2 DESC, 1 ASC LIMIT 2000",
 			field, field, field, field)
 	default:
@@ -1021,6 +1052,63 @@ func LibraryFacets(field string) ([]Facet, error) {
 	}
 	return out, nil
 }
+
+// splitGenres splits a multi-genre tag. Only ";" separates values — the
+// same rule artist fields follow — because real genre names contain the
+// other candidates ("Pop/Rock", "Punk / New Wave", "Alternative & Indie").
+func splitGenres(genre string) []string {
+	out := []string{}
+	for _, part := range strings.Split(genre, ";") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// genreFacets lists each genre separately, so a track tagged "Rock; Punk"
+// counts under both rather than creating a bucket per combination.
+func genreFacets() ([]Facet, error) {
+	rows, err := libDB.Query("SELECT genre, COUNT(*) FROM tracks WHERE genre IS NOT NULL AND genre != '' GROUP BY genre")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	display := map[string]string{}
+	for rows.Next() {
+		var genre string
+		var n int
+		if rows.Scan(&genre, &n) != nil {
+			continue
+		}
+		for _, g := range splitGenres(genre) {
+			key := strings.ToLower(g)
+			if _, seen := display[key]; !seen {
+				display[key] = g
+			}
+			counts[key] += n
+		}
+	}
+	out := make([]Facet, 0, len(counts))
+	for key, n := range counts {
+		out = append(out, Facet{Value: display[key], Count: n})
+	}
+	gosort.SliceStable(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Value < out[j].Value
+	})
+	if len(out) > 2000 {
+		out = out[:2000]
+	}
+	return out, nil
+}
+
+// genreMatchExpr matches one genre inside a ";"-separated list, tolerating
+// the spacing variations tags carry ("Rock; Punk", "Rock;Punk").
+const genreMatchExpr = `(';' || REPLACE(REPLACE(genre, '; ', ';'), ' ;', ';') || ';') LIKE ('%;' || ? || ';%')`
 
 func LibraryStatsInfo() (LibStats, error) {
 	var s LibStats
@@ -1682,7 +1770,8 @@ type LibraryFolder struct {
 // first-artist-is-primary rule). A mismatch forces one full tag re-read so
 // existing rows pick up the new rules; unchanged files are skipped otherwise.
 // v7: album keys fold Unicode punctuation (albumKey via normalizeMatch).
-const roleSchemaVersion = 7
+// v8: multi-value GENRE tags are kept whole instead of first-value-only.
+const roleSchemaVersion = 8
 
 func RescanAllFolders(onProgress func(done, total int, current string)) (ScanResult, error) {
 	var agg ScanResult

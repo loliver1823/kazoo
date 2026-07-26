@@ -40,7 +40,7 @@ func GetEditableMetadata(path string) (TrackMeta, error) {
 	m.Artist = strings.Join(tags[taglib.Artist], "; ")
 	m.AlbumArtist = tagFirst(tags, taglib.AlbumArtist)
 	m.Album = tagFirst(tags, taglib.Album)
-	m.Genre = tagFirst(tags, taglib.Genre)
+	m.Genre = tagAll(tags, taglib.Genre)
 	m.Composer = tagFirst(tags, taglib.Composer)
 	m.Year = parseYear(tagFirst(tags, taglib.Date))
 	m.TrackNo = parseIntPrefix(tagFirst(tags, taglib.TrackNumber))
@@ -463,7 +463,7 @@ func readTrackRow(path string) ([]any, []TrackArtist, bool) {
 	// every reindex fail silently and the row goes stale.
 	vals := []any{
 		np, title, display, albumArtist, album, albumKey(albumArtist, album),
-		tagFirst(tags, taglib.Genre), parseYear(tagFirst(tags, taglib.Date)),
+		tagAll(tags, taglib.Genre), parseYear(tagFirst(tags, taglib.Date)),
 		parseIntPrefix(tagFirst(tags, taglib.TrackNumber)), parseIntPrefix(tagFirst(tags, taglib.DiscNumber)),
 		int(props.Length.Seconds()), int(props.Bitrate), int(props.SampleRate),
 		codec, st.Size(), releaseBucket(tags),

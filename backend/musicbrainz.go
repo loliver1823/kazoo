@@ -3,8 +3,10 @@ package backend
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -172,6 +174,49 @@ func shouldRetryMusicBrainzRequest(err error) bool {
 	return statusErr.StatusCode == http.StatusServiceUnavailable || statusErr.StatusCode >= http.StatusInternalServerError
 }
 
+// mbTag mirrors the anonymous tag shape used in the recording response, so
+// release-group tags can stand in for recording tags directly.
+type mbTag = struct {
+	Count int    `json:"count"`
+	Name  string `json:"name"`
+}
+
+var releaseGroupTagCache sync.Map // release-group id -> []mbTag
+
+// releaseGroupTags fetches an album's tags once and reuses them for every
+// track on it, which is what keeps a downloaded album's genre uniform.
+// Best-effort: no tags simply means the recording's own tags are used.
+func releaseGroupTags(client *http.Client, releaseGroupID string) []mbTag {
+	if cached, ok := releaseGroupTagCache.Load(releaseGroupID); ok {
+		return cached.([]mbTag)
+	}
+	reqURL := fmt.Sprintf("%s/release-group/%s?fmt=json&inc=tags", musicBrainzAPIBase, url.PathEscape(releaseGroupID))
+	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("Kazoo Music Manager/%s ( https://github.com/loliver1823 )", AppVersion))
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var parsed struct {
+		Tags []mbTag `json:"tags"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed) != nil {
+		return nil
+	}
+	sort.SliceStable(parsed.Tags, func(i, j int) bool { return parsed.Tags[i].Count > parsed.Tags[j].Count })
+	releaseGroupTagCache.Store(releaseGroupID, parsed.Tags)
+	return parsed.Tags
+}
+
 func queryMusicBrainzRecordings(client *http.Client, query string) (*MusicBrainzRecordingResponse, error) {
 	reqURL := fmt.Sprintf("%s/recording?query=%s&fmt=json&inc=releases+artist-credits+tags+media+release-groups+labels", musicBrainzAPIBase, url.QueryEscape(query))
 
@@ -288,6 +333,20 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 
 	recording := mbResp.Recordings[0]
 
+	// Per-recording tags are sparse and disagree across an album — one track
+	// comes back "rock" while its neighbours say "alternative rock", and some
+	// recordings carry none at all. The release group is tagged far more
+	// consistently, so it decides the genre and the recording is the
+	// fallback. Cached per release group: one lookup per album, not per track.
+	tags := recording.Tags
+	if len(recording.Releases) > 0 {
+		if rg := recording.Releases[0].ReleaseGroup.ID; rg != "" {
+			if rgTags := releaseGroupTags(client, rg); len(rgTags) > 0 {
+				tags = rgTags
+			}
+		}
+	}
+
 	var genres []string
 	caser := cases.Title(language.English)
 
@@ -296,7 +355,7 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 		maxCount := -1
 		var bestTag string
 
-		for _, tag := range recording.Tags {
+		for _, tag := range tags {
 			if tag.Count > maxCount {
 				maxCount = tag.Count
 				bestTag = tag.Name
@@ -307,7 +366,7 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 			meta.Genre = caser.String(bestTag)
 		}
 	} else {
-		for _, tag := range recording.Tags {
+		for _, tag := range tags {
 
 			genres = append(genres, caser.String(tag.Name))
 		}
