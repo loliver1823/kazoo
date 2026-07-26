@@ -109,6 +109,38 @@ func firstArtist(artists string) string {
 	return strings.TrimSpace(artists)
 }
 
+// isExplicitSourcePin reports whether the source was chosen outright, in
+// which case no other source is tried. Two cases qualify: the Source
+// dropdown pinning a service, and a Qobuz-native search result (qobuz_
+// pseudo-ISRC), which has no Spotify ID to look up anywhere else.
+//
+// A service stamped from the quality badge is deliberately NOT a pin — it
+// is the preferred first attempt, so "best quality" never turns into "no
+// download" when that source can't actually serve the track.
+func isExplicitSourcePin(itemService, itemISRC, configuredDownloader string) bool {
+	if strings.HasPrefix(strings.ToLower(itemISRC), "qobuz_") {
+		return true
+	}
+	return itemService == "" && configuredDownloader != "auto"
+}
+
+// buildSourceOrder puts the preferred source (the one the quality badge
+// showed) first, then the configured order with that source removed so
+// nothing is attempted twice. Best quality leads; the rest are the safety
+// net for when it can't actually deliver the track.
+func buildSourceOrder(preferred string, autoOrder []string) []string {
+	order := make([]string, 0, len(autoOrder)+1)
+	if preferred != "" {
+		order = append(order, preferred)
+	}
+	for _, svc := range autoOrder {
+		if !strings.EqualFold(svc, preferred) {
+			order = append(order, svc)
+		}
+	}
+	return order
+}
+
 func categoryLabel(albumType string) string {
 	switch strings.ToLower(strings.TrimSpace(albumType)) {
 	case "single":
@@ -514,10 +546,19 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		backend.FailDownloadItem(item.ID, msg)
 	}
 
-	if service != "auto" {
+	explicitPin := isExplicitSourcePin(item.Service, item.ISRC, rs.downloader)
+	if explicitPin && service != "auto" {
 		resp := tryService(service, "")
 		finish(resp, resp.Error, 1)
 		return
+	}
+	// Otherwise the stamped service is the quality badge's source — a
+	// preference, not a pin. It goes first (that's the quality you were
+	// shown, and it costs no probe), but a source that fails must never
+	// sink the download while another one has the track.
+	preferred := ""
+	if service != "auto" {
+		preferred = strings.ToLower(service)
 	}
 
 	// Auto: walk the source order; songlink URLs fetched lazily only when a
@@ -563,30 +604,17 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		}
 		phase("badge-probe")
 		if probed && probe.err == nil && probe.q.Found && probe.q.Source != "" {
-			q := probe.q
-			svc := strings.ToLower(q.Source)
-			serviceURL := ""
-			if svc == "tidal" || svc == "amazon" {
-				ensureURLs()
-				if urls != nil {
-					if svc == "tidal" {
-						serviceURL = urls.TidalURL
-					} else {
-						serviceURL = urls.AmazonURL
-					}
-				}
-			}
-			backend.Dbgf("auto: downloading from badge source %s (%s)\n", q.Source, q.Label)
-			resp := tryService(svc, serviceURL)
-			finish(resp, resp.Error, 1)
-			return
+			backend.Dbgf("auto: badge source %s (%s)\n", probe.q.Source, probe.q.Label)
+			preferred = strings.ToLower(probe.q.Source)
 		}
 	}
+
+	order := buildSourceOrder(preferred, rs.autoOrder)
 
 	lastErr := ""
 	tried := 0
 	var lastResp DownloadResponse
-	for _, svc := range rs.autoOrder {
+	for _, svc := range order {
 		serviceURL := ""
 		switch svc {
 		case "tidal":
