@@ -18,6 +18,10 @@ export function ApplyUpdate(arg1) {
   return window['go']['main']['App']['ApplyUpdate'](arg1);
 }
 
+export function AuditLibraryGenres() {
+  return window['go']['main']['App']['AuditLibraryGenres']();
+}
+
 export function CancelAllQueuedItems() {
   return window['go']['main']['App']['CancelAllQueuedItems']();
 }
@@ -556,6 +560,10 @@ export function RenameFilesByMetadata(arg1, arg2) {
 
 export function RenamePlaylist(arg1, arg2) {
   return window['go']['main']['App']['RenamePlaylist'](arg1, arg2);
+}
+
+export function RepairLibraryGenres(arg1) {
+  return window['go']['main']['App']['RepairLibraryGenres'](arg1);
 }
 
 export function RequeueDownloadItems(arg1) {

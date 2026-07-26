@@ -78,43 +78,46 @@ func ShouldSkipMusicBrainzMetadataFetch() bool {
 	return time.Since(musicBrainzLastCheckedAt) <= musicBrainzStatusCheckSkipWindow
 }
 
+type mbRelease struct {
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	Status       string `json:"status"`
+	ReleaseGroup struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		PrimaryType string `json:"primary-type"`
+	} `json:"release-group"`
+	Date    string `json:"date"`
+	Country string `json:"country"`
+	Media   []struct {
+		Format string `json:"format"`
+	} `json:"media"`
+	LabelInfo []struct {
+		Label struct {
+			Name string `json:"name"`
+		} `json:"label"`
+	} `json:"label-info"`
+}
+
+type mbArtistCredit struct {
+	Artist struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"artist"`
+}
+
+type mbRecording struct {
+	ID           string           `json:"id"`
+	Title        string           `json:"title"`
+	Length       int              `json:"length"`
+	Releases     []mbRelease      `json:"releases"`
+	ArtistCredit []mbArtistCredit `json:"artist-credit"`
+	Tags         []mbTag          `json:"tags"`
+	Genres       []mbTag          `json:"genres"`
+}
+
 type MusicBrainzRecordingResponse struct {
-	Recordings []struct {
-		ID       string `json:"id"`
-		Title    string `json:"title"`
-		Length   int    `json:"length"`
-		Releases []struct {
-			ID           string `json:"id"`
-			Title        string `json:"title"`
-			Status       string `json:"status"`
-			ReleaseGroup struct {
-				ID          string `json:"id"`
-				Title       string `json:"title"`
-				PrimaryType string `json:"primary-type"`
-			} `json:"release-group"`
-			Date    string `json:"date"`
-			Country string `json:"country"`
-			Media   []struct {
-				Format string `json:"format"`
-			} `json:"media"`
-			LabelInfo []struct {
-				Label struct {
-					Name string `json:"name"`
-				} `json:"label"`
-			} `json:"label-info"`
-		} `json:"releases"`
-		ArtistCredit []struct {
-			Artist struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-			} `json:"artist"`
-		} `json:"artist-credit"`
-		Tags []struct {
-			Count int    `json:"count"`
-			Name  string `json:"name"`
-		} `json:"tags"`
-		Genres []mbTag `json:"genres"`
-	} `json:"recordings"`
+	Recordings []mbRecording `json:"recordings"`
 }
 
 func musicBrainzCacheKey(isrc string, useSingleGenre bool) string {
@@ -183,32 +186,103 @@ type mbTag = struct {
 }
 
 var releaseGroupTagCache sync.Map // release-group id -> []mbTag
+var artistGenreCache sync.Map     // artist mbid -> []mbTag
+
+// recordingMatchesArtist reports whether a search hit is actually by the
+// artist we asked about. An "isrc:" query is a search, not an exact lookup:
+// a mis-registered or recycled ISRC can float someone else's recording to
+// the top, and taking it blindly writes that stranger's genre onto this file.
+// An empty expectation matches anything — no artist to check against is not
+// grounds for rejecting every candidate.
+func recordingMatchesArtist(rec mbRecording, artist string) bool {
+	want := map[string]bool{}
+	for _, a := range strings.Split(artist, ";") {
+		if n := normalizeMatch(a); n != "" {
+			want[n] = true
+		}
+	}
+	if len(want) == 0 {
+		return true
+	}
+	for _, credit := range rec.ArtistCredit {
+		if want[normalizeMatch(credit.Artist.Name)] {
+			return true
+		}
+	}
+	return false
+}
+
+// primaryArtistID is the MBID of the first credited artist. First credit =
+// primary artist, the same rule the library uses for multi-artist fields, so
+// a guest never decides the record's genre.
+func primaryArtistID(rec mbRecording) string {
+	if len(rec.ArtistCredit) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(rec.ArtistCredit[0].Artist.ID)
+}
+
+// artistGenres is the last resort for a track whose release group and
+// recording both carry no curated genre. MusicBrainz tags artists far more
+// completely than it tags individual release groups — early records, live
+// albums and B-side collections usually have none of their own — so without
+// this a third of a well-known artist's catalogue lands with no genre at all.
+// Still curated genres, never the free tag cloud, so the chart bookkeeping
+// ("1-4 Wochen", "Offizielle Charts") that this vocabulary excludes cannot
+// come back in through the fallback.
+func artistGenres(client *http.Client, artistID string) []mbTag {
+	artistID = strings.TrimSpace(artistID)
+	if artistID == "" {
+		return nil
+	}
+	if cached, ok := artistGenreCache.Load(artistID); ok {
+		return cached.([]mbTag)
+	}
+	tags := fetchMusicBrainzGenres(client,
+		fmt.Sprintf("%s/artist/%s?fmt=json&inc=genres", musicBrainzAPIBase, url.PathEscape(artistID)))
+	artistGenreCache.Store(artistID, tags)
+	return tags
+}
+
+// fetchMusicBrainzGenres reads the "genres" list off any MusicBrainz entity,
+// highest count first. Best-effort: any failure means no genres, never a
+// wrong one.
+func fetchMusicBrainzGenres(client *http.Client, reqURL string) []mbTag {
+	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("Kazoo Music Manager/%s ( https://github.com/loliver1823 )", AppVersion))
+	req.Header.Set("Accept", "application/json")
+
+	waitForMusicBrainzRequestSlot()
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			noteMusicBrainzThrottle()
+		}
+		return nil
+	}
+	var parsed struct {
+		Tags []mbTag `json:"genres"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed) != nil {
+		return nil
+	}
+	sort.SliceStable(parsed.Tags, func(i, j int) bool { return parsed.Tags[i].Count > parsed.Tags[j].Count })
+	return parsed.Tags
+}
 
 // matchingReleaseGroupID finds the release group for the album actually being
 // downloaded. Without this the first listed release wins, which for a widely
 // compiled track is some unrelated chart compilation whose tags have nothing
 // to do with the record. Returns "" when nothing matches, so an uncertain
 // guess never supplies a genre.
-func matchingReleaseGroupID(releases []struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	Status       string `json:"status"`
-	ReleaseGroup struct {
-		ID          string `json:"id"`
-		Title       string `json:"title"`
-		PrimaryType string `json:"primary-type"`
-	} `json:"release-group"`
-	Date    string `json:"date"`
-	Country string `json:"country"`
-	Media   []struct {
-		Format string `json:"format"`
-	} `json:"media"`
-	LabelInfo []struct {
-		Label struct {
-			Name string `json:"name"`
-		} `json:"label"`
-	} `json:"label-info"`
-}, album string) string {
+func matchingReleaseGroupID(releases []mbRelease, album string) string {
 	want := normalizeMatch(album)
 	if want == "" {
 		return ""
@@ -239,31 +313,10 @@ func releaseGroupTags(client *http.Client, releaseGroupID string) []mbTag {
 	// vocabulary, while tags are free folksonomy and carry things like
 	// "1-4 Wochen", "Offizielle Charts" and "English" — chart bookkeeping
 	// that is not a genre and should never reach a file.
-	reqURL := fmt.Sprintf("%s/release-group/%s?fmt=json&inc=genres", musicBrainzAPIBase, url.PathEscape(releaseGroupID))
-	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("User-Agent", fmt.Sprintf("Kazoo Music Manager/%s ( https://github.com/loliver1823 )", AppVersion))
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	var parsed struct {
-		Tags []mbTag `json:"genres"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&parsed) != nil {
-		return nil
-	}
-	sort.SliceStable(parsed.Tags, func(i, j int) bool { return parsed.Tags[i].Count > parsed.Tags[j].Count })
-	releaseGroupTagCache.Store(releaseGroupID, parsed.Tags)
-	return parsed.Tags
+	tags := fetchMusicBrainzGenres(client,
+		fmt.Sprintf("%s/release-group/%s?fmt=json&inc=genres", musicBrainzAPIBase, url.PathEscape(releaseGroupID)))
+	releaseGroupTagCache.Store(releaseGroupID, tags)
+	return tags
 }
 
 func queryMusicBrainzRecordings(client *http.Client, query string) (*MusicBrainzRecordingResponse, error) {
@@ -380,7 +433,16 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 		return meta, resultErr
 	}
 
+	// Recordings[0] is the best-scoring search hit, not a guaranteed match.
+	// Prefer the first hit actually credited to this artist and only fall
+	// back to the top hit when none is.
 	recording := mbResp.Recordings[0]
+	for _, candidate := range mbResp.Recordings {
+		if recordingMatchesArtist(candidate, artist) {
+			recording = candidate
+			break
+		}
+	}
 
 	// Per-recording tags are sparse and disagree across an album — one track
 	// comes back "rock" while its neighbours say "alternative rock", and some
@@ -394,12 +456,17 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 	// recording appears on dozens of releases and Releases[0] is arbitrary —
 	// it resolved to a German chart compilation here, whose tags ("1-4
 	// Wochen", "Offizielle Charts") then became the track's "genre".
+	// Artist level last: most back-catalogue and live records carry no genre
+	// of their own, and an artist's curated genres beat leaving the file bare.
 	var tags []mbTag
 	if rg := matchingReleaseGroupID(recording.Releases, album); rg != "" {
 		tags = releaseGroupTags(client, rg)
 	}
 	if len(tags) == 0 {
 		tags = recording.Genres
+	}
+	if len(tags) == 0 {
+		tags = artistGenres(client, primaryArtistID(recording))
 	}
 
 	var genres []string

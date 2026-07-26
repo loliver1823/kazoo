@@ -222,6 +222,18 @@ func doCommunityRequest(client *http.Client, service string, reqFn func() (*http
 	var lastErr error
 	verificationRetried := false
 	for attempt := 0; attempt <= communityRateLimitMaxRetries; attempt++ {
+		// Wait out the learned meter first. Asking early only earns a 429
+		// telling us to wait exactly this long anyway.
+		if delay := communityPaceDelay(service); delay > 0 {
+			Dbgf("%s pacing: next download in %.0fs\n", service, delay.Seconds())
+			SetRateLimitCooldown(delay.Seconds())
+			sleepErr := SleepWithDownloadContext(delay)
+			ClearRateLimitCooldown()
+			if sleepErr != nil {
+				return nil, sleepErr
+			}
+		}
+
 		req, err := reqFn()
 		if err != nil {
 			return nil, err
@@ -250,12 +262,14 @@ func doCommunityRequest(client *http.Client, service string, reqFn func() (*http
 			resp.StatusCode != http.StatusGatewayTimeout {
 			ClearRateLimitCooldown()
 			ClearCommunityCooldown()
+			noteCommunityAccepted(service)
 			return resp, nil
 		}
 
 		var wait time.Duration
 		if resp.StatusCode == http.StatusTooManyRequests {
 			wait = communityRetryAfter(resp)
+			noteCommunityRefused(service, wait)
 			lastErr = fmt.Errorf("%s community API rate limited (429)", service)
 		} else {
 			wait = time.Duration(attempt+1) * 5 * time.Second

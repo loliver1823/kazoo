@@ -143,6 +143,9 @@ func ensureCommunitySession() (*communitySessionRecord, error) {
 }
 
 func clearCommunitySessionCredentials() {
+	// The rate-limit budget belongs to the session; a new one starts fresh,
+	// so carrying the old meter period over would stall it for nothing.
+	resetCommunityPace()
 	communitySessionMu.Lock()
 	defer communitySessionMu.Unlock()
 	record, err := loadCommunitySession()

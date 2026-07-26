@@ -11,6 +11,8 @@ export function AddTracksToPlaylist(arg1:number,arg2:Array<number>):Promise<numb
 
 export function ApplyUpdate(arg1:string):Promise<string>;
 
+export function AuditLibraryGenres():Promise<backend.GenreAuditReport>;
+
 export function CancelAllQueuedItems():Promise<void>;
 
 export function CheckAPIStatus(arg1:string,arg2:string):Promise<boolean>;
@@ -280,6 +282,8 @@ export function RenameFileTo(arg1:string,arg2:string):Promise<void>;
 export function RenameFilesByMetadata(arg1:Array<string>,arg2:string):Promise<Array<backend.RenameResult>>;
 
 export function RenamePlaylist(arg1:number,arg2:string):Promise<void>;
+
+export function RepairLibraryGenres(arg1:string):Promise<backend.GenreAuditReport>;
 
 export function RequeueDownloadItems(arg1:Array<string>):Promise<void>;
 

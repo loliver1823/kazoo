@@ -418,11 +418,18 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 		return "", err
 	}
 
+	// A scheduled break or a cancellation is not a quality problem: stepping
+	// down and asking again only spends another request to be refused the
+	// same way, and makes the log read as though hi-res were unavailable.
+	fatal := func(err error) bool {
+		return IsDownloadCancelledError(err) || IsCommunityCooldownError(err)
+	}
+
 	url, err := downloadFunc(qualityCode)
 	if err == nil {
 		return url, nil
 	}
-	if IsDownloadCancelledError(err) {
+	if fatal(err) {
 		return "", err
 	}
 
@@ -435,7 +442,7 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 			Dbgln("Success with fallback quality 7")
 			return url, nil
 		}
-		if IsDownloadCancelledError(err) {
+		if fatal(err) {
 			return "", err
 		}
 
@@ -449,7 +456,7 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 			Dbgln("Success with fallback quality 6")
 			return url, nil
 		}
-		if IsDownloadCancelledError(err) {
+		if fatal(err) {
 			return "", err
 		}
 	}

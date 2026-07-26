@@ -798,6 +798,41 @@ func (a *App) RescanLibraryQuiet() (backend.ScanResult, error) {
 	return backend.RescanAllFolders(nil)
 }
 
+// AuditLibraryGenres reports genre problems without touching a file, so the
+// UI can show what a repair would change before anything is written.
+func (a *App) AuditLibraryGenres() (backend.GenreAuditReport, error) {
+	return backend.AuditLibraryGenres()
+}
+
+// RepairLibraryGenres rewrites the genres the audit flags. mode "all"
+// re-derives every track instead, which costs one MusicBrainz request per
+// track and takes hours on a large library.
+func (a *App) RepairLibraryGenres(mode string) (backend.GenreAuditReport, error) {
+	rs := a.loadRunnerSettings()
+	report, err := backend.RepairLibraryGenres(context.Background(), mode, rs.useSingleGenre,
+		func(done, total int, note string) {
+			a.emit("library:genre-progress", map[string]any{
+				"done": done, "total": total, "current": note,
+			})
+		})
+	// Every copy of a recording should end up with the same genre, including
+	// the copies whose album was too small for the audit to judge them.
+	if err == nil {
+		if n, rerr := backend.ReconcileGenresByISRC(context.Background(), rs.useSingleGenre,
+			func(done, total int, note string) {
+				a.emit("library:genre-progress", map[string]any{
+					"done": done, "total": total, "current": note,
+				})
+			}); rerr == nil {
+			report.Cleared += n
+		}
+	}
+	if report.Repaired > 0 || report.Cleared > 0 {
+		a.emit("library:changed", map[string]any{"kind": "genre"})
+	}
+	return report, err
+}
+
 func (a *App) GetArtistTopTracks(name string) ([]backend.ArtistTopTrack, error) {
 	return backend.GetArtistTopTracks(name)
 }

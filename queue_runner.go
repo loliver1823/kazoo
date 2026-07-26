@@ -367,6 +367,21 @@ func (a *App) runDownloadQueue() {
 	}
 }
 
+// firstLine keeps a failure reason to one readable line in the phase log.
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "no reason given"
+	}
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 120 {
+		s = s[:117] + "..."
+	}
+	return s
+}
+
 func (a *App) processQueueItem(item backend.DownloadItem) {
 	// Phase timings: "preparing" stalls are invisible without them.
 	// KAZOO_DEBUG=1 to see where an item's startup latency goes.
@@ -524,9 +539,16 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		req.Service = svc
 		req.ServiceURL = serviceURL
 		resp, err := a.DownloadTrack(req)
-		phase("download-done:" + svc)
 		if err != nil && resp.Error == "" {
 			resp.Error = err.Error()
+		}
+		// Say which happened. A single "download-done" on both paths makes a
+		// failed track read as a success in the log, which is how a whole
+		// batch lost to a server break looked like a clean run.
+		if resp.Success {
+			phase("download-ok:" + svc)
+		} else {
+			phase("download-failed:" + svc + " (" + firstLine(resp.Error) + ")")
 		}
 		return resp
 	}

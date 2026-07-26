@@ -1359,6 +1359,17 @@ func (c *SpotifyMetadataClient) formatArtistDiscographyData(ctx context.Context,
 				return
 			}
 
+			// The release owns its album artist, not whoever's page we are
+			// browsing. A discography includes records the artist only
+			// guests on, and stamping the browsed name here would file
+			// Bilmuri's single under A Day To Remember and give the guest a
+			// folder they don't own. Fall back to the browsed artist only
+			// when the release lists no artist of its own.
+			albumArtist := strings.TrimSpace(albumData.Artists)
+			if albumArtist == "" {
+				albumArtist = raw.Name
+			}
+
 			tracks := make([]AlbumTrackMetadata, 0, len(albumData.Tracks))
 			albumExplicit := false
 			for idx, tr := range albumData.Tracks {
@@ -1388,7 +1399,7 @@ func (c *SpotifyMetadataClient) formatArtistDiscographyData(ctx context.Context,
 					Artists:     tr.Artists,
 					Name:        tr.Name,
 					AlbumName:   albumData.Name,
-					AlbumArtist: raw.Name,
+					AlbumArtist: albumArtist,
 					AlbumType:   "album",
 					DurationMS:  durationMS,
 					Images:      albumData.Cover,

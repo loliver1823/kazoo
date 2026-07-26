@@ -714,6 +714,77 @@ export namespace backend {
 	        this.already_exists = source["already_exists"];
 	    }
 	}
+	export class GenreAuditRow {
+	    trackId: number;
+	    path: string;
+	    title: string;
+	    artist: string;
+	    album: string;
+	    isrc: string;
+	    current: string;
+	    proposed: string;
+	    issue: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new GenreAuditRow(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.trackId = source["trackId"];
+	        this.path = source["path"];
+	        this.title = source["title"];
+	        this.artist = source["artist"];
+	        this.album = source["album"];
+	        this.isrc = source["isrc"];
+	        this.current = source["current"];
+	        this.proposed = source["proposed"];
+	        this.issue = source["issue"];
+	    }
+	}
+	export class GenreAuditReport {
+	    scanned: number;
+	    flagged: number;
+	    repaired: number;
+	    cleared: number;
+	    unfixed: number;
+	    byIssue: Record<string, number>;
+	    rows: GenreAuditRow[];
+	
+	    static createFrom(source: any = {}) {
+	        return new GenreAuditReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.scanned = source["scanned"];
+	        this.flagged = source["flagged"];
+	        this.repaired = source["repaired"];
+	        this.cleared = source["cleared"];
+	        this.unfixed = source["unfixed"];
+	        this.byIssue = source["byIssue"];
+	        this.rows = this.convertValues(source["rows"], GenreAuditRow);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
 	export class HeaderDownloadResponse {
 	    success: boolean;
 	    message: string;

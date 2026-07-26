@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import {
     Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from "@/components/ui/dialog";
-import { FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Check, Link2, Sparkles, Download, Copy } from "lucide-react";
+import { FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Check, Link2, Sparkles, Download, Copy, Tags } from "lucide-react";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent } from "@/components/ui/context-menu";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -20,6 +20,7 @@ import {
     GetPlaylistTracks, CreatePlaylist, RenamePlaylist, DeletePlaylist, AddTracksToPlaylist, RemoveTrackFromPlaylist, SelectFolder,
     FindLibraryAlbum, GetArtistNewReleases, DeleteLibraryTracks, GetTrackDetails, RefreshTrackMetadata, OpenFolder, DeleteAlbumRefs, MaterializeAlbumRef, PurgeArtistArt,
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
+    AuditLibraryGenres, RepairLibraryGenres,
 } from "../../wailsjs/go/main/App";
 import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
@@ -318,6 +319,8 @@ export function LibraryPage() {
     const [scanning, setScanning] = useState(false);
     const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
     const [loading, setLoading] = useState(false);
+    const [fixingGenres, setFixingGenres] = useState(false);
+    const [genreProgress, setGenreProgress] = useState<{ done: number; total: number; current: string } | null>(null);
     const [foldersOpen, setFoldersOpen] = useState(false);
     const [folders, setFolders] = useState<LibFolder[]>([]);
     const searchTimer = useRef<number | null>(null);
@@ -588,6 +591,11 @@ export function LibraryPage() {
         const off = EventsOn("library:scan-progress", (p: { done: number; total: number }) => setProgress(p));
         return () => { off(); };
     }, []);
+    useEffect(() => {
+        const off = EventsOn("library:genre-progress",
+            (p: { done: number; total: number; current: string }) => setGenreProgress(p));
+        return () => { off(); };
+    }, []);
 
     const loadFolders = useCallback(async () => { try { setFolders(await GetLibraryFolders()); } catch { /* */ } }, []);
     useEffect(() => { if (foldersOpen) loadFolders(); }, [foldersOpen, loadFolders]);
@@ -743,6 +751,34 @@ export function LibraryPage() {
         finally { setScanning(false); setProgress(null); }
     };
 
+    // Two steps on purpose: the audit is free and local, the repair rewrites
+    // tags on disk. Show what would change and let it be declined.
+    const fixGenres = async () => {
+        setFixingGenres(true);
+        try {
+            const audit = await AuditLibraryGenres();
+            if (!audit.flagged) {
+                toast.success("Every genre checks out — nothing to fix.");
+                return;
+            }
+            const parts = Object.entries(audit.byIssue || {})
+                .map(([issue, n]) => `${n} ${issue.replace(/-/g, " ")}`).join(", ");
+            if (!window.confirm(
+                `${audit.flagged} of ${audit.scanned} tracks look wrong (${parts}).\n\n` +
+                `Re-checking them against MusicBrainz takes about ` +
+                `${Math.max(1, Math.round(audit.flagged * 1.1 / 60))} min and rewrites the ` +
+                `genre tag on those files. Continue?`)) {
+                return;
+            }
+            const res = await RepairLibraryGenres("gaps");
+            toast.success(
+                `Genres: ${res.repaired} filled in, ${res.cleared} corrected` +
+                (res.unfixed ? `, ${res.unfixed} left alone` : ""));
+            await Promise.all([load(), loadStats()]);
+        } catch (e) { toast.error(`Genre fix failed: ${e}`); }
+        finally { setFixingGenres(false); setGenreProgress(null); }
+    };
+
     const onSearch = (v: string) => {
         if (searchTimer.current) window.clearTimeout(searchTimer.current);
         searchTimer.current = window.setTimeout(() => setSearch(v), 250);
@@ -760,6 +796,11 @@ export function LibraryPage() {
                 {enrichProgress && (
                     <span className="flex items-center gap-1.5 text-xs text-muted-foreground mt-1">
                         <Spinner className="h-3 w-3" /> artist info {enrichProgress.done}/{enrichProgress.total}
+                    </span>
+                )}
+                {genreProgress && genreProgress.total > 0 && (
+                    <span className="flex items-center gap-1.5 text-xs text-muted-foreground mt-1">
+                        <Spinner className="h-3 w-3" /> genres {genreProgress.done}/{genreProgress.total}
                     </span>
                 )}
                 <div className="ml-auto flex items-center gap-2">
@@ -1005,6 +1046,7 @@ export function LibraryPage() {
                 open={foldersOpen} onOpenChange={setFoldersOpen}
                 folders={folders} onAdd={addFolder} onRemove={removeFolder} onRescan={rescanAll} scanning={scanning}
                 onRefreshMetadata={() => void refreshAllMetadata()} refreshing={enrichProgress !== null}
+                onFixGenres={() => void fixGenres()} fixingGenres={fixingGenres}
             />
             {sel.size > 0 && (
                 <div className="absolute bottom-5 left-1/2 -translate-x-1/2 bg-card border border-border rounded-full shadow-2xl px-3 py-2 flex items-center gap-2 z-20">
@@ -2195,10 +2237,11 @@ function normFolderPath(p: string): string {
     return p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 }
 
-function FolderManager({ open, onOpenChange, folders, onAdd, onRemove, onRescan, onRefreshMetadata, scanning, refreshing }: {
+function FolderManager({ open, onOpenChange, folders, onAdd, onRemove, onRescan, onRefreshMetadata, onFixGenres, scanning, refreshing, fixingGenres }: {
     open: boolean; onOpenChange: (o: boolean) => void; folders: LibFolder[];
     onAdd: () => void; onRemove: (p: string) => void; onRescan: () => void; onRefreshMetadata: () => void;
-    scanning: boolean; refreshing: boolean;
+    onFixGenres: () => void;
+    scanning: boolean; refreshing: boolean; fixingGenres: boolean;
 }) {
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
@@ -2236,6 +2279,11 @@ function FolderManager({ open, onOpenChange, folders, onAdd, onRemove, onRescan,
                         title="Re-pull every artist's photo, banner, bio and top tracks from Spotify (your locked edits are kept)">
                         {refreshing ? <Spinner className="h-4 w-4 mr-1.5" /> : <Sparkles className="h-4 w-4 mr-1.5" />}
                         Refresh metadata
+                    </Button>
+                    <Button variant="secondary" onClick={onFixGenres} disabled={scanning || fixingGenres || folders.length === 0}
+                        title="Find tracks with no genre, with values that aren't genres, or that disagree with the rest of their album — then re-check those against MusicBrainz">
+                        {fixingGenres ? <Spinner className="h-4 w-4 mr-1.5" /> : <Tags className="h-4 w-4 mr-1.5" />}
+                        Fix genres
                     </Button>
                 </div>
             </DialogContent>
