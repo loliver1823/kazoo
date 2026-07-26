@@ -18,7 +18,7 @@ import {
     GetArtistArtCandidates, GetAlbumArtCandidates, GetArtistSpotifyPlaylists,
     WriteBulkTrackMetadata, TrackIDsForAlbums, TrackIDsForArtists, GetImageInfo, EmbedCoverFromSource, SelectFile, GetPlaylists,
     GetPlaylistTracks, CreatePlaylist, RenamePlaylist, DeletePlaylist, AddTracksToPlaylist, RemoveTrackFromPlaylist, SelectFolder,
-    FindLibraryAlbum, GetArtistNewReleases, DeleteLibraryTracks, GetTrackDetails, RefreshTrackMetadata, OpenFolder, DeleteAlbumRefs, MaterializeAlbumRef,
+    FindLibraryAlbum, GetArtistNewReleases, DeleteLibraryTracks, GetTrackDetails, RefreshTrackMetadata, OpenFolder, DeleteAlbumRefs, MaterializeAlbumRef, PurgeArtistArt,
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
 } from "../../wailsjs/go/main/App";
 import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
@@ -386,7 +386,7 @@ export function LibraryPage() {
 
     // Delete = remove from library AND delete files from disk (with the
     // watcher auto-scanning, "remove from library only" would just re-add).
-    const [confirmDelete, setConfirmDelete] = useState<{ ids: number[]; label: string; albumId?: string } | null>(null);
+    const [confirmDelete, setConfirmDelete] = useState<{ ids: number[]; label: string; albumId?: string; artistNames?: string[] } | null>(null);
     const [infoTrackId, setInfoTrackId] = useState<number | null>(null);
     const [deleting, setDeleting] = useState(false);
     const openDeleteSelection = async () => {
@@ -399,7 +399,7 @@ export function LibraryPage() {
         } catch (e) { toast.error(`${e}`); return; }
         if (!ids.length) { toast.error("Nothing to delete"); return; }
         const noun = selKind === "albums" ? "album" : selKind === "artists" ? "artist" : "song";
-        setConfirmDelete({ ids, label: `${sel.size} ${noun}${sel.size === 1 ? "" : "s"} (${ids.length} track${ids.length === 1 ? "" : "s"})` });
+        setConfirmDelete({ ids, label: `${sel.size} ${noun}${sel.size === 1 ? "" : "s"} (${ids.length} track${ids.length === 1 ? "" : "s"})`, artistNames: selKind === "artists" ? keys : undefined });
     };
     const queuePlaylist = async (p: Playlist) => {
         try {
@@ -413,7 +413,7 @@ export function LibraryPage() {
         try {
             const ids = await TrackIDsForArtists([name]);
             if (!ids.length) { toast.error("No tracks for this artist"); return; }
-            setConfirmDelete({ ids, label: `"${name}" (${plural(ids.length, "track")})` });
+            setConfirmDelete({ ids, label: `"${name}" (${plural(ids.length, "track")})`, artistNames: [name] });
         } catch (e) { toast.error(`${e}`); }
     };
     const refreshTrackIds = async (ids: number[]) => {
@@ -450,6 +450,8 @@ export function LibraryPage() {
         try {
             const n = await DeleteLibraryTracks(confirmDelete.ids);
             if (confirmDelete.albumId) await DeleteAlbumRefs(confirmDelete.albumId).catch(() => { });
+            // Deleting an artist also purges their cached art/bio/match.
+            for (const name of confirmDelete.artistNames || []) await PurgeArtistArt(name).catch(() => { });
             toast.success(`Deleted ${n} track${n === 1 ? "" : "s"} from library and disk`);
             setConfirmDelete(null);
             clearSel();

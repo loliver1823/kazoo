@@ -338,6 +338,12 @@ func (a *App) EnqueueDownload(item backend.DownloadItem) string {
 	return backend.AddToQueueEx(item)
 }
 
+// PurgeArtistArt drops an artist's cached art/bio/Spotify match — called
+// after the artist's tracks are deleted so nothing of them lingers.
+func (a *App) PurgeArtistArt(name string) {
+	backend.PurgeArtistArt(name)
+}
+
 // MaterializeAlbumRef turns a linked (borrowed) album track into a real
 // file: the recording is already on disk under another album, so it's
 // copied into this album's folder and retagged — nothing is re-downloaded.

@@ -1315,6 +1315,43 @@ func DeleteAlbumRef(albumID string, trackID int64) {
 	}
 }
 
+// PurgeArtistArt removes an artist's cached metadata (thumbnail, banner,
+// bio, Spotify match) after the artist is deleted from the library.
+// Fold-aware, so Unicode spelling variants purge together; image files are
+// only removed when no other artist row still references them.
+func PurgeArtistArt(name string) {
+	if libDB == nil || strings.TrimSpace(name) == "" {
+		return
+	}
+	key := artistFoldKey(name)
+	rows, err := libDB.Query("SELECT name, path, banner FROM artist_art")
+	if err != nil {
+		return
+	}
+	type hit struct{ name, img, banner string }
+	hits := []hit{}
+	for rows.Next() {
+		var n, img, banner string
+		if rows.Scan(&n, &img, &banner) == nil && artistFoldKey(n) == key {
+			hits = append(hits, hit{n, img, banner})
+		}
+	}
+	rows.Close()
+	for _, h := range hits {
+		libDB.Exec("DELETE FROM artist_art WHERE name=?", h.name)
+		for _, f := range []string{strings.TrimSpace(h.img), strings.TrimSpace(h.banner)} {
+			if f == "" {
+				continue
+			}
+			var shared int
+			libDB.QueryRow("SELECT COUNT(*) FROM artist_art WHERE path=? OR banner=?", f, f).Scan(&shared)
+			if shared == 0 {
+				os.Remove(f)
+			}
+		}
+	}
+}
+
 // rekeyAlbumRefs migrates refs stored under the store's album id (v1.2.9 —
 // v1.2.12) to the library album key, so old virtual memberships merge with
 // real album entries like new ones do.
@@ -1715,6 +1752,10 @@ func DeleteLibraryTracks(ids []int64) (int, error) {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 				continue
 			}
+			// Same-stem sidecars (lyrics) were written for this file and are
+			// junk without it — a protected root never gets folder cleanup,
+			// so orphans there would linger forever otherwise.
+			os.Remove(strings.TrimSuffix(path, filepath.Ext(path)) + ".lrc")
 			dirs[filepath.Dir(path)] = true
 		}
 		libDB.Exec("DELETE FROM track_artists WHERE track_id = ?", id)

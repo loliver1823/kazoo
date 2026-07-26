@@ -243,6 +243,8 @@ export function OpenSpotifyPlaylist(arg1:string):Promise<backend.SyncedPlaylist>
 
 export function PreviewRenameFiles(arg1:Array<string>,arg2:string):Promise<Array<backend.RenamePreview>>;
 
+export function PurgeArtistArt(arg1:string):Promise<void>;
+
 export function Quit():Promise<void>;
 
 export function ReadEmbeddedLyrics(arg1:string):Promise<backend.EmbeddedLyrics>;

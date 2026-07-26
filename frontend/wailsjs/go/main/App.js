@@ -482,6 +482,10 @@ export function PreviewRenameFiles(arg1, arg2) {
   return window['go']['main']['App']['PreviewRenameFiles'](arg1, arg2);
 }
 
+export function PurgeArtistArt(arg1) {
+  return window['go']['main']['App']['PurgeArtistArt'](arg1);
+}
+
 export function Quit() {
   return window['go']['main']['App']['Quit']();
 }
