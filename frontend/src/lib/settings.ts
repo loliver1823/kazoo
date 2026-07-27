@@ -16,7 +16,7 @@ export type FontOption = {
     url?: string;
 };
 export type FolderPreset = "none" | "artist" | "album" | "year-album" | "year-artist-album" | "artist-album" | "artist-year-album" | "artist-year-nested-album" | "album-artist" | "album-artist-album" | "album-artist-year-album" | "album-artist-year-nested-album" | "year" | "year-artist" | "custom";
-export type FilenamePreset = "title" | "title-artist" | "artist-title" | "track-title" | "track-title-artist" | "track-artist-title" | "title-album-artist" | "track-title-album-artist" | "artist-album-title" | "track-dash-title" | "disc-track-title" | "disc-track-title-artist" | "custom";
+export type FilenamePreset = "title" | "title-artist" | "artist-title" | "track-title" | "track-title-artist" | "track-artist-title" | "title-album-artist" | "track-title-album-artist" | "artist-album-title" | "track-dash-title" | "disc-track-title" | "disc-track-title-artist" | "disc-track-artist-title" | "custom";
 export type ExistingFileCheckMode = "filename" | "isrc";
 export interface Settings {
     downloadPath: string;
@@ -35,6 +35,10 @@ export interface Settings {
     filenameTemplate: string;
     albumFilenameTemplate: string;
     useSeparateAlbumFilename: boolean;
+    // Set once the disc/track prefix default has been applied, so someone
+    // who deliberately goes back to the old naming is not migrated again on
+    // the next launch.
+    filenameDiscPrefixMigrated?: boolean;
     filenameFormat?: "title-artist" | "artist-title" | "title";
     artistSubfolder?: boolean;
     albumSubfolder?: boolean;
@@ -137,6 +141,10 @@ export const FILENAME_PRESETS: Record<FilenamePreset, {
         label: "Disc-Track. Title - Artist",
         template: "{disc}-{track}. {title} - {artist}",
     },
+    "disc-track-artist-title": {
+        label: "Disc-Track. Artist - Title",
+        template: "{disc}-{track}. {artist} - {title}",
+    },
     custom: { label: "Custom...", template: "{title} - {artist}" },
 };
 export interface TemplateToken {
@@ -198,9 +206,9 @@ export const DEFAULT_SETTINGS: Settings = {
     customFonts: [],
     folderPreset: "none",
     folderTemplate: "{album_artist}/[{year}] {album}",
-    filenamePreset: "title-artist",
-    filenameTemplate: "{artist} - {title}",
-    albumFilenameTemplate: "{track}. {title}",
+    filenamePreset: "disc-track-artist-title",
+    filenameTemplate: "{disc}-{track}. {artist} - {title}",
+    albumFilenameTemplate: "{disc}-{track}. {title}",
     useSeparateAlbumFilename: false,
     trackNumber: false,
     sfxEnabled: true,
@@ -627,6 +635,20 @@ function normalizeSettingsPayload(settings: SettingsPayload): SettingsPayload {
         else {
             normalized.filenamePreset = "title";
             normalized.filenameTemplate = "{title}";
+        }
+    }
+    // The default filename gained a disc/track prefix. Anyone still on the
+    // old default moves to the new one; a template that was chosen
+    // deliberately is left exactly as it was set, and the flag means this
+    // happens once rather than every launch.
+    if (!normalized.filenameDiscPrefixMigrated) {
+        normalized.filenameDiscPrefixMigrated = true;
+        if (normalized.filenameTemplate === "{artist} - {title}") {
+            normalized.filenamePreset = "disc-track-artist-title";
+            normalized.filenameTemplate = "{disc}-{track}. {artist} - {title}";
+        }
+        if (normalized.albumFilenameTemplate === "{track}. {title}") {
+            normalized.albumFilenameTemplate = "{disc}-{track}. {title}";
         }
     }
     delete normalized.tidalVariant;

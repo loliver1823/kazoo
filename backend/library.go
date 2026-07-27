@@ -1502,11 +1502,23 @@ type OrganizeTrackRow struct {
 	Album       string
 	AlbumArtist string
 	Year        int
+	// Filename fields: the organizer renames as well as moves, so an edited
+	// track number reaches the file name and not just the tag.
+	Title       string
+	Artist      string
+	TrackNo     int
+	DiscNo      int
+	TotalDiscs  int
+	ISRC        string
+	ReleaseDate string
 }
 
 // TracksForOrganize returns every track's location + album identity.
 func TracksForOrganize() ([]OrganizeTrackRow, error) {
-	return organizeRowsQuery("SELECT id, path, album, album_artist, year FROM tracks")
+	return organizeRowsQuery(`SELECT t.id, t.path, t.album, t.album_artist, t.year,
+	COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.track_no,0), COALESCE(t.disc_no,0),
+	COALESCE((SELECT MAX(d.disc_no) FROM tracks d WHERE d.album_id=t.album_id),0),
+	COALESCE(t.isrc,'') FROM tracks t`)
 }
 
 // TracksForOrganizeByIDs is TracksForOrganize for a specific set of tracks —
@@ -1519,7 +1531,10 @@ func TracksForOrganizeByIDs(ids []int64) ([]OrganizeTrackRow, error) {
 	for i, id := range ids {
 		args[i] = id
 	}
-	return organizeRowsQuery("SELECT id, path, album, album_artist, year FROM tracks WHERE id IN ("+inPlaceholders(len(ids))+")", args...)
+	return organizeRowsQuery(`SELECT t.id, t.path, t.album, t.album_artist, t.year,
+	COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.track_no,0), COALESCE(t.disc_no,0),
+	COALESCE((SELECT MAX(d.disc_no) FROM tracks d WHERE d.album_id=t.album_id),0),
+	COALESCE(t.isrc,'') FROM tracks t`+" WHERE t.id IN ("+inPlaceholders(len(ids))+")", args...)
 }
 
 // TrackIDsForPaths maps file paths back to library row ids (case-insensitive,
@@ -1550,7 +1565,8 @@ func organizeRowsQuery(q string, args ...any) ([]OrganizeTrackRow, error) {
 	out := []OrganizeTrackRow{}
 	for rows.Next() {
 		var t OrganizeTrackRow
-		if rows.Scan(&t.ID, &t.Path, &t.Album, &t.AlbumArtist, &t.Year) == nil {
+		if rows.Scan(&t.ID, &t.Path, &t.Album, &t.AlbumArtist, &t.Year,
+			&t.Title, &t.Artist, &t.TrackNo, &t.DiscNo, &t.TotalDiscs, &t.ISRC) == nil {
 			out = append(out, t)
 		}
 	}
@@ -2365,4 +2381,18 @@ func RemoveMissingTracks() (int, error) {
 		libDB.Exec("DELETE FROM track_artists WHERE track_id=?", id)
 	}
 	return len(gone), nil
+}
+
+// MaxDiscForAlbum is how many discs an album actually has on disk. Used to
+// decide whether a disc number belongs in a filename: on a single-disc album
+// every track is disc 1 and saying so adds nothing.
+func MaxDiscForAlbum(albumID string) int {
+	if libDB == nil || strings.TrimSpace(albumID) == "" {
+		return 0
+	}
+	var max int
+	if libDB.QueryRow("SELECT COALESCE(MAX(disc_no),0) FROM tracks WHERE album_id=?", albumID).Scan(&max) != nil {
+		return 0
+	}
+	return max
 }

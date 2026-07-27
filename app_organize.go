@@ -51,6 +51,33 @@ func (a *App) OrganizeLibraryFolders() (OrganizeResult, error) {
 	return a.organizeRows(tracks)
 }
 
+// PreviewLibraryOrganize reports what a full organize would rename, without
+// touching anything. Renaming thousands of files off a template is not
+// something to find out about afterwards.
+func (a *App) PreviewLibraryOrganize(limit int) ([]string, error) {
+	tracks, err := backend.TracksForOrganize()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 40
+	}
+	rs := a.loadRunnerSettings()
+	out := []string{}
+	for _, t := range tracks {
+		oldBase := filepath.Base(t.Path)
+		newBase := renamedBase(rs, t, filepath.Ext(t.Path))
+		if oldBase == newBase {
+			continue
+		}
+		out = append(out, oldBase+"  ->  "+newBase)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 // organizeTrackIDs re-files just the given tracks — the auto-trigger after
 // metadata edits, so a renamed album's files follow it immediately.
 func (a *App) organizeTrackIDs(ids []int64) {
@@ -61,6 +88,42 @@ func (a *App) organizeTrackIDs(ids []int64) {
 	if _, err := a.organizeRows(rows); err != nil {
 		backend.Dbgf("auto-organize failed: %v\n", err)
 	}
+}
+
+// renamedBase renders a track's file name from the current filename template,
+// keeping the extension it already has. Falls back to the existing name when
+// the template yields nothing usable — an unnamed file is worse than an
+// inconsistently named one.
+func renamedBase(rs runnerSettings, t backend.OrganizeTrackRow, ext string) string {
+	// Library tracks are always in an album, so the album template applies
+	// whenever it is switched on — same rule the queue uses, or organizing
+	// would rename a track to something a download would never produce.
+	format := strings.TrimSpace(rs.filenameTemplate)
+	if rs.useSeparateAlbumFile && strings.TrimSpace(rs.albumFilenameTemplate) != "" {
+		format = strings.TrimSpace(rs.albumFilenameTemplate)
+	}
+	if format == "" {
+		return filepath.Base(t.Path)
+	}
+	format = backend.ApplyExtraFilenameTokens(format, t.Artist, 0, t.TotalDiscs)
+	format = backend.ApplyFilenameContextTokens(format, "", "", "", "")
+
+	artist := t.Artist
+	albumArtist := t.AlbumArtist
+	if rs.useFirstArtistOnly {
+		artist = firstArtist(artist)
+		albumArtist = firstArtist(albumArtist)
+	}
+	year := ""
+	if t.Year > 0 {
+		year = fmt.Sprintf("%d", t.Year)
+	}
+	name := backend.BuildExpectedFilenameBase(t.Title, artist, t.Album, albumArtist, year,
+		format, t.ISRC, rs.trackNumber, t.TrackNo, t.DiscNo, t.TotalDiscs)
+	if strings.TrimSpace(name) == "" {
+		return filepath.Base(t.Path)
+	}
+	return name + ext
 }
 
 func (a *App) organizeRows(tracks []backend.OrganizeTrackRow) (OrganizeResult, error) {
@@ -117,6 +180,10 @@ func (a *App) organizeRows(tracks []backend.OrganizeTrackRow) (OrganizeResult, e
 			continue
 		}
 		destDir := filepath.Join(append([]string{root}, segs...)...)
+		// Rename as well as move. A track or disc number corrected in the
+		// metadata editor has to reach the file name too, or the tag and the
+		// name disagree and sorting a folder by name stops matching the album.
+		subPath = filepath.Join(filepath.Dir(subPath), renamedBase(rs, t, filepath.Ext(t.Path)))
 		dest := filepath.Join(destDir, subPath)
 		if strings.EqualFold(dest, t.Path) {
 			res.Skipped++

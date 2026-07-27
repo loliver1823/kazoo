@@ -34,7 +34,38 @@ func ApplyFilenameContextTokens(template, category, playlist, creator, upc strin
 	return template
 }
 
-func buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner, isrc string, includeTrackNumber bool, position, discNumber int, useAlbumTrackNumber bool) string {
+// showDiscNumber decides whether a disc belongs in the filename.
+//
+// A disc number is only information when there is more than one disc: every
+// single-disc album is disc 1, and prefixing all of them with "1-" is noise.
+// But disc 1 OF THREE does belong there, so the count is what decides, not
+// the number. When the count is unknown, a disc above the first is still
+// worth showing — that much is unambiguous on its own.
+func showDiscNumber(discNumber, totalDiscs int) bool {
+	if discNumber <= 0 {
+		return false
+	}
+	if totalDiscs > 0 {
+		return totalDiscs > 1
+	}
+	return discNumber > 1
+}
+
+// dropToken removes a template token along with whatever separator trails it,
+// so a blank disc leaves "05. Title" and not "-05. Title".
+func dropToken(template, token string) string {
+	quoted := regexp.QuoteMeta(token)
+	for _, pattern := range []string{
+		quoted + `\s*[-–—.]\s*`, // "{disc}-", "{disc}. ", "{disc} — "
+		quoted + `\s+`,
+		quoted,
+	} {
+		template = regexp.MustCompile(pattern).ReplaceAllString(template, "")
+	}
+	return template
+}
+
+func buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner, isrc string, includeTrackNumber bool, position, discNumber, totalDiscs int, useAlbumTrackNumber bool) string {
 	safeTitle := SanitizeFilename(trackName)
 	safeArtist := SanitizeFilename(artistName)
 	safeAlbum := SanitizeFilename(albumName)
@@ -63,19 +94,16 @@ func buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, r
 		filename = strings.ReplaceAll(filename, "{creator}", safeCreator)
 		filename = strings.ReplaceAll(filename, "{isrc}", safeISRC)
 
-		if discNumber > 0 {
+		if showDiscNumber(discNumber, totalDiscs) {
 			filename = strings.ReplaceAll(filename, "{disc}", fmt.Sprintf("%d", discNumber))
 		} else {
-			filename = strings.ReplaceAll(filename, "{disc}", "")
+			filename = dropToken(filename, "{disc}")
 		}
 
 		if position > 0 {
 			filename = strings.ReplaceAll(filename, "{track}", fmt.Sprintf("%02d", position))
 		} else {
-
-			filename = regexp.MustCompile(`\{track\}\.\s*`).ReplaceAllString(filename, "")
-			filename = regexp.MustCompile(`\{track\}\s*-\s*`).ReplaceAllString(filename, "")
-			filename = regexp.MustCompile(`\{track\}\s*`).ReplaceAllString(filename, "")
+			filename = dropToken(filename, "{track}")
 		}
 	} else {
 
@@ -96,13 +124,21 @@ func buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, r
 	return filename
 }
 
-func BuildExpectedFilename(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner string, includeTrackNumber bool, position, discNumber int, useAlbumTrackNumber bool, extra ...string) string {
+func BuildExpectedFilename(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner string, includeTrackNumber bool, position, discNumber, totalDiscs int, useAlbumTrackNumber bool, extra ...string) string {
 	isrc := ""
 	if len(extra) > 0 {
 		isrc = extra[0]
 	}
 
-	return buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner, isrc, includeTrackNumber, position, discNumber, useAlbumTrackNumber) + ".flac"
+	return buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner, isrc, includeTrackNumber, position, discNumber, totalDiscs, useAlbumTrackNumber) + ".flac"
+}
+
+// BuildExpectedFilenameBase is BuildExpectedFilename without the extension,
+// for callers that supply their own (the organizer keeps whatever the file
+// already is rather than assuming FLAC).
+func BuildExpectedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, isrc string, includeTrackNumber bool, position, discNumber, totalDiscs int) string {
+	return buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate,
+		filenameFormat, "", "", isrc, includeTrackNumber, position, discNumber, totalDiscs, true)
 }
 
 func ResolveOutputPathForDownload(path string, redownloadWithSuffix bool) (string, bool) {

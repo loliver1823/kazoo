@@ -85,7 +85,8 @@ func MaterializeAlbumRef(albumID string, trackID int64, fallbackDir, downloadRoo
 		dateTag = d
 	}
 	name := BuildExpectedFilename(src.Title, src.Artist, ref.Album, ref.AlbumArtist, year,
-		filenameFormat, "", "", includeTrackNumber && ref.TrackNo > 0, ref.TrackNo, ref.DiscNo, true, src.ISRC)
+		filenameFormat, "", "", includeTrackNumber && ref.TrackNo > 0, ref.TrackNo, ref.DiscNo,
+		MaxDiscForAlbum(albumID), true, src.ISRC)
 	name = strings.TrimSuffix(name, ".flac") + filepath.Ext(src.Path)
 	destPath := filepath.Join(destDir, name)
 	if _, err := os.Stat(destPath); err == nil {

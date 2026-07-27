@@ -490,6 +490,10 @@ export function OrganizeLibraryFolders() {
   return window['go']['main']['App']['OrganizeLibraryFolders']();
 }
 
+export function PreviewLibraryOrganize(arg1) {
+  return window['go']['main']['App']['PreviewLibraryOrganize'](arg1);
+}
+
 export function PreviewRenameFiles(arg1, arg2) {
   return window['go']['main']['App']['PreviewRenameFiles'](arg1, arg2);
 }

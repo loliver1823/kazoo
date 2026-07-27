@@ -1350,7 +1350,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 	}
 
 	if req.TrackName != "" && req.ArtistName != "" {
-		expectedFilename := backend.BuildExpectedFilename(req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.FilenameFormat, req.PlaylistName, req.PlaylistOwner, req.TrackNumber, req.Position, req.SpotifyDiscNumber, req.UseAlbumTrackNumber, req.ISRC)
+		expectedFilename := backend.BuildExpectedFilename(req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.FilenameFormat, req.PlaylistName, req.PlaylistOwner, req.TrackNumber, req.Position, req.SpotifyDiscNumber, req.SpotifyTotalDiscs, req.UseAlbumTrackNumber, req.ISRC)
 		expectedPath := filepath.Join(req.OutputDir, expectedFilename)
 
 		if !backend.GetRedownloadWithSuffixSetting() {
@@ -3093,6 +3093,7 @@ func (a *App) CheckFilesExistence(outputDir string, rootDir string, tracks []Che
 				t.IncludeTrackNumber,
 				trackNumber,
 				t.DiscNumber,
+				t.TotalDiscs,
 				t.UseAlbumTrackNumber,
 				isrc,
 			)

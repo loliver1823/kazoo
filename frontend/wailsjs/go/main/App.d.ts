@@ -247,6 +247,8 @@ export function OpenSpotifyPlaylist(arg1:string):Promise<backend.SyncedPlaylist>
 
 export function OrganizeLibraryFolders():Promise<main.OrganizeResult>;
 
+export function PreviewLibraryOrganize(arg1:number):Promise<Array<string>>;
+
 export function PreviewRenameFiles(arg1:Array<string>,arg2:string):Promise<Array<backend.RenamePreview>>;
 
 export function PurgeArtistArt(arg1:string):Promise<void>;

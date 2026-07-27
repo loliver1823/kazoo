@@ -81,8 +81,40 @@ func SanitizeSettingsMap(settings map[string]interface{}) map[string]interface{}
 	sanitized["customTidalApi"] = customAPI
 	sanitized["downloader"] = sanitizeDownloaderValue(sanitized["downloader"])
 	sanitized["autoOrder"] = sanitizeAutoOrderValue(sanitized["autoOrder"])
+	applyFilenameDiscPrefixDefault(sanitized)
 
 	return sanitized
+}
+
+// Filename templates before and after the disc/track prefix became default.
+const (
+	legacyFilenameTemplate      = "{artist} - {title}"
+	legacyAlbumFilenameTemplate = "{track}. {title}"
+	discPrefixFilenameTemplate  = "{disc}-{track}. {artist} - {title}"
+	discPrefixAlbumTemplate     = "{disc}-{track}. {title}"
+)
+
+// applyFilenameDiscPrefixDefault moves anyone still on the old default
+// filename onto the disc/track-prefixed one.
+//
+// This has to happen here rather than only in the settings UI: the download
+// queue and the library organizer read the stored settings directly, so a
+// migration that runs when Settings is opened would leave them naming files
+// the old way until someone happened to visit that screen — and the two
+// would disagree in the meantime. A template that was chosen deliberately is
+// left alone, and the flag the UI writes on save stops a deliberate return
+// to the old naming being undone on the next load.
+func applyFilenameDiscPrefixDefault(settings map[string]interface{}) {
+	if migrated, ok := settings["filenameDiscPrefixMigrated"].(bool); ok && migrated {
+		return
+	}
+	if v, ok := settings["filenameTemplate"].(string); ok && v == legacyFilenameTemplate {
+		settings["filenameTemplate"] = discPrefixFilenameTemplate
+		settings["filenamePreset"] = "disc-track-artist-title"
+	}
+	if v, ok := settings["albumFilenameTemplate"].(string); ok && v == legacyAlbumFilenameTemplate {
+		settings["albumFilenameTemplate"] = discPrefixAlbumTemplate
+	}
 }
 
 func CleanupLegacyTidalPublicAPIState() error {
