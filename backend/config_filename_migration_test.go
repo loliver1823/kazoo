@@ -14,8 +14,19 @@ func TestFilenameDiscPrefixDefaultUpgradesTheOldDefault(t *testing.T) {
 	if s["albumFilenameTemplate"] != discPrefixAlbumTemplate {
 		t.Fatalf("albumFilenameTemplate = %v", s["albumFilenameTemplate"])
 	}
-	if s["filenamePreset"] != "disc-track-artist-title" {
+	if s["filenamePreset"] != "disc-track-title" {
 		t.Fatalf("preset = %v, want it to match the template", s["filenamePreset"])
+	}
+}
+
+func TestFilenameDiscPrefixDefaultDropsTheArtistFromTheInterimDefault(t *testing.T) {
+	// The prefix shipped for an hour with the artist still in it. Files sit
+	// under "<Album Artist>/[Year] Album" already, so nobody should be left
+	// carrying the artist twice.
+	s := map[string]interface{}{"filenameTemplate": interimFilenameTemplate}
+	applyFilenameDiscPrefixDefault(s)
+	if s["filenameTemplate"] != discPrefixFilenameTemplate {
+		t.Fatalf("filenameTemplate = %v, want the artist dropped", s["filenameTemplate"])
 	}
 }
 

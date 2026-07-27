@@ -87,11 +87,16 @@ func SanitizeSettingsMap(settings map[string]interface{}) map[string]interface{}
 }
 
 // Filename templates before and after the disc/track prefix became default.
+// The artist is deliberately not in the new one: files already live under
+// "<Album Artist>/[Year] Album", so repeating it in every file name is noise.
 const (
 	legacyFilenameTemplate      = "{artist} - {title}"
 	legacyAlbumFilenameTemplate = "{track}. {title}"
-	discPrefixFilenameTemplate  = "{disc}-{track}. {artist} - {title}"
-	discPrefixAlbumTemplate     = "{disc}-{track}. {title}"
+	// Briefly the default between the prefix landing and the artist being
+	// dropped from it. Migrated too, so nobody is left carrying it.
+	interimFilenameTemplate    = "{disc}-{track}. {artist} - {title}"
+	discPrefixFilenameTemplate = "{disc}-{track}. {title}"
+	discPrefixAlbumTemplate    = "{disc}-{track}. {title}"
 )
 
 // applyFilenameDiscPrefixDefault moves anyone still on the old default
@@ -108,9 +113,10 @@ func applyFilenameDiscPrefixDefault(settings map[string]interface{}) {
 	if migrated, ok := settings["filenameDiscPrefixMigrated"].(bool); ok && migrated {
 		return
 	}
-	if v, ok := settings["filenameTemplate"].(string); ok && v == legacyFilenameTemplate {
+	if v, ok := settings["filenameTemplate"].(string); ok &&
+		(v == legacyFilenameTemplate || v == interimFilenameTemplate) {
 		settings["filenameTemplate"] = discPrefixFilenameTemplate
-		settings["filenamePreset"] = "disc-track-artist-title"
+		settings["filenamePreset"] = "disc-track-title"
 	}
 	if v, ok := settings["albumFilenameTemplate"].(string); ok && v == legacyAlbumFilenameTemplate {
 		settings["albumFilenameTemplate"] = discPrefixAlbumTemplate

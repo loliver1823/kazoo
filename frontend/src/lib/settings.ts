@@ -206,8 +206,8 @@ export const DEFAULT_SETTINGS: Settings = {
     customFonts: [],
     folderPreset: "none",
     folderTemplate: "{album_artist}/[{year}] {album}",
-    filenamePreset: "disc-track-artist-title",
-    filenameTemplate: "{disc}-{track}. {artist} - {title}",
+    filenamePreset: "disc-track-title",
+    filenameTemplate: "{disc}-{track}. {title}",
     albumFilenameTemplate: "{disc}-{track}. {title}",
     useSeparateAlbumFilename: false,
     trackNumber: false,
@@ -643,9 +643,13 @@ function normalizeSettingsPayload(settings: SettingsPayload): SettingsPayload {
     // happens once rather than every launch.
     if (!normalized.filenameDiscPrefixMigrated) {
         normalized.filenameDiscPrefixMigrated = true;
-        if (normalized.filenameTemplate === "{artist} - {title}") {
-            normalized.filenamePreset = "disc-track-artist-title";
-            normalized.filenameTemplate = "{disc}-{track}. {artist} - {title}";
+        // The artist is deliberately not here: files already live under
+        // "<Album Artist>/[Year] Album", so repeating it in every file name
+        // is noise. The second template was briefly the default in between.
+        if (normalized.filenameTemplate === "{artist} - {title}"
+            || normalized.filenameTemplate === "{disc}-{track}. {artist} - {title}") {
+            normalized.filenamePreset = "disc-track-title";
+            normalized.filenameTemplate = "{disc}-{track}. {title}";
         }
         if (normalized.albumFilenameTemplate === "{track}. {title}") {
             normalized.albumFilenameTemplate = "{disc}-{track}. {title}";
