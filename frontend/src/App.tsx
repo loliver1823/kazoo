@@ -124,7 +124,7 @@ function App() {
         if (!updateInfo?.asset_url || isApplyingUpdate) return;
         setIsApplyingUpdate(true);
         try {
-            const message = await (window as any)["go"]["main"]["App"]["ApplyUpdate"](updateInfo.asset_url);
+            const message = await (window as any)["go"]["main"]["App"]["ApplyUpdate"]();
             toast.info(message || "Update ready");
             // On Windows/Linux the app quits itself and relaunches updated.
         } catch (err) {

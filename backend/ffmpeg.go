@@ -477,7 +477,11 @@ func downloadWithFallback(urls []string, destDir string, progressCallback func(i
 	return fmt.Errorf("all download attempts failed: %w", lastErr)
 }
 
-func downloadAndExtract(url, destDir string, progressCallback func(int), progressStart, progressEnd int) error {
+func downloadAndExtract(dlURL, destDir string, progressCallback func(int), progressStart, progressEnd int) error {
+	// AUD-002: validate that the URL points to a trusted host over HTTPS.
+	if err := validateDownloadURL(dlURL); err != nil {
+		return fmt.Errorf("FFmpeg download URL rejected: %w", err)
+	}
 
 	tmpFile, err := os.CreateTemp("", "ffmpeg-*")
 	if err != nil {
@@ -486,8 +490,8 @@ func downloadAndExtract(url, destDir string, progressCallback func(int), progres
 	defer os.Remove(tmpFile.Name())
 	defer tmpFile.Close()
 
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", url, nil)
+	client := &http.Client{CheckRedirect: restrictRedirects}
+	req, err := http.NewRequest("GET", dlURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -583,13 +587,13 @@ func downloadAndExtract(url, destDir string, progressCallback func(int), progres
 	}
 	Dbgf("[FFmpeg] Extracting...\n")
 
-	if strings.HasSuffix(url, ".tar.xz") {
+	if strings.HasSuffix(dlURL, ".tar.xz") {
 		return extractTarXz(tmpFile.Name(), destDir)
 	}
-	if strings.HasSuffix(url, ".zip") {
+	if strings.HasSuffix(dlURL, ".zip") {
 		return extractZip(tmpFile.Name(), destDir)
 	}
-	return fmt.Errorf("unsupported archive format for %s", url)
+	return fmt.Errorf("unsupported archive format for %s", dlURL)
 }
 
 func extractZip(zipPath, destDir string) error {

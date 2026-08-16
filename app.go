@@ -439,8 +439,8 @@ func (a *App) CheckForUpdate() (backend.UpdateInfo, error) {
 // ApplyUpdate downloads and stages the new binary. When the swap needs the
 // process gone (Windows/Linux) the app quits itself after a short delay so
 // the frontend can show the "restarting" state first.
-func (a *App) ApplyUpdate(assetURL string) (string, error) {
-	restarting, message, err := backend.ApplyUpdate(assetURL)
+func (a *App) ApplyUpdate() (string, error) {
+	restarting, message, err := backend.ApplyUpdate()
 	if err != nil {
 		return "", err
 	}
