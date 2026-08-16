@@ -304,11 +304,16 @@ func ApplyUpdate() (restarting bool, message string, err error) {
 		return false, "", fmt.Errorf("asset URL rejected: %w", err)
 	}
 
-	// Fetch the checksum manifest from the same release.
+	// Fetch the checksum manifest from the same release. Missing manifest
+	// or missing entry = fail closed: the audit requires independently
+	// verifiable authenticity before installing an executable.
 	checksums := fetchChecksumsFromRelease(info.release)
-	expectedHash := ""
-	if checksums != nil {
-		expectedHash = checksums[info.AssetName]
+	if checksums == nil {
+		return false, "", fmt.Errorf("release has no SHA256SUMS manifest — update refused (AUD-002: unsigned artifacts are not installable)")
+	}
+	expectedHash, ok := checksums[info.AssetName]
+	if !ok || expectedHash == "" {
+		return false, "", fmt.Errorf("SHA256SUMS does not contain an entry for %s — update refused", info.AssetName)
 	}
 
 	switch runtime.GOOS {
@@ -323,7 +328,7 @@ func ApplyUpdate() (restarting bool, message string, err error) {
 		if err != nil {
 			return false, "", err
 		}
-		if expectedHash != "" && digest != expectedHash {
+		if digest != expectedHash {
 			os.Remove(newExe)
 			return false, "", fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expectedHash, digest)
 		}
@@ -357,7 +362,7 @@ func ApplyUpdate() (restarting bool, message string, err error) {
 		if err != nil {
 			return false, "", err
 		}
-		if expectedHash != "" && digest != expectedHash {
+		if digest != expectedHash {
 			os.Remove(newFile)
 			return false, "", fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expectedHash, digest)
 		}
@@ -381,7 +386,7 @@ func ApplyUpdate() (restarting bool, message string, err error) {
 		if err != nil {
 			return false, "", err
 		}
-		if expectedHash != "" && digest != expectedHash {
+		if digest != expectedHash {
 			os.Remove(dest)
 			return false, "", fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expectedHash, digest)
 		}

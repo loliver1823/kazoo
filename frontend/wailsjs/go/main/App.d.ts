@@ -9,7 +9,7 @@ export function AddToDownloadQueue(arg1:string,arg2:string,arg3:string,arg4:stri
 
 export function AddTracksToPlaylist(arg1:number,arg2:Array<number>):Promise<number>;
 
-export function ApplyUpdate(arg1:string):Promise<string>;
+export function ApplyUpdate():Promise<string>;
 
 export function AuditLibraryGenres():Promise<backend.GenreAuditReport>;
 

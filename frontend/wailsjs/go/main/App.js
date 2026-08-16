@@ -14,8 +14,8 @@ export function AddTracksToPlaylist(arg1, arg2) {
   return window['go']['main']['App']['AddTracksToPlaylist'](arg1, arg2);
 }
 
-export function ApplyUpdate(arg1) {
-  return window['go']['main']['App']['ApplyUpdate'](arg1);
+export function ApplyUpdate() {
+  return window['go']['main']['App']['ApplyUpdate']();
 }
 
 export function AuditLibraryGenres() {

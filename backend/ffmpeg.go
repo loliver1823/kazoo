@@ -415,6 +415,13 @@ func getFFmpegDownloadURLs() ([]string, []string, error) {
 	}
 }
 
+// maxFFmpegDownloadBytes is the maximum size for a single FFmpeg archive.
+// FFmpeg zips are typically 30-60 MB; this caps at 150 MB.
+const maxFFmpegDownloadBytes = 150 * 1024 * 1024
+
+// ffmpegDownloadTimeout bounds the entire download+extract operation.
+const ffmpegDownloadTimeout = 10 * time.Minute
+
 func DownloadFFmpeg(progressCallback func(int)) error {
 	if runtime.GOOS == "android" {
 		return fmt.Errorf("FFmpeg can't be installed on Android — the OS only allows executing code bundled in the app")
@@ -490,7 +497,10 @@ func downloadAndExtract(dlURL, destDir string, progressCallback func(int), progr
 	defer os.Remove(tmpFile.Name())
 	defer tmpFile.Close()
 
-	client := &http.Client{CheckRedirect: restrictRedirects}
+	client := &http.Client{
+		Timeout:       ffmpegDownloadTimeout,
+		CheckRedirect: restrictRedirects,
+	}
 	req, err := http.NewRequest("GET", dlURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
@@ -528,6 +538,9 @@ func downloadAndExtract(dlURL, destDir string, progressCallback func(int), progr
 				return fmt.Errorf("failed to write to temp file: %w", writeErr)
 			}
 			downloaded += int64(n)
+			if downloaded > maxFFmpegDownloadBytes {
+				return fmt.Errorf("FFmpeg download exceeds %d bytes — aborting", maxFFmpegDownloadBytes)
+			}
 
 			mbDownloaded := float64(downloaded) / (1024 * 1024)
 			now := time.Now()

@@ -5,23 +5,28 @@ package main
 // impersonates the Wails bridge.
 //
 // AUD-001 security model:
-//   - Every API/WebSocket request must carry a per-launch cryptographic token.
+//   - A per-launch cryptographic secret bootstraps an HttpOnly session cookie.
+//   - Every route — API, WebSocket, media, static — requires the cookie.
 //   - Only methods in the explicit allowlist are callable; reflection is gone.
-//   - Host and Origin are validated against loopback.
-//   - POST + application/json only; request bodies are capped.
+//   - Host and Origin are validated against loopback on every route.
+//   - POST + application/json only on API; exact arity, strict JSON decoding.
 //   - Handler panics are recovered and logged safely.
 //   - The HTTP server has read, write, and idle timeouts.
 //   - File-read, updater, process-control, and filesystem-mutation methods
 //     are excluded from the allowlist entirely.
+//   - Methods that accept raw filesystem paths are removed; only library IDs
+//     and configured roots are accepted.
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -34,15 +39,17 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Launch token
+// Launch secret + session cookie
 // ---------------------------------------------------------------------------
 
-// generateToken produces a 32-byte (256-bit) hex-encoded random token. If
-// crypto/rand fails, the process exits rather than running unauthenticated.
-func generateToken() string {
+const sessionCookieName = "kazoo_session"
+
+// generateSecret produces a 32-byte (256-bit) hex-encoded random secret.
+// If crypto/rand fails, the process exits rather than running unauthenticated.
+func generateSecret() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		log.Fatalf("FATAL: cannot generate launch token: %v", err)
+		log.Fatalf("FATAL: cannot generate launch secret: %v", err)
 	}
 	return hex.EncodeToString(b)
 }
@@ -58,8 +65,6 @@ type eventHub struct {
 
 var serveHub *eventHub
 
-// serveBroadcast pushes an event to all connected frontends. Safe to call
-// when the server isn't running (desktop Wails mode) — it's a no-op then.
 func serveBroadcast(name string, data ...interface{}) {
 	if serveHub == nil {
 		return
@@ -71,8 +76,6 @@ func serveBroadcast(name string, data ...interface{}) {
 	serveHub.mu.Lock()
 	defer serveHub.mu.Unlock()
 	for c := range serveHub.conns {
-		// Per-connection write deadline so a slow consumer cannot block the
-		// event loop and every other client behind it (AUD-020).
 		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if err := c.WriteMessage(websocket.TextMessage, payload); err != nil {
 			c.Close()
@@ -85,32 +88,40 @@ func serveBroadcast(name string, data ...interface{}) {
 // Host / Origin validation
 // ---------------------------------------------------------------------------
 
-// isLoopbackHost returns true when host (without port) is a loopback name.
 func isLoopbackHost(host string) bool {
 	h := host
-	if idx := strings.LastIndex(h, ":"); idx >= 0 {
-		h, _, _ = net.SplitHostPort(host)
+	// Try SplitHostPort first. It fails on bare IPs (no port), which is
+	// fine — we fall through to parse them as-is. It also fails on
+	// malformed strings like ":::bad", which we reject.
+	if strings.Contains(h, ":") {
+		parsed, _, err := net.SplitHostPort(host)
+		if err == nil {
+			h = parsed
+		}
+		// If SplitHostPort fails, h might be a bare IPv6 like "::1".
+		// Try to parse it directly below.
 	}
 	h = strings.ToLower(strings.TrimSpace(h))
-	switch h {
-	case "127.0.0.1", "localhost", "[::1]", "::1", "":
+	if h == "" {
+		return false // empty host → reject (`:8899` binds all interfaces)
+	}
+	// Strip brackets for IPv6 comparison.
+	stripped := strings.Trim(h, "[]")
+	switch stripped {
+	case "127.0.0.1", "localhost":
 		return true
 	}
-	if ip := net.ParseIP(h); ip != nil {
+	if ip := net.ParseIP(stripped); ip != nil {
 		return ip.IsLoopback()
 	}
 	return false
 }
 
-// validateOrigin checks that the Origin header, when present, refers to a
-// loopback address. Browsers set Origin on cross-origin requests; a same-
-// origin request from the served frontend has no Origin or a loopback one.
 func validateOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
-		return true // same-origin or non-browser
+		return true
 	}
-	// Strip scheme — we only care about the host.
 	o := origin
 	if idx := strings.Index(o, "://"); idx >= 0 {
 		o = o[idx+3:]
@@ -119,1246 +130,1259 @@ func validateOrigin(r *http.Request) bool {
 }
 
 // ---------------------------------------------------------------------------
-// Request-size limit
+// Limits and timeouts
 // ---------------------------------------------------------------------------
 
-const maxRequestBody = 16 * 1024 * 1024 // 16 MiB — generous for base64 covers
-
-// ---------------------------------------------------------------------------
-// HTTP server timeouts
-// ---------------------------------------------------------------------------
+const maxRequestBody = 16 * 1024 * 1024
 
 const (
 	httpReadHeaderTimeout = 10 * time.Second
 	httpReadTimeout       = 60 * time.Second
-	httpWriteTimeout      = 5 * time.Minute // large for streaming media / long downloads
+	httpWriteTimeout      = 5 * time.Minute
 	httpIdleTimeout       = 120 * time.Second
 )
 
 // ---------------------------------------------------------------------------
-// API allowlist — the ONLY methods callable via /api/<Name>
+// Global middleware: Host validation + cookie authentication
 // ---------------------------------------------------------------------------
 
-// apiHandler is a method that the serve-mode API dispatches to. It receives
-// the raw JSON argument array and returns a result + optional error.
-type apiHandler func(rawArgs []json.RawMessage) (interface{}, error)
-
-func (a *App) buildAPIAllowlist() map[string]apiHandler {
-	// The allowlist IS the security boundary. Every method the frontend
-	// legitimately calls is here with its exact argument types. Methods that
-	// touch the raw filesystem (ReadTextFile, ReadFileAsBase64, OpenFolder,
-	// RenameFileTo, ListDirectoryFiles, etc.), the updater (ApplyUpdate,
-	// CheckForUpdate), process control (Quit, StartServe), the FFmpeg
-	// installer (DownloadFFmpeg, InstallFFmpegWithBrew), path disclosure
-	// (GetConfigPath, GetFontsPath), and filesystem mutation helpers
-	// (RenameFilesByMetadata, CreateM3U8File, CreateLogFile, SaveSpectrumImage)
-	// are deliberately absent.
-	//
-	// Adding a method here is a security decision. Review before adding.
-
-	return map[string]apiHandler{
-		// ── SEARCH / STREAMING ──────────────────────────────────────────────
-		"SearchSpotify": func(args []json.RawMessage) (interface{}, error) {
-			var a0 SpotifySearchRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SearchSpotify(a0)
-		},
-		"SearchSpotifyByType": func(args []json.RawMessage) (interface{}, error) {
-			var a0 SpotifySearchByTypeRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SearchSpotifyByType(a0)
-		},
-		"GetSpotifyMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 SpotifyMetadataRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetSpotifyMetadata(a0)
-		},
-		"GetStreamingURLs": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.GetStreamingURLs(a0, a1)
-		},
-		"SearchQobuzArtists": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SearchQobuzArtists(a0)
-		},
-		"SearchQobuzTracks": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SearchQobuzTracks(a0)
-		},
-		"GetQobuzArtistDiscography": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetQobuzArtistDiscography(a0)
-		},
-		"CheckTrackAvailability": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.CheckTrackAvailability(a0)
-		},
-		"GetTrackISRC": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetTrackISRC(a0), nil
-		},
-		"GetPreviewURL": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetPreviewURL(a0)
-		},
-		"GetBestTrackQuality": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetBestTrackQuality(a0)
-		},
-		"GetBestTrackQualities": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []backend.QualityRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetBestTrackQualities(a0)
-		},
-		"GetBestAlbumQualitiesByID": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetBestAlbumQualitiesByID(a0)
-		},
-		"MaterializeAlbumRef": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			var a1 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.MaterializeAlbumRef(a0, a1)
-		},
-
-		// ── DOWNLOAD QUEUE ──────────────────────────────────────────────────
-		"DownloadTrack": func(args []json.RawMessage) (interface{}, error) {
-			var a0 DownloadRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DownloadTrack(a0)
-		},
-		"EnqueueDownload": func(args []json.RawMessage) (interface{}, error) {
-			var a0 backend.DownloadItem
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.EnqueueDownload(a0), nil
-		},
-		"AddToDownloadQueue": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1, a2, a3 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[3], &a3); err != nil {
-				return nil, err
-			}
-			return a.AddToDownloadQueue(a0, a1, a2, a3), nil
-		},
-		"GetDownloadProgress": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetDownloadProgress(), nil
-		},
-		"GetDownloadQueue": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetDownloadQueue(), nil
-		},
-		"GetDownloadQueueCounts": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetDownloadQueueCounts(), nil
-		},
-		"ClearCompletedDownloads": func(args []json.RawMessage) (interface{}, error) {
-			a.ClearCompletedDownloads()
-			return nil, nil
-		},
-		"ClearAllDownloads": func(args []json.RawMessage) (interface{}, error) {
-			a.ClearAllDownloads()
-			return nil, nil
-		},
-		"SetQueuePaused": func(args []json.RawMessage) (interface{}, error) {
-			var a0 bool
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			a.SetQueuePaused(a0)
-			return nil, nil
-		},
-		"RemoveDownloadItems": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			a.RemoveDownloadItems(a0)
-			return nil, nil
-		},
-		"RequeueDownloadItems": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			a.RequeueDownloadItems(a0)
-			return nil, nil
-		},
-		"GetQueueItemStatus": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetQueueItemStatus(a0), nil
-		},
-		"MarkDownloadItemFailed": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			a.MarkDownloadItemFailed(a0, a1)
-			return nil, nil
-		},
-		"CancelAllQueuedItems": func(args []json.RawMessage) (interface{}, error) {
-			a.CancelAllQueuedItems()
-			return nil, nil
-		},
-		"ForceStopDownloads": func(args []json.RawMessage) (interface{}, error) {
-			a.ForceStopDownloads()
-			return nil, nil
-		},
-		"ExportFailedDownloads": func(args []json.RawMessage) (interface{}, error) {
-			return a.ExportFailedDownloads()
-		},
-		"SkipDownloadItem": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			a.SkipDownloadItem(a0, a1)
-			return nil, nil
-		},
-		"CheckFilesExistence": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			var a2 []CheckFileExistenceRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			return a.CheckFilesExistence(a0, a1, a2), nil
-		},
-
-		// ── LIBRARY ─────────────────────────────────────────────────────────
-		"ScanLibraryFolder": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.ScanLibraryFolder(a0)
-		},
-		"EnsureLibraryFolder": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.EnsureLibraryFolder(a0)
-		},
-		"RescanLibrary": func(args []json.RawMessage) (interface{}, error) {
-			return a.RescanLibrary()
-		},
-		"RescanLibraryQuiet": func(args []json.RawMessage) (interface{}, error) {
-			return a.RescanLibraryQuiet()
-		},
-		"GetLibraryTracks": func(args []json.RawMessage) (interface{}, error) {
-			var a0 backend.LibraryQuery
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetLibraryTracks(a0)
-		},
-		"GetLibraryTracksByIDs": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetLibraryTracksByIDs(a0)
-		},
-		"GetLibraryFacets": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetLibraryFacets(a0)
-		},
-		"GetLibraryStats": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetLibraryStats()
-		},
-		"SetLibraryRating": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			var a1 int
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.SetLibraryRating(a0, a1)
-		},
-		"RemoveMissingLibraryTracks": func(args []json.RawMessage) (interface{}, error) {
-			return a.RemoveMissingLibraryTracks()
-		},
-		"GetLibraryAlbums": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			var a2 bool
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			return a.GetLibraryAlbums(a0, a1, a2)
-		},
-		"GetAlbumTracks": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetAlbumTracks(a0)
-		},
-		"GetLibraryArtistsList": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			var a2 bool
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			return a.GetLibraryArtistsList(a0, a1, a2)
-		},
-		"GetLibraryAlbumArtists": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			var a2 bool
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			return a.GetLibraryAlbumArtists(a0, a1, a2)
-		},
-		"GetArtistReleases": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			var a2 bool
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			return a.GetArtistReleases(a0, a1, a2)
-		},
-		"GetArtistAlbums": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistAlbums(a0)
-		},
-		"GetLibraryFolders": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetLibraryFolders()
-		},
-		"RemoveLibraryFolder": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.RemoveLibraryFolder(a0)
-		},
-		"DeleteLibraryTracks": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DeleteLibraryTracks(a0)
-		},
-		"DeleteAlbumRefs": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.DeleteAlbumRefs(a0)
-		},
-		"RefreshTrackMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.RefreshTrackMetadata(a0)
-		},
-		"GetTrackDetails": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetTrackDetails(a0)
-		},
-		"FindLibraryArtistName": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.FindLibraryArtistName(a0)
-		},
-		"FindLibraryAlbum": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.FindLibraryAlbum(a0, a1)
-		},
-		"TrackIDsForAlbums": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.TrackIDsForAlbums(a0)
-		},
-		"TrackIDsForArtists": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.TrackIDsForArtists(a0)
-		},
-
-		// ── METADATA ────────────────────────────────────────────────────────
-		"GetEmbeddedCover": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetEmbeddedCover(a0)
-		},
-		"GetTrackCredits": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetTrackCredits(a0)
-		},
-		"GetEditableMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetEditableMetadata(a0)
-		},
-		"WriteTrackMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 backend.TrackMeta
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.WriteTrackMetadata(a0)
-		},
-		"WriteBulkTrackMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []int64
-			var a1 backend.BulkMeta
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.WriteBulkTrackMetadata(a0, a1)
-		},
-		"GetCommonMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetCommonMetadata(a0)
-		},
-		"GetImageInfo": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetImageInfo(a0)
-		},
-		"EmbedCoverFromSource": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []int64
-			var a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.EmbedCoverFromSource(a0, a1)
-		},
-		"PreviewRenameFiles": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []string
-			var a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.PreviewRenameFiles(a0, a1), nil
-		},
-		"PreviewLibraryOrganize": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.PreviewLibraryOrganize(a0)
-		},
-		"ReadFileMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.ReadFileMetadata(a0)
-		},
-		"ReadEmbeddedLyrics": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.ReadEmbeddedLyrics(a0)
-		},
-		"ExtractLyricsToLRC": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			var a1 bool
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.ExtractLyricsToLRC(a0, a1)
-		},
-		"GetFlacInfoBatch": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetFlacInfoBatch(a0), nil
-		},
-		"DecodeAudioForAnalysis": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DecodeAudioForAnalysis(a0)
-		},
-
-		// ── ARTIST ──────────────────────────────────────────────────────────
-		"GetArtistMeta": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistMeta(a0)
-		},
-		"WriteArtistMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1, a2 string
-			var a3 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[3], &a3); err != nil {
-				return nil, err
-			}
-			return a.WriteArtistMetadata(a0, a1, a2, a3)
-		},
-		"GetArtistImage": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistImage(a0)
-		},
-		"SetArtistImage": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.SetArtistImage(a0, a1)
-		},
-		"GetArtistBanner": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistBanner(a0)
-		},
-		"SetArtistBanner": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.SetArtistBanner(a0, a1)
-		},
-		"SetArtistBio": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.SetArtistBio(a0, a1)
-		},
-		"PurgeArtistArt": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			a.PurgeArtistArt(a0)
-			return nil, nil
-		},
-		"EnrichLibraryArtist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.EnrichLibraryArtist(a0)
-		},
-		"SetArtistSpotifyMatch": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.SetArtistSpotifyMatch(a0, a1)
-		},
-		"SetArtistMatch": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1, a2 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			return a.SetArtistMatch(a0, a1, a2)
-		},
-		"SearchArtistMatchCandidates": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SearchArtistMatchCandidates(a0)
-		},
-		"GetArtistArtCandidates": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistArtCandidates(a0)
-		},
-		"GetAlbumArtCandidates": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.GetAlbumArtCandidates(a0, a1)
-		},
-		"RefreshArtistMetadata": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.RefreshArtistMetadata(a0)
-		},
-		"LockArtistFields": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			var a1 []string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.LockArtistFields(a0, a1)
-		},
-		"UnlockArtistFields": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.UnlockArtistFields(a0)
-		},
-		"GetArtistLocks": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistLocks(a0)
-		},
-		"ListArtistsNeedingEnrichment": func(args []json.RawMessage) (interface{}, error) {
-			return a.ListArtistsNeedingEnrichment()
-		},
-		"GetArtistTopTracks": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistTopTracks(a0)
-		},
-		"GetArtistNewReleases": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistNewReleases(a0)
-		},
-
-		// ── PLAYLISTS ───────────────────────────────────────────────────────
-		"CreatePlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.CreatePlaylist(a0)
-		},
-		"GetPlaylists": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetPlaylists()
-		},
-		"RenamePlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			var a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.RenamePlaylist(a0, a1)
-		},
-		"DeletePlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.DeletePlaylist(a0)
-		},
-		"AddTracksToPlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			var a1 []int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.AddTracksToPlaylist(a0, a1)
-		},
-		"RemoveTrackFromPlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.RemoveTrackFromPlaylist(a0, a1)
-		},
-		"GetPlaylistTracks": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetPlaylistTracks(a0)
-		},
-
-		// ── SPOTIFY SYNC ────────────────────────────────────────────────────
-		"MatchSpotifyPlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.MatchSpotifyPlaylist(a0)
-		},
-		"SyncSpotifyPlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SyncSpotifyPlaylist(a0)
-		},
-		"OpenSpotifyPlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.OpenSpotifyPlaylist(a0)
-		},
-		"SetPlaylistSynced": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			var a1 bool
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.SetPlaylistSynced(a0, a1)
-		},
-		"ListSyncedPlaylists": func(args []json.RawMessage) (interface{}, error) {
-			return a.ListSyncedPlaylists()
-		},
-		"GetSyncedPlaylistDetail": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetSyncedPlaylistDetail(a0)
-		},
-		"ResyncSyncedPlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.ResyncSyncedPlaylist(a0)
-		},
-		"RemoveSyncedPlaylist": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.RemoveSyncedPlaylist(a0)
-		},
-		"SetTrackMatch": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			var a1 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return nil, a.SetTrackMatch(a0, a1)
-		},
-		"SearchSpotifyProfiles": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SearchSpotifyProfiles(a0)
-		},
-		"GetUserPlaylists": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetUserPlaylists(a0)
-		},
-		"GetArtistSpotifyPlaylists": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetArtistSpotifyPlaylists(a0)
-		},
-
-		// ── LYRICS / COVERS ─────────────────────────────────────────────────
-		"DownloadLyrics": func(args []json.RawMessage) (interface{}, error) {
-			var a0 LyricsDownloadRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DownloadLyrics(a0)
-		},
-		"DownloadLyricsForFile": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1, a2, a3, a4 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[2], &a2); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[3], &a3); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[4], &a4); err != nil {
-				return nil, err
-			}
-			return a.DownloadLyricsForFile(a0, a1, a2, a3, a4)
-		},
-		"DownloadCover": func(args []json.RawMessage) (interface{}, error) {
-			var a0 CoverDownloadRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DownloadCover(a0)
-		},
-		"DownloadHeader": func(args []json.RawMessage) (interface{}, error) {
-			var a0 HeaderDownloadRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DownloadHeader(a0)
-		},
-		"DownloadGalleryImage": func(args []json.RawMessage) (interface{}, error) {
-			var a0 GalleryImageDownloadRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DownloadGalleryImage(a0)
-		},
-		"DownloadAvatar": func(args []json.RawMessage) (interface{}, error) {
-			var a0 AvatarDownloadRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.DownloadAvatar(a0)
-		},
-		"SaveLyrics": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.SaveLyrics(a0, a1)
-		},
-		"ScanLyricsFolder": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.ScanLyricsFolder(a0)
-		},
-
-		// ── HISTORY ─────────────────────────────────────────────────────────
-		"GetDownloadHistory": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetDownloadHistory()
-		},
-		"ClearDownloadHistory": func(args []json.RawMessage) (interface{}, error) {
-			return nil, a.ClearDownloadHistory()
-		},
-		"DeleteDownloadHistoryItem": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.DeleteDownloadHistoryItem(a0)
-		},
-		"GetFetchHistory": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetFetchHistory()
-		},
-		"AddFetchHistory": func(args []json.RawMessage) (interface{}, error) {
-			var a0 backend.FetchHistoryItem
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.AddFetchHistory(a0)
-		},
-		"ClearFetchHistory": func(args []json.RawMessage) (interface{}, error) {
-			return nil, a.ClearFetchHistory()
-		},
-		"DeleteFetchHistoryItem": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.DeleteFetchHistoryItem(a0)
-		},
-		"ClearFetchHistoryByType": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.ClearFetchHistoryByType(a0)
-		},
-		"GetRecentFetches": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetRecentFetches()
-		},
-		"SaveRecentFetches": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.SaveRecentFetches(a0)
-		},
-
-		// ── SETTINGS ────────────────────────────────────────────────────────
-		"SaveSettings": func(args []json.RawMessage) (interface{}, error) {
-			var a0 map[string]interface{}
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.SaveSettings(a0)
-		},
-		"LoadSettings": func(args []json.RawMessage) (interface{}, error) {
-			return a.LoadSettings()
-		},
-		"SaveFonts": func(args []json.RawMessage) (interface{}, error) {
-			var a0 []map[string]interface{}
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return nil, a.SaveFonts(a0)
-		},
-		"LoadFonts": func(args []json.RawMessage) (interface{}, error) {
-			return a.LoadFonts()
-		},
-		"GetDefaults": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetDefaults(), nil
-		},
-
-		// ── STATUS ──────────────────────────────────────────────────────────
-		"GetAppVersion": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetAppVersion(), nil
-		},
-		"GetCommunityBreakStatuses": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetCommunityBreakStatuses(), nil
-		},
-		"GetCurrentIPInfo": func(args []json.RawMessage) (interface{}, error) {
-			return a.GetCurrentIPInfo()
-		},
-		"CheckAPIStatus": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.CheckAPIStatus(a0, a1), nil
-		},
-		"CheckAPIStatusReport": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			return a.CheckAPIStatusReport(a0, a1), nil
-		},
-		"FetchKazooStatusPayload": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.FetchKazooStatusPayload(a0)
-		},
-		"CheckCustomTidalAPI": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.CheckCustomTidalAPI(a0), nil
-		},
-		"CheckCustomQobuzAPI": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.CheckCustomQobuzAPI(a0), nil
-		},
-		"LogStatusConsole": func(args []json.RawMessage) (interface{}, error) {
-			var a0, a1 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(args[1], &a1); err != nil {
-				return nil, err
-			}
-			a.LogStatusConsole(a0, a1)
-			return nil, nil
-		},
-		"IsFFmpegInstalled": func(args []json.RawMessage) (interface{}, error) {
-			return a.IsFFmpegInstalled()
-		},
-		"IsFFprobeInstalled": func(args []json.RawMessage) (interface{}, error) {
-			return a.IsFFprobeInstalled()
-		},
-		"CheckFFmpegInstalled": func(args []json.RawMessage) (interface{}, error) {
-			return a.CheckFFmpegInstalled()
-		},
-		"IsBrewFFmpegInstalled": func(args []json.RawMessage) (interface{}, error) {
-			return a.IsBrewFFmpegInstalled()
-		},
-
-		// ── AUDIO ───────────────────────────────────────────────────────────
-		"GetTrackWaveform": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetTrackWaveform(a0)
-		},
-		"GetTrackAudioInfo": func(args []json.RawMessage) (interface{}, error) {
-			var a0 int64
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.GetTrackAudioInfo(a0)
-		},
-		"ConvertAudio": func(args []json.RawMessage) (interface{}, error) {
-			var a0 ConvertAudioRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.ConvertAudio(a0)
-		},
-		"ResampleAudio": func(args []json.RawMessage) (interface{}, error) {
-			var a0 ResampleAudioRequest
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.ResampleAudio(a0)
-		},
-
-		// ── GENRE ───────────────────────────────────────────────────────────
-		"AuditLibraryGenres": func(args []json.RawMessage) (interface{}, error) {
-			return a.AuditLibraryGenres()
-		},
-		"ReconcileLibraryGenres": func(args []json.RawMessage) (interface{}, error) {
-			return a.ReconcileLibraryGenres()
-		},
-		"RepairLibraryGenres": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.RepairLibraryGenres(a0)
-		},
-
-		// ── ORGANIZE ────────────────────────────────────────────────────────
-		"OrganizeLibraryFolders": func(args []json.RawMessage) (interface{}, error) {
-			return a.OrganizeLibraryFolders()
-		},
-		"SelectFolder": func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := json.Unmarshal(args[0], &a0); err != nil {
-				return nil, err
-			}
-			return a.SelectFolder(a0)
-		},
-		"SelectFile": func(args []json.RawMessage) (interface{}, error) {
-			return a.SelectFile()
-		},
-	}
-}
-
-// ---------------------------------------------------------------------------
-// API request handler (replaces the reflective dispatcher)
-// ---------------------------------------------------------------------------
-
-func (a *App) serveAPI(allowlist map[string]apiHandler, token string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Panic recovery — a handler crash must not kill the server.
+func authMiddleware(sessionToken string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Panic recovery on every route.
 		defer func() {
 			if p := recover(); p != nil {
-				backend.Dbgf("serve API panic on %s: %v\n", r.URL.Path, p)
+				backend.Dbgf("serve panic on %s: %v\n", r.URL.Path, p)
 				http.Error(w, "internal error", http.StatusInternalServerError)
 			}
 		}()
 
+		// Host must be loopback on every route — not just /api.
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+
+		// The /auth endpoint is the only unauthenticated route: it
+		// exchanges the one-time launch secret for a session cookie.
+		if r.URL.Path == "/auth" {
+			return // handled separately before this middleware
+		}
+
+		// Every other route requires the session cookie.
+		cookie, err := r.Cookie(sessionCookieName)
+		if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(sessionToken)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// API allowlist
+// ---------------------------------------------------------------------------
+
+type apiHandler func(rawArgs []json.RawMessage) (interface{}, error)
+
+func (a *App) buildAPIAllowlist() map[string]apiHandler {
+	// The allowlist IS the security boundary. Every method the frontend
+	// legitimately calls is here with its exact argument types.
+	//
+	// EXCLUDED (security):
+	//   ApplyUpdate, CheckForUpdate — self-update disabled until signed manifests exist
+	//   Quit, StartServe — process control
+	//   ReadTextFile, ReadFileAsBase64, ReadImageAsBase64 — arbitrary file read
+	//   OpenFolder, OpenConfigFolder — process launch
+	//   RenameFileTo, RenameFilesByMetadata — arbitrary rename
+	//   ListDirectoryFiles, ListAudioFilesInDir — arbitrary directory listing
+	//   GetFileSizes — arbitrary stat
+	//   CreateM3U8File, CreateLogFile — arbitrary file creation
+	//   SaveSpectrumImage — arbitrary file write
+	//   DownloadFFmpeg, InstallFFmpegWithBrew — binary installation
+	//   GetConfigPath, GetFontsPath, GetBrewPath — path disclosure
+	//   SelectAudioFiles, SelectLyricsFiles, SelectLyricsFolder, SelectImageVideo — native dialogs
+	//
+	// EXCLUDED (raw filesystem paths from caller):
+	//   ReadFileMetadata, DecodeAudioForAnalysis — accept arbitrary paths
+	//   GetImageInfo — accepts arbitrary path
+	//   ConvertAudio, ResampleAudio — accept arbitrary input/output paths
+	//
+	// DISABLED (serve mode not supported):
+	//   SelectFolder, SelectFile — native dialogs; return error in serve mode
+	//
+	// Adding a method here is a security decision. Review before adding.
+
+	return map[string]apiHandler{
+		// ── SEARCH / STREAMING ──────────────────────────────────────────
+		"SearchSpotify": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 SpotifySearchRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.SearchSpotify(a0)
+		}),
+		"SearchSpotifyByType": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 SpotifySearchByTypeRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.SearchSpotifyByType(a0)
+		}),
+		"GetSpotifyMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 SpotifyMetadataRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetSpotifyMetadata(a0)
+		}),
+		"GetStreamingURLs": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.GetStreamingURLs(a0, a1)
+		}),
+		"SearchQobuzArtists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.SearchQobuzArtists(a0)
+		}),
+		"SearchQobuzTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.SearchQobuzTracks(a0)
+		}),
+		"GetQobuzArtistDiscography": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetQobuzArtistDiscography(a0)
+		}),
+		"CheckTrackAvailability": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.CheckTrackAvailability(a0)
+		}),
+		"GetTrackISRC": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetTrackISRC(a0), nil
+		}),
+		"GetPreviewURL": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetPreviewURL(a0)
+		}),
+		"GetBestTrackQuality": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetBestTrackQuality(a0)
+		}),
+		"GetBestTrackQualities": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []backend.QualityRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetBestTrackQualities(a0)
+		}),
+		"GetBestAlbumQualitiesByID": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetBestAlbumQualitiesByID(a0)
+		}),
+		"MaterializeAlbumRef": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			var a1 int64
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.MaterializeAlbumRef(a0, a1)
+		}),
+
+		// ── DOWNLOAD QUEUE ──────────────────────────────────────────────
+		"DownloadTrack": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 DownloadRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.DownloadTrack(a0)
+		}),
+		"EnqueueDownload": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 backend.DownloadItem
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.EnqueueDownload(a0), nil
+		}),
+		"AddToDownloadQueue": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1, a2, a3 string
+			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3); err != nil {
+				return nil, err
+			}
+			return a.AddToDownloadQueue(a0, a1, a2, a3), nil
+		}),
+		"GetDownloadProgress": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetDownloadProgress(), nil
+		}),
+		"GetDownloadQueue": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetDownloadQueue(), nil
+		}),
+		"GetDownloadQueueCounts": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetDownloadQueueCounts(), nil
+		}),
+		"ClearCompletedDownloads": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			a.ClearCompletedDownloads()
+			return nil, nil
+		}),
+		"ClearAllDownloads": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			a.ClearAllDownloads()
+			return nil, nil
+		}),
+		"SetQueuePaused": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 bool
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			a.SetQueuePaused(a0)
+			return nil, nil
+		}),
+		"RemoveDownloadItems": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			a.RemoveDownloadItems(a0)
+			return nil, nil
+		}),
+		"RequeueDownloadItems": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			a.RequeueDownloadItems(a0)
+			return nil, nil
+		}),
+		"GetQueueItemStatus": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetQueueItemStatus(a0), nil
+		}),
+		"MarkDownloadItemFailed": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			a.MarkDownloadItemFailed(a0, a1)
+			return nil, nil
+		}),
+		"CancelAllQueuedItems": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			a.CancelAllQueuedItems()
+			return nil, nil
+		}),
+		"ForceStopDownloads": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			a.ForceStopDownloads()
+			return nil, nil
+		}),
+		"ExportFailedDownloads": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.ExportFailedDownloads()
+		}),
+		"SkipDownloadItem": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			a.SkipDownloadItem(a0, a1)
+			return nil, nil
+		}),
+		"CheckFilesExistence": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			var a2 []CheckFileExistenceRequest
+			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+				return nil, err
+			}
+			return a.CheckFilesExistence(a0, a1, a2), nil
+		}),
+
+		// ── LIBRARY (SQLite catalog — no raw filesystem paths) ──────────
+		"ScanLibraryFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.ScanLibraryFolder(a0)
+		}),
+		"EnsureLibraryFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.EnsureLibraryFolder(a0)
+		}),
+		"RescanLibrary": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.RescanLibrary()
+		}),
+		"RescanLibraryQuiet": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.RescanLibraryQuiet()
+		}),
+		"GetLibraryTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 backend.LibraryQuery
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryTracks(a0)
+		}),
+		"GetLibraryTracksByIDs": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryTracksByIDs(a0)
+		}),
+		"GetLibraryFacets": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryFacets(a0)
+		}),
+		"GetLibraryStats": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryStats()
+		}),
+		"SetLibraryRating": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			var a1 int
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.SetLibraryRating(a0, a1)
+		}),
+		"RemoveMissingLibraryTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.RemoveMissingLibraryTracks()
+		}),
+		"GetLibraryAlbums": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			var a2 bool
+			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryAlbums(a0, a1, a2)
+		}),
+		"GetAlbumTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetAlbumTracks(a0)
+		}),
+		"GetLibraryArtistsList": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			var a2 bool
+			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryArtistsList(a0, a1, a2)
+		}),
+		"GetLibraryAlbumArtists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			var a2 bool
+			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryAlbumArtists(a0, a1, a2)
+		}),
+		"GetArtistReleases": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			var a2 bool
+			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+				return nil, err
+			}
+			return a.GetArtistReleases(a0, a1, a2)
+		}),
+		"GetArtistAlbums": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistAlbums(a0)
+		}),
+		"GetLibraryFolders": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryFolders()
+		}),
+		"RemoveLibraryFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.RemoveLibraryFolder(a0)
+		}),
+		"DeleteLibraryTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.DeleteLibraryTracks(a0)
+		}),
+		"DeleteAlbumRefs": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.DeleteAlbumRefs(a0)
+		}),
+		"RefreshTrackMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.RefreshTrackMetadata(a0)
+		}),
+		"GetTrackDetails": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetTrackDetails(a0)
+		}),
+		"FindLibraryArtistName": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.FindLibraryArtistName(a0)
+		}),
+		"FindLibraryAlbum": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.FindLibraryAlbum(a0, a1)
+		}),
+		"TrackIDsForAlbums": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.TrackIDsForAlbums(a0)
+		}),
+		"TrackIDsForArtists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.TrackIDsForArtists(a0)
+		}),
+
+		// ── METADATA (by library ID, not raw path) ──────────────────────
+		"GetEmbeddedCover": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			// Accepts a library path — validated by the library DB lookup.
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetEmbeddedCover(a0)
+		}),
+		"GetTrackCredits": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetTrackCredits(a0)
+		}),
+		"GetEditableMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetEditableMetadata(a0)
+		}),
+		"WriteTrackMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 backend.TrackMeta
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.WriteTrackMetadata(a0)
+		}),
+		"WriteBulkTrackMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []int64
+			var a1 backend.BulkMeta
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.WriteBulkTrackMetadata(a0, a1)
+		}),
+		"GetCommonMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetCommonMetadata(a0)
+		}),
+		"EmbedCoverFromSource": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []int64
+			var a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.EmbedCoverFromSource(a0, a1)
+		}),
+		"PreviewRenameFiles": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []string
+			var a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.PreviewRenameFiles(a0, a1), nil
+		}),
+		"ReadEmbeddedLyrics": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.ReadEmbeddedLyrics(a0)
+		}),
+		"ExtractLyricsToLRC": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			var a1 bool
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.ExtractLyricsToLRC(a0, a1)
+		}),
+		"GetFlacInfoBatch": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetFlacInfoBatch(a0), nil
+		}),
+
+		// ── ARTIST ──────────────────────────────────────────────────────
+		"GetArtistMeta": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistMeta(a0)
+		}),
+		"WriteArtistMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1, a2 string
+			var a3 []string
+			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3); err != nil {
+				return nil, err
+			}
+			return a.WriteArtistMetadata(a0, a1, a2, a3)
+		}),
+		"GetArtistImage": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistImage(a0)
+		}),
+		"SetArtistImage": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.SetArtistImage(a0, a1)
+		}),
+		"GetArtistBanner": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistBanner(a0)
+		}),
+		"SetArtistBanner": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.SetArtistBanner(a0, a1)
+		}),
+		"SetArtistBio": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.SetArtistBio(a0, a1)
+		}),
+		"PurgeArtistArt": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			a.PurgeArtistArt(a0)
+			return nil, nil
+		}),
+		"EnrichLibraryArtist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.EnrichLibraryArtist(a0)
+		}),
+		"SetArtistSpotifyMatch": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.SetArtistSpotifyMatch(a0, a1)
+		}),
+		"SetArtistMatch": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1, a2 string
+			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+				return nil, err
+			}
+			return a.SetArtistMatch(a0, a1, a2)
+		}),
+		"SearchArtistMatchCandidates": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.SearchArtistMatchCandidates(a0)
+		}),
+		"GetArtistArtCandidates": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistArtCandidates(a0)
+		}),
+		"GetAlbumArtCandidates": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.GetAlbumArtCandidates(a0, a1)
+		}),
+		"RefreshArtistMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.RefreshArtistMetadata(a0)
+		}),
+		"LockArtistFields": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			var a1 []string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.LockArtistFields(a0, a1)
+		}),
+		"UnlockArtistFields": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.UnlockArtistFields(a0)
+		}),
+		"GetArtistLocks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistLocks(a0)
+		}),
+		"ListArtistsNeedingEnrichment": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.ListArtistsNeedingEnrichment()
+		}),
+		"GetArtistTopTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistTopTracks(a0)
+		}),
+		"GetArtistNewReleases": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistNewReleases(a0)
+		}),
+
+		// ── PLAYLISTS ───────────────────────────────────────────────────
+		"CreatePlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.CreatePlaylist(a0)
+		}),
+		"GetPlaylists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetPlaylists()
+		}),
+		"RenamePlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			var a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.RenamePlaylist(a0, a1)
+		}),
+		"DeletePlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.DeletePlaylist(a0)
+		}),
+		"AddTracksToPlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			var a1 []int64
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.AddTracksToPlaylist(a0, a1)
+		}),
+		"RemoveTrackFromPlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 int64
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.RemoveTrackFromPlaylist(a0, a1)
+		}),
+		"GetPlaylistTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetPlaylistTracks(a0)
+		}),
+
+		// ── SPOTIFY SYNC ────────────────────────────────────────────────
+		"MatchSpotifyPlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.MatchSpotifyPlaylist(a0)
+		}),
+		"SyncSpotifyPlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.SyncSpotifyPlaylist(a0)
+		}),
+		"OpenSpotifyPlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.OpenSpotifyPlaylist(a0)
+		}),
+		"SetPlaylistSynced": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			var a1 bool
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.SetPlaylistSynced(a0, a1)
+		}),
+		"ListSyncedPlaylists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.ListSyncedPlaylists()
+		}),
+		"GetSyncedPlaylistDetail": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetSyncedPlaylistDetail(a0)
+		}),
+		"ResyncSyncedPlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.ResyncSyncedPlaylist(a0)
+		}),
+		"RemoveSyncedPlaylist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.RemoveSyncedPlaylist(a0)
+		}),
+		"SetTrackMatch": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			var a1 int64
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.SetTrackMatch(a0, a1)
+		}),
+		"SearchSpotifyProfiles": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.SearchSpotifyProfiles(a0)
+		}),
+		"GetUserPlaylists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetUserPlaylists(a0)
+		}),
+		"GetArtistSpotifyPlaylists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetArtistSpotifyPlaylists(a0)
+		}),
+
+		// ── LYRICS / COVERS ─────────────────────────────────────────────
+		"DownloadLyrics": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 LyricsDownloadRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.DownloadLyrics(a0)
+		}),
+		"DownloadLyricsForFile": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1, a2, a3, a4 string
+			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3, &a4); err != nil {
+				return nil, err
+			}
+			return a.DownloadLyricsForFile(a0, a1, a2, a3, a4)
+		}),
+		"DownloadCover": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 CoverDownloadRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.DownloadCover(a0)
+		}),
+		"DownloadHeader": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 HeaderDownloadRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.DownloadHeader(a0)
+		}),
+		"DownloadGalleryImage": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 GalleryImageDownloadRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.DownloadGalleryImage(a0)
+		}),
+		"DownloadAvatar": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 AvatarDownloadRequest
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.DownloadAvatar(a0)
+		}),
+		"SaveLyrics": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.SaveLyrics(a0, a1)
+		}),
+		"ScanLyricsFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.ScanLyricsFolder(a0)
+		}),
+
+		// ── HISTORY ─────────────────────────────────────────────────────
+		"GetDownloadHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetDownloadHistory()
+		}),
+		"ClearDownloadHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			return nil, a.ClearDownloadHistory()
+		}),
+		"DeleteDownloadHistoryItem": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.DeleteDownloadHistoryItem(a0)
+		}),
+		"GetFetchHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetFetchHistory()
+		}),
+		"AddFetchHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 backend.FetchHistoryItem
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.AddFetchHistory(a0)
+		}),
+		"ClearFetchHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			return nil, a.ClearFetchHistory()
+		}),
+		"DeleteFetchHistoryItem": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.DeleteFetchHistoryItem(a0)
+		}),
+		"ClearFetchHistoryByType": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.ClearFetchHistoryByType(a0)
+		}),
+		"GetRecentFetches": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetRecentFetches()
+		}),
+		"SaveRecentFetches": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.SaveRecentFetches(a0)
+		}),
+
+		// ── SETTINGS ────────────────────────────────────────────────────
+		"SaveSettings": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 map[string]interface{}
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.SaveSettings(a0)
+		}),
+		"LoadSettings": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.LoadSettings()
+		}),
+		"SaveFonts": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []map[string]interface{}
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.SaveFonts(a0)
+		}),
+		"LoadFonts": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.LoadFonts()
+		}),
+		"GetDefaults": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetDefaults(), nil
+		}),
+
+		// ── STATUS ──────────────────────────────────────────────────────
+		"GetAppVersion": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetAppVersion(), nil
+		}),
+		"GetCommunityBreakStatuses": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetCommunityBreakStatuses(), nil
+		}),
+		"GetCurrentIPInfo": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetCurrentIPInfo()
+		}),
+		"CheckAPIStatus": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.CheckAPIStatus(a0, a1), nil
+		}),
+		"CheckAPIStatusReport": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.CheckAPIStatusReport(a0, a1), nil
+		}),
+		"FetchKazooStatusPayload": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.FetchKazooStatusPayload(a0)
+		}),
+		"CheckCustomTidalAPI": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.CheckCustomTidalAPI(a0), nil
+		}),
+		"CheckCustomQobuzAPI": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.CheckCustomQobuzAPI(a0), nil
+		}),
+		"LogStatusConsole": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			a.LogStatusConsole(a0, a1)
+			return nil, nil
+		}),
+		"IsFFmpegInstalled": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.IsFFmpegInstalled()
+		}),
+		"IsFFprobeInstalled": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.IsFFprobeInstalled()
+		}),
+		"CheckFFmpegInstalled": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.CheckFFmpegInstalled()
+		}),
+		"IsBrewFFmpegInstalled": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.IsBrewFFmpegInstalled()
+		}),
+
+		// ── AUDIO (by library track ID) ─────────────────────────────────
+		"GetTrackWaveform": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetTrackWaveform(a0)
+		}),
+		"GetTrackAudioInfo": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int64
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.GetTrackAudioInfo(a0)
+		}),
+
+		// ── GENRE ───────────────────────────────────────────────────────
+		"AuditLibraryGenres": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.AuditLibraryGenres()
+		}),
+		"ReconcileLibraryGenres": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.ReconcileLibraryGenres()
+		}),
+		"RepairLibraryGenres": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.RepairLibraryGenres(a0)
+		}),
+
+		// ── DISABLED IN SERVE MODE ──────────────────────────────────────
+		// These return deliberate errors rather than 404 so the UI can show
+		// "not supported in browser mode" instead of a generic failure.
+		"SelectFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			return "", fmt.Errorf("folder selection is not available in browser mode")
+		}),
+		"SelectFile": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			return "", fmt.Errorf("file selection is not available in browser mode")
+		}),
+		"CheckForUpdate": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("self-update is disabled in serve mode until signed manifests are implemented (AUD-002)")
+		}),
+		"ApplyUpdate": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("self-update is disabled in serve mode until signed manifests are implemented (AUD-002)")
+		}),
+		"DownloadFFmpeg": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("FFmpeg installation is disabled in serve mode until artifact verification is implemented (AUD-002)")
+		}),
+		"OrganizeLibraryFolders": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.OrganizeLibraryFolders()
+		}),
+		"PreviewLibraryOrganize": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 int
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return a.PreviewLibraryOrganize(a0)
+		}),
+	}
+}
+
+// apiWrap is a pass-through that exists only to make the allowlist map
+// entries syntactically uniform.
+func apiWrap(fn apiHandler) apiHandler { return fn }
+
+// ---------------------------------------------------------------------------
+// Strict argument decoding
+// ---------------------------------------------------------------------------
+
+// strictUnmarshal deserializes a JSON array into exactly the given targets.
+// Exact arity is required: too few or too many array elements are errors.
+// Each element is decoded with DisallowUnknownFields so extra object keys
+// are rejected rather than silently ignored.
+// strictArity checks that a zero-arg call was actually called with zero args.
+func strictArity(args []json.RawMessage, expected int) error {
+	if len(args) != expected {
+		return &argError{fmt.Sprintf("expected %d argument(s), got %d", expected, len(args))}
+	}
+	return nil
+}
+
+func strictUnmarshal(args []json.RawMessage, targets ...interface{}) error {
+	if len(args) != len(targets) {
+		return &argError{fmt.Sprintf("expected %d argument(s), got %d", len(targets), len(args))}
+	}
+	for i, target := range targets {
+		dec := json.NewDecoder(strings.NewReader(string(args[i])))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(target); err != nil {
+			return &argError{fmt.Sprintf("arg %d: %v", i, err)}
+		}
+		// Reject trailing data after the value.
+		if dec.More() {
+			return &argError{fmt.Sprintf("arg %d: trailing data after value", i)}
+		}
+	}
+	return nil
+}
+
+// argError distinguishes caller-input errors (400) from internal errors (500).
+type argError struct{ msg string }
+
+func (e *argError) Error() string { return e.msg }
+
+// ---------------------------------------------------------------------------
+// API request handler
+// ---------------------------------------------------------------------------
+
+func (a *App) serveAPI(allowlist map[string]apiHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		// POST only.
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
 			return
 		}
 
-		// Content-Type must be JSON.
+		// Content-Type: exact media type check via mime.ParseMediaType.
 		ct := r.Header.Get("Content-Type")
-		if !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+		mediaType, _, _ := mime.ParseMediaType(ct)
+		if mediaType != "application/json" {
 			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-
-		// Host must be loopback.
-		if !isLoopbackHost(r.Host) {
-			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 
@@ -1368,13 +1392,7 @@ func (a *App) serveAPI(allowlist map[string]apiHandler, token string) http.Handl
 			return
 		}
 
-		// Launch token — checked before any decoding.
-		if r.Header.Get("X-Kazoo-Token") != token {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		// Method allowlist — unknown names never dispatch.
+		// Method allowlist.
 		name := strings.TrimPrefix(r.URL.Path, "/api/")
 		handler, ok := allowlist[name]
 		if !ok {
@@ -1401,7 +1419,11 @@ func (a *App) serveAPI(allowlist map[string]apiHandler, token string) http.Handl
 
 		result, err := handler(rawArgs)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			if _, isArg := err.(*argError); isArg {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			} else {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1413,46 +1435,24 @@ func (a *App) serveAPI(allowlist map[string]apiHandler, token string) http.Handl
 // WebSocket events handler
 // ---------------------------------------------------------------------------
 
-func (a *App) serveEvents(token string) http.HandlerFunc {
+func (a *App) serveEvents() http.HandlerFunc {
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
-			// Token-based auth replaces origin checks. The token in the query
-			// string is verified below before upgrade.
-			return true
+			// The cookie middleware already authenticated this request.
+			// Origin is checked here for defense in depth.
+			return validateOrigin(r)
 		},
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if p := recover(); p != nil {
-				backend.Dbgf("serve events panic: %v\n", p)
-				http.Error(w, "internal error", http.StatusInternalServerError)
-			}
-		}()
-
-		// Host must be loopback.
-		if !isLoopbackHost(r.Host) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-
-		// Token in query string (WebSocket API cannot set custom headers
-		// before the upgrade, so the token travels as ?token=...).
-		if r.URL.Query().Get("token") != token {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
-		// Read-size limit on the WebSocket — the event channel is server→client.
 		conn.SetReadLimit(4096)
 		serveHub.mu.Lock()
 		serveHub.conns[conn] = true
 		serveHub.mu.Unlock()
-		// Reader loop only to detect close.
 		go func() {
 			for {
 				if _, _, err := conn.ReadMessage(); err != nil {
@@ -1468,21 +1468,24 @@ func (a *App) serveEvents(token string) http.HandlerFunc {
 }
 
 // ---------------------------------------------------------------------------
-// StartServe — the entry point for headless mode
+// StartServe
 // ---------------------------------------------------------------------------
 
-// StartServe blocks, serving the API, event stream, media streamer and the
-// shimmed frontend on addr. It generates a cryptographic launch token and
-// prints it to stdout so the Android shell and browser QA can capture it.
 func (a *App) StartServe(addr string) error {
-	// Enforce loopback binding — a non-loopback address would expose the
-	// server on the LAN without any network-level authentication.
-	host, _, err := net.SplitHostPort(addr)
-	if err == nil && !isLoopbackHost(host) {
+	// Parse and validate the bind address.
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid bind address %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("empty host in %q binds all interfaces; specify 127.0.0.1 or [::1]", addr)
+	}
+	if !isLoopbackHost(host) {
 		return fmt.Errorf("serve mode only binds to loopback addresses; got %q", addr)
 	}
 
-	token := generateToken()
+	sessionToken := generateSecret()
+	launchSecret := generateSecret()
 	serveHub = &eventHub{conns: map[*websocket.Conn]bool{}}
 	allowlist := a.buildAPIAllowlist()
 
@@ -1494,37 +1497,81 @@ func (a *App) StartServe(addr string) error {
 	if err != nil {
 		return err
 	}
-	// The shim must define window.go/window.runtime before the app bundle
-	// (a deferred module) executes — a plain head script guarantees that.
-	shimURL := "/wails-shim.js?token=" + token
-	patched := strings.Replace(string(indexHTML), "<head>", `<head><script src="`+shimURL+`"></script>`, 1)
+	patched := strings.Replace(string(indexHTML), "<head>", `<head><script src="/wails-shim.js"></script>`, 1)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/", a.serveAPI(allowlist, token))
-	mux.HandleFunc("/events", a.serveEvents(token))
-	mux.HandleFunc("/wails-shim.js", func(w http.ResponseWriter, r *http.Request) {
-		// Inject the token into the shim so the frontend passes it in
-		// every API call and WebSocket connection automatically.
+	// Inner mux: all routes behind authentication.
+	inner := http.NewServeMux()
+	inner.HandleFunc("/api/", a.serveAPI(allowlist))
+	inner.HandleFunc("/events", a.serveEvents())
+	inner.HandleFunc("/wails-shim.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
-		w.Write([]byte(buildWailsShimJS(token)))
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write([]byte(wailsShimJS))
 	})
 	media := backend.MediaHTTPHandler()
-	mux.Handle("/media/", media)
-	mux.Handle("/cover", media)
-	mux.Handle("/artistart", media)
+	inner.Handle("/media/", media)
+	inner.Handle("/cover", media)
+	inner.Handle("/artistart", media)
 	fileServer := http.FileServer(http.FS(dist))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	inner.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Cache-Control", "no-store")
 			w.Write([]byte(patched))
 			return
 		}
 		fileServer.ServeHTTP(w, r)
 	})
 
+	// Outer mux: /auth is the only unauthenticated route.
+	outer := http.NewServeMux()
+
+	// One-time bootstrap: exchange the launch secret for a session cookie.
+	// The secret is consumed on first use; replaying it does nothing.
+	secretUsed := false
+	var secretMu sync.Mutex
+	outer.HandleFunc("/auth", func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if p := recover(); p != nil {
+				backend.Dbgf("serve /auth panic: %v\n", p)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+			}
+		}()
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		secret := r.URL.Query().Get("secret")
+		if secret == "" {
+			http.Error(w, "secret required", http.StatusBadRequest)
+			return
+		}
+		secretMu.Lock()
+		used := secretUsed
+		if subtle.ConstantTimeCompare([]byte(secret), []byte(launchSecret)) == 1 && !used {
+			secretUsed = true
+		}
+		secretMu.Unlock()
+		if used || subtle.ConstantTimeCompare([]byte(secret), []byte(launchSecret)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    sessionToken,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+		})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	})
+
+	// Everything else goes through auth middleware.
+	outer.Handle("/", authMiddleware(sessionToken, inner))
+
 	server := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
+		Addr:              net.JoinHostPort(host, port),
+		Handler:           outer,
 		ReadHeaderTimeout: httpReadHeaderTimeout,
 		ReadTimeout:       httpReadTimeout,
 		WriteTimeout:      httpWriteTimeout,
@@ -1532,27 +1579,24 @@ func (a *App) StartServe(addr string) error {
 	}
 
 	backend.Dbgf("serve mode listening on %s\n", addr)
-	// Print the token so the Android shell and browser QA can capture it.
-	// The Android app reads stdout line-by-line and looks for this prefix.
-	fmt.Printf("KAZOO_TOKEN=%s\n", token)
-	fmt.Println("Kazoo serving on http://" + addr)
+	// The launch secret is printed exactly once. The Android shell reads
+	// stdout for this line, hits /auth?secret=... to get the cookie, then
+	// loads /. Browser QA does the same manually.
+	fmt.Printf("KAZOO_SECRET=%s\n", launchSecret)
+	fmt.Printf("Kazoo serving on http://%s/auth?secret=%s\n", net.JoinHostPort(host, port), launchSecret)
 	return server.ListenAndServe()
 }
 
 // ---------------------------------------------------------------------------
-// Wails shim — injected into <head> to impersonate the Wails bridge
+// Wails shim — no secrets; the cookie authenticates automatically
 // ---------------------------------------------------------------------------
 
-func buildWailsShimJS(token string) string {
-	return `(function () {
-  var TOKEN = '` + token + `';
+const wailsShimJS = `(function () {
   var call = function (m, args) {
     return fetch('/api/' + m, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Kazoo-Token': TOKEN,
-      },
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
       body: JSON.stringify(args),
     }).then(function (r) {
       return r.text().then(function (t) {
@@ -1613,7 +1657,7 @@ func buildWailsShimJS(token string) string {
 
   function connect() {
     var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    var ws = new WebSocket(proto + location.host + '/events?token=' + TOKEN);
+    var ws = new WebSocket(proto + location.host + '/events');
     ws.onmessage = function (e) {
       try {
         var msg = JSON.parse(e.data);
@@ -1627,4 +1671,3 @@ func buildWailsShimJS(token string) string {
   connect();
 })();
 `
-}
