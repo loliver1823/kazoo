@@ -117,16 +117,28 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
-func validateOrigin(r *http.Request) bool {
+// validateOrigin checks that the Origin header, when present, matches the
+// bound server authority exactly (scheme + host + port). Cookies are not
+// port-scoped, so a page served from another localhost port would send the
+// session cookie; comparing the full authority prevents that.
+func validateOrigin(r *http.Request, boundAuthority string) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
-		return true
+		return true // same-origin or non-browser
 	}
+	// Parse origin: scheme://host[:port]
 	o := origin
+	scheme := "http"
 	if idx := strings.Index(o, "://"); idx >= 0 {
+		scheme = strings.ToLower(o[:idx])
 		o = o[idx+3:]
 	}
-	return isLoopbackHost(o)
+	// Only HTTP from our exact authority is accepted.
+	if scheme != "http" {
+		return false
+	}
+	// o is now host[:port]. Must match boundAuthority exactly (case-folded).
+	return strings.EqualFold(o, boundAuthority)
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +158,15 @@ const (
 // Global middleware: Host validation + cookie authentication
 // ---------------------------------------------------------------------------
 
-func authMiddleware(sessionToken string, next http.Handler) http.Handler {
+// serveConfig carries the immutable state shared across all serve-mode handlers.
+// Passing this instead of individual arguments means the middleware, API, and
+// WebSocket handlers all validate against the same authority.
+type serveConfig struct {
+	sessionToken   string // cookie value
+	boundAuthority string // e.g. "127.0.0.1:8899"
+}
+
+func authMiddleware(cfg serveConfig, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Panic recovery on every route.
 		defer func() {
@@ -170,7 +190,7 @@ func authMiddleware(sessionToken string, next http.Handler) http.Handler {
 
 		// Every other route requires the session cookie.
 		cookie, err := r.Cookie(sessionCookieName)
-		if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(sessionToken)) != 1 {
+		if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(cfg.sessionToken)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -636,11 +656,17 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			if err := requireContainedPath(a0); err != nil {
+				return nil, err
+			}
 			return a.GetEmbeddedCover(a0)
 		}),
 		"GetTrackCredits": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
 			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			if err := requireContainedPath(a0); err != nil {
 				return nil, err
 			}
 			return a.GetTrackCredits(a0)
@@ -650,11 +676,17 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			if err := requireContainedPath(a0); err != nil {
+				return nil, err
+			}
 			return a.GetEditableMetadata(a0)
 		}),
 		"WriteTrackMetadata": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 backend.TrackMeta
 			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			if err := requireContainedPath(a0.Path); err != nil {
 				return nil, err
 			}
 			return nil, a.WriteTrackMetadata(a0)
@@ -695,12 +727,18 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			if err := requireContainedPath(a0); err != nil {
+				return nil, err
+			}
 			return a.ReadEmbeddedLyrics(a0)
 		}),
 		"ExtractLyricsToLRC": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
 			var a1 bool
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			if err := requireContainedPath(a0); err != nil {
 				return nil, err
 			}
 			return a.ExtractLyricsToLRC(a0, a1)
@@ -1016,6 +1054,9 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3, &a4); err != nil {
 				return nil, err
 			}
+			if err := requireContainedPath(a0); err != nil {
+				return nil, err
+			}
 			return a.DownloadLyricsForFile(a0, a1, a2, a3, a4)
 		}),
 		"DownloadCover": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -1051,15 +1092,12 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
 				return nil, err
 			}
-			return a.SaveLyrics(a0, a1)
-		}),
-		"ScanLyricsFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
-			var a0 string
-			if err := strictUnmarshal(args, &a0); err != nil {
+			if err := requireContainedPath(a0); err != nil {
 				return nil, err
 			}
-			return a.ScanLyricsFolder(a0)
+			return a.SaveLyrics(a0, a1)
 		}),
+		// ScanLyricsFolder removed: accepts arbitrary directory paths.
 
 		// ── HISTORY ─────────────────────────────────────────────────────
 		"GetDownloadHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -1069,6 +1107,9 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			return a.GetDownloadHistory()
 		}),
 		"ClearDownloadHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
 			return nil, a.ClearDownloadHistory()
 		}),
 		"DeleteDownloadHistoryItem": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -1092,6 +1133,9 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			return nil, a.AddFetchHistory(a0)
 		}),
 		"ClearFetchHistory": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
 			return nil, a.ClearFetchHistory()
 		}),
 		"DeleteFetchHistoryItem": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -1284,9 +1328,15 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 		// These return deliberate errors rather than 404 so the UI can show
 		// "not supported in browser mode" instead of a generic failure.
 		"SelectFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
 			return "", fmt.Errorf("folder selection is not available in browser mode")
 		}),
 		"SelectFile": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
 			return "", fmt.Errorf("file selection is not available in browser mode")
 		}),
 		"CheckForUpdate": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -1320,12 +1370,54 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			}
 			return a.PreviewLibraryOrganize(a0)
 		}),
+
+		// ── SERVE-MODE CAPABILITY QUERY ─────────────────────────────────
+		// The frontend queries this to gate controls/pages that are
+		// unavailable in serve mode.
+		"GetServeCapabilities": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return serveCapabilities, nil
+		}),
 	}
+}
+
+// serveCapabilities is the static map of features the serve-mode frontend
+// should enable or disable. The frontend reads this once on load and hides
+// controls for anything marked false.
+var serveCapabilities = map[string]bool{
+	"selfUpdate":     false, // AUD-002: no signed manifests
+	"ffmpegInstall":  false, // AUD-002: no pinned hashes
+	"nativeDialogs":  false, // no OS file/folder pickers
+	"folderOpen":     false, // no shell open
+	"audioConvert":   false, // accepts raw paths
+	"audioResample":  false, // accepts raw paths
+	"audioAnalysis":  false, // accepts raw paths
+	"fileRename":     false, // accepts raw paths
+	"m3uExport":      false, // accepts raw paths
+	"logExport":      false, // accepts raw paths
+	"spectrumSave":   false, // accepts raw paths
+	"lyricsFolder":   false, // scans arbitrary dirs
+	"imageSelection": false, // native dialog
 }
 
 // apiWrap is a pass-through that exists only to make the allowlist map
 // entries syntactically uniform.
 func apiWrap(fn apiHandler) apiHandler { return fn }
+
+// requireContainedPath validates that a path is under a library root or the
+// app config directory. Returns an argError (400) if not. This is the
+// boundary that prevents serve-mode API calls from reaching arbitrary files.
+func requireContainedPath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return &argError{"path is required"}
+	}
+	if !backend.PathIsUnderConfiguredRoot(path) {
+		return &argError{"path is outside the library"}
+	}
+	return nil
+}
 
 // ---------------------------------------------------------------------------
 // Strict argument decoding
@@ -1370,7 +1462,7 @@ func (e *argError) Error() string { return e.msg }
 // API request handler
 // ---------------------------------------------------------------------------
 
-func (a *App) serveAPI(allowlist map[string]apiHandler) http.HandlerFunc {
+func (a *App) serveAPI(allowlist map[string]apiHandler, cfg serveConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// POST only.
 		if r.Method != http.MethodPost {
@@ -1386,8 +1478,8 @@ func (a *App) serveAPI(allowlist map[string]apiHandler) http.HandlerFunc {
 			return
 		}
 
-		// Origin must be loopback when present.
-		if !validateOrigin(r) {
+		// Origin must match bound authority exactly.
+		if !validateOrigin(r, cfg.boundAuthority) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -1435,12 +1527,10 @@ func (a *App) serveAPI(allowlist map[string]apiHandler) http.HandlerFunc {
 // WebSocket events handler
 // ---------------------------------------------------------------------------
 
-func (a *App) serveEvents() http.HandlerFunc {
+func (a *App) serveEvents(cfg serveConfig) http.HandlerFunc {
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
-			// The cookie middleware already authenticated this request.
-			// Origin is checked here for defense in depth.
-			return validateOrigin(r)
+			return validateOrigin(r, cfg.boundAuthority)
 		},
 	}
 
@@ -1471,19 +1561,18 @@ func (a *App) serveEvents() http.HandlerFunc {
 // StartServe
 // ---------------------------------------------------------------------------
 
-func (a *App) StartServe(addr string) error {
-	// Parse and validate the bind address.
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("invalid bind address %q: %w", addr, err)
-	}
-	if host == "" {
-		return fmt.Errorf("empty host in %q binds all interfaces; specify 127.0.0.1 or [::1]", addr)
-	}
-	if !isLoopbackHost(host) {
-		return fmt.Errorf("serve mode only binds to loopback addresses; got %q", addr)
-	}
+// serveResult is returned by BuildServeHandler so StartServe and tests can
+// access the launch secret and handler without reimplementing construction.
+type serveResult struct {
+	Handler      http.Handler
+	LaunchSecret string
+	Authority    string
+}
 
+// BuildServeHandler constructs the complete serve-mode HTTP handler with all
+// authentication, routing, and security middleware. Both StartServe and
+// integration tests use this — there is no test-only reimplementation.
+func (a *App) BuildServeHandler(authority string) (*serveResult, error) {
 	sessionToken := generateSecret()
 	launchSecret := generateSecret()
 	serveHub = &eventHub{conns: map[*websocket.Conn]bool{}}
@@ -1491,18 +1580,23 @@ func (a *App) StartServe(addr string) error {
 
 	dist, err := fs.Sub(assets, "frontend/dist")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	indexHTML, err := fs.ReadFile(dist, "index.html")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	patched := strings.Replace(string(indexHTML), "<head>", `<head><script src="/wails-shim.js"></script>`, 1)
 
+	cfg := serveConfig{
+		sessionToken:   sessionToken,
+		boundAuthority: authority,
+	}
+
 	// Inner mux: all routes behind authentication.
 	inner := http.NewServeMux()
-	inner.HandleFunc("/api/", a.serveAPI(allowlist))
-	inner.HandleFunc("/events", a.serveEvents())
+	inner.HandleFunc("/api/", a.serveAPI(allowlist, cfg))
+	inner.HandleFunc("/events", a.serveEvents(cfg))
 	inner.HandleFunc("/wails-shim.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1527,7 +1621,6 @@ func (a *App) StartServe(addr string) error {
 	outer := http.NewServeMux()
 
 	// One-time bootstrap: exchange the launch secret for a session cookie.
-	// The secret is consumed on first use; replaying it does nothing.
 	secretUsed := false
 	var secretMu sync.Mutex
 	outer.HandleFunc("/auth", func(w http.ResponseWriter, r *http.Request) {
@@ -1566,12 +1659,37 @@ func (a *App) StartServe(addr string) error {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	})
 
-	// Everything else goes through auth middleware.
-	outer.Handle("/", authMiddleware(sessionToken, inner))
+	outer.Handle("/", authMiddleware(cfg, inner))
+
+	return &serveResult{
+		Handler:      outer,
+		LaunchSecret: launchSecret,
+		Authority:    authority,
+	}, nil
+}
+
+// StartServe blocks, serving the full app on addr.
+func (a *App) StartServe(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid bind address %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("empty host in %q binds all interfaces; specify 127.0.0.1 or [::1]", addr)
+	}
+	if !isLoopbackHost(host) {
+		return fmt.Errorf("serve mode only binds to loopback addresses; got %q", addr)
+	}
+
+	authority := net.JoinHostPort(host, port)
+	result, err := a.BuildServeHandler(authority)
+	if err != nil {
+		return err
+	}
 
 	server := &http.Server{
-		Addr:              net.JoinHostPort(host, port),
-		Handler:           outer,
+		Addr:              authority,
+		Handler:           result.Handler,
 		ReadHeaderTimeout: httpReadHeaderTimeout,
 		ReadTimeout:       httpReadTimeout,
 		WriteTimeout:      httpWriteTimeout,
@@ -1579,11 +1697,10 @@ func (a *App) StartServe(addr string) error {
 	}
 
 	backend.Dbgf("serve mode listening on %s\n", addr)
-	// The launch secret is printed exactly once. The Android shell reads
-	// stdout for this line, hits /auth?secret=... to get the cookie, then
-	// loads /. Browser QA does the same manually.
-	fmt.Printf("KAZOO_SECRET=%s\n", launchSecret)
-	fmt.Printf("Kazoo serving on http://%s/auth?secret=%s\n", net.JoinHostPort(host, port), launchSecret)
+	// The launch secret is printed exactly once on a single structured line.
+	// No other line may contain the secret or a URL bearing it.
+	fmt.Printf("KAZOO_SECRET=%s\n", result.LaunchSecret)
+	fmt.Printf("Kazoo serving on http://%s\n", authority)
 	return server.ListenAndServe()
 }
 

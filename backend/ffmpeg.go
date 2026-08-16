@@ -422,7 +422,15 @@ const maxFFmpegDownloadBytes = 150 * 1024 * 1024
 // ffmpegDownloadTimeout bounds the entire download+extract operation.
 const ffmpegDownloadTimeout = 10 * time.Minute
 
+// FFmpegRemoteInstallEnabled controls whether FFmpeg can be downloaded and
+// installed at runtime. Disabled globally until artifact hashes are pinned
+// or FFmpeg is bundled in the signed application (AUD-002).
+const FFmpegRemoteInstallEnabled = false
+
 func DownloadFFmpeg(progressCallback func(int)) error {
+	if !FFmpegRemoteInstallEnabled {
+		return fmt.Errorf("FFmpeg remote installation is disabled until artifact hashes are pinned or binaries are bundled (AUD-002)")
+	}
 	if runtime.GOOS == "android" {
 		return fmt.Errorf("FFmpeg can't be installed on Android — the OS only allows executing code bundled in the app")
 	}

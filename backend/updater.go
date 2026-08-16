@@ -184,6 +184,9 @@ func restrictRedirects(req *http.Request, via []*http.Request) error {
 	if len(via) > 10 {
 		return fmt.Errorf("too many redirects")
 	}
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("redirect to non-HTTPS URL %q", req.URL.Redacted())
+	}
 	host := strings.ToLower(req.URL.Hostname())
 	if !TrustedDownloadHosts[host] {
 		return fmt.Errorf("redirect to untrusted host %q", host)
@@ -292,7 +295,16 @@ func fetchChecksumsFromRelease(rel ghRelease) map[string]string {
 // network-level tampering; a full supply-chain compromise of the GitHub
 // release would also replace the checksum file, which is why the audit
 // recommends a separate signing key.
+// SelfUpdateEnabled reports whether the updater can verify artifacts. Until
+// a production Ed25519 signing key exists and is embedded, self-update is
+// globally disabled — not just in serve mode. The same-release SHA256SUMS
+// is not an independent trust root (AUD-002).
+const SelfUpdateEnabled = false
+
 func ApplyUpdate() (restarting bool, message string, err error) {
+	if !SelfUpdateEnabled {
+		return false, "", fmt.Errorf("self-update is disabled until a release-signing key is provisioned (AUD-002)")
+	}
 	info, err := CheckForUpdate()
 	if err != nil {
 		return false, "", fmt.Errorf("update check failed: %w", err)
@@ -395,4 +407,14 @@ func ApplyUpdate() (restarting bool, message string, err error) {
 		}
 		return false, "Update downloaded — drag Kazoo to Applications to finish.", nil
 	}
+}
+
+// TestRestrictRedirects is exported for integration tests. It simulates a
+// redirect to the given URL and returns the restriction error if any.
+func TestRestrictRedirects(targetURL string) error {
+	req, err := http.NewRequest("GET", targetURL, nil)
+	if err != nil {
+		return err
+	}
+	return restrictRedirects(req, []*http.Request{{URL: req.URL}})
 }

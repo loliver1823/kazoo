@@ -2160,6 +2160,22 @@ export namespace main {
 	        this.limit = source["limit"];
 	    }
 	}
+	export class serveResult {
+	    Handler: any;
+	    LaunchSecret: string;
+	    Authority: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new serveResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.Handler = source["Handler"];
+	        this.LaunchSecret = source["LaunchSecret"];
+	        this.Authority = source["Authority"];
+	    }
+	}
 
 }
 

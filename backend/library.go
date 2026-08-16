@@ -2396,3 +2396,56 @@ func MaxDiscForAlbum(albumID string) int {
 	}
 	return max
 }
+
+// PathIsUnderLibraryRoot reports whether path is inside one of the registered
+// library folders. Uses filepath.Rel for volume-aware containment rather than
+// string prefixes — C:\Music2 is not inside C:\Music. Returns the matching
+// root if contained, "" otherwise.
+func PathIsUnderLibraryRoot(path string) string {
+	if libDB == nil || strings.TrimSpace(path) == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	rows, err := libDB.Query("SELECT path FROM library_folders")
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var root string
+		if rows.Scan(&root) != nil {
+			continue
+		}
+		root = filepath.Clean(root)
+		rel, err := filepath.Rel(root, cleaned)
+		if err != nil {
+			continue
+		}
+		// filepath.Rel succeeds even for siblings (returns "../sibling").
+		// A contained path never starts with "..".
+		if !strings.HasPrefix(rel, "..") {
+			return root
+		}
+	}
+	return ""
+}
+
+// PathIsUnderConfiguredRoot reports whether a path is inside a library root
+// or the app's config directory. This is the boundary for paths the serve-mode
+// API accepts — nothing outside these roots is reachable.
+func PathIsUnderConfiguredRoot(path string) bool {
+	if PathIsUnderLibraryRoot(path) != "" {
+		return true
+	}
+	// Also allow the app config dir (~/.spindle) for things like artist art.
+	appDir, err := GetAppDir()
+	if err != nil {
+		return false
+	}
+	cleaned := filepath.Clean(path)
+	rel, err := filepath.Rel(filepath.Clean(appDir), cleaned)
+	if err != nil {
+		return false
+	}
+	return !strings.HasPrefix(rel, "..")
+}

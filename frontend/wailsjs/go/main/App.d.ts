@@ -13,6 +13,8 @@ export function ApplyUpdate():Promise<string>;
 
 export function AuditLibraryGenres():Promise<backend.GenreAuditReport>;
 
+export function BuildServeHandler(arg1:string):Promise<main.serveResult>;
+
 export function CancelAllQueuedItems():Promise<void>;
 
 export function CheckAPIStatus(arg1:string,arg2:string):Promise<boolean>;
