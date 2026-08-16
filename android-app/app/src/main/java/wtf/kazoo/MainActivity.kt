@@ -22,6 +22,7 @@ class MainActivity : AppCompatActivity() {
 
     private var server: Process? = null
     private lateinit var web: WebView
+    @Volatile private var launchToken: String? = null
 
     private val addr = "127.0.0.1:8899"
 
@@ -66,9 +67,16 @@ class MainActivity : AppCompatActivity() {
                     pb.redirectErrorStream(true)
                     server = pb.start()
                     // Drain output so the child never blocks on a full pipe.
+                    // The server prints KAZOO_TOKEN=<hex> on its first line;
+                    // capture it so the WebView can authenticate.
                     thread {
                         server?.inputStream?.bufferedReader()?.useLines { lines ->
-                            lines.forEach { android.util.Log.i("kazoo-server", it) }
+                            lines.forEach { line ->
+                                if (line.startsWith("KAZOO_TOKEN=") && launchToken == null) {
+                                    launchToken = line.removePrefix("KAZOO_TOKEN=").trim()
+                                }
+                                android.util.Log.i("kazoo-server", line)
+                            }
                         }
                     }
                 }
@@ -77,7 +85,10 @@ class MainActivity : AppCompatActivity() {
                 while (System.currentTimeMillis() < deadline && !isUp()) {
                     Thread.sleep(250)
                 }
-                runOnUiThread { web.loadUrl("http://$addr/") }
+                // Pass the launch token so the shim can authenticate
+                // every API call and WebSocket connection.
+                val tokenParam = launchToken?.let { "?token=$it" } ?: ""
+                runOnUiThread { web.loadUrl("http://$addr/$tokenParam") }
             } catch (e: Exception) {
                 android.util.Log.e("kazoo", "server start failed", e)
             }
