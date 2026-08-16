@@ -176,8 +176,10 @@ func authMiddleware(cfg serveConfig, next http.Handler) http.Handler {
 			}
 		}()
 
-		// Host must be loopback on every route — not just /api.
-		if !isLoopbackHost(r.Host) {
+		// Host must match the bound authority exactly. Checking only
+		// "is loopback" allows DNS rebinding; comparing the full
+		// host:port prevents it and matches what Origin validation does.
+		if !strings.EqualFold(r.Host, cfg.boundAuthority) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -340,6 +342,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			var a0 DownloadRequest
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
+			}
+			if a0.OutputDir != "" && a0.OutputDir != "." {
+				if err := requireContainedPath(a0.OutputDir); err != nil {
+					return nil, err
+				}
 			}
 			return a.DownloadTrack(a0)
 		}),
@@ -712,6 +719,12 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
 				return nil, err
 			}
+			// If source is a local path (not a URL), validate containment.
+			if a1 != "" && !strings.HasPrefix(a1, "http://") && !strings.HasPrefix(a1, "https://") {
+				if err := requireContainedPath(a1); err != nil {
+					return nil, err
+				}
+			}
 			return a.EmbedCoverFromSource(a0, a1)
 		}),
 		"PreviewRenameFiles": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -719,6 +732,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			var a1 string
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
 				return nil, err
+			}
+			for _, p := range a0 {
+				if err := requireContainedPath(p); err != nil {
+					return nil, err
+				}
 			}
 			return a.PreviewRenameFiles(a0, a1), nil
 		}),
@@ -1047,6 +1065,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			if a0.OutputDir != "" {
+				if err := requireContainedPath(a0.OutputDir); err != nil {
+					return nil, err
+				}
+			}
 			return a.DownloadLyrics(a0)
 		}),
 		"DownloadLyricsForFile": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -1064,12 +1087,22 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			if a0.OutputDir != "" {
+				if err := requireContainedPath(a0.OutputDir); err != nil {
+					return nil, err
+				}
+			}
 			return a.DownloadCover(a0)
 		}),
 		"DownloadHeader": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 HeaderDownloadRequest
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
+			}
+			if a0.OutputDir != "" {
+				if err := requireContainedPath(a0.OutputDir); err != nil {
+					return nil, err
+				}
 			}
 			return a.DownloadHeader(a0)
 		}),
@@ -1078,12 +1111,22 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			if a0.OutputDir != "" {
+				if err := requireContainedPath(a0.OutputDir); err != nil {
+					return nil, err
+				}
+			}
 			return a.DownloadGalleryImage(a0)
 		}),
 		"DownloadAvatar": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 AvatarDownloadRequest
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
+			}
+			if a0.OutputDir != "" {
+				if err := requireContainedPath(a0.OutputDir); err != nil {
+					return nil, err
+				}
 			}
 			return a.DownloadAvatar(a0)
 		}),
@@ -1561,7 +1604,7 @@ func (a *App) serveEvents(cfg serveConfig) http.HandlerFunc {
 // StartServe
 // ---------------------------------------------------------------------------
 
-// serveResult is returned by BuildServeHandler so StartServe and tests can
+// serveResult is returned by buildServeHandler so StartServe and tests can
 // access the launch secret and handler without reimplementing construction.
 type serveResult struct {
 	Handler      http.Handler
@@ -1569,10 +1612,10 @@ type serveResult struct {
 	Authority    string
 }
 
-// BuildServeHandler constructs the complete serve-mode HTTP handler with all
+// buildServeHandler constructs the complete serve-mode HTTP handler with all
 // authentication, routing, and security middleware. Both StartServe and
 // integration tests use this — there is no test-only reimplementation.
-func (a *App) BuildServeHandler(authority string) (*serveResult, error) {
+func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 	sessionToken := generateSecret()
 	launchSecret := generateSecret()
 	serveHub = &eventHub{conns: map[*websocket.Conn]bool{}}
@@ -1630,7 +1673,7 @@ func (a *App) BuildServeHandler(authority string) (*serveResult, error) {
 				http.Error(w, "internal error", http.StatusInternalServerError)
 			}
 		}()
-		if !isLoopbackHost(r.Host) {
+		if !strings.EqualFold(r.Host, authority) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -1682,7 +1725,7 @@ func (a *App) StartServe(addr string) error {
 	}
 
 	authority := net.JoinHostPort(host, port)
-	result, err := a.BuildServeHandler(authority)
+	result, err := a.buildServeHandler(authority)
 	if err != nil {
 		return err
 	}
@@ -1697,10 +1740,12 @@ func (a *App) StartServe(addr string) error {
 	}
 
 	backend.Dbgf("serve mode listening on %s\n", addr)
-	// The launch secret is printed exactly once on a single structured line.
-	// No other line may contain the secret or a URL bearing it.
-	fmt.Printf("KAZOO_SECRET=%s\n", result.LaunchSecret)
-	fmt.Printf("Kazoo serving on http://%s\n", authority)
+	// The launch secret appears on exactly one structured line; the serving
+	// line must never contain it.
+	for _, line := range serveStatusLines(result.LaunchSecret, authority) {
+		fmt.Println(line)
+	}
+
 	return server.ListenAndServe()
 }
 
@@ -1708,7 +1753,20 @@ func (a *App) StartServe(addr string) error {
 // Wails shim — no secrets; the cookie authenticates automatically
 // ---------------------------------------------------------------------------
 
+// serveStatusLines returns the lines printed to stdout at startup. The
+// secret line is first; no other line may contain the secret. Factored out
+// so tests can assert this without capturing stdout.
+func serveStatusLines(secret, authority string) []string {
+	return []string{
+		"KAZOO_SECRET=" + secret,
+		"Kazoo serving on http://" + authority,
+	}
+}
+
 const wailsShimJS = `(function () {
+  // Signal to the frontend that this is serve mode, not the Wails desktop.
+  window.__kazoo_serve_mode = true;
+
   var call = function (m, args) {
     return fetch('/api/' + m, {
       method: 'POST',

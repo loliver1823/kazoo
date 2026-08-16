@@ -22,10 +22,6 @@ export function AuditLibraryGenres() {
   return window['go']['main']['App']['AuditLibraryGenres']();
 }
 
-export function BuildServeHandler(arg1) {
-  return window['go']['main']['App']['BuildServeHandler'](arg1);
-}
-
 export function CancelAllQueuedItems() {
   return window['go']['main']['App']['CancelAllQueuedItems']();
 }

@@ -8,6 +8,7 @@ import { applyTheme } from "@/lib/themes";
 import { OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
 import { EventsOn, EventsOff, Quit } from "../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
+import { isServeMode, defaultCapabilities, ServeCapabilitiesContext, type ServeCapabilities } from "@/lib/serve-mode";
 import { TitleBar } from "@/components/TitleBar";
 import { Sidebar, type PageType } from "@/components/Sidebar";
 import { Header } from "@/components/Header";
@@ -63,10 +64,24 @@ function App() {
     const availability = useAvailability();
     const downloadQueue = useDownloadQueueDialog();
     const downloadProgress = useDownloadProgress();
+    // Serve-mode capability detection: the shim sets __kazoo_serve_mode
+    // before the app loads. Query the backend for which features are available.
+    const [serveCaps, setServeCaps] = useState<ServeCapabilities>(defaultCapabilities);
+    useEffect(() => {
+        if (!isServeMode()) return;
+        (async () => {
+            try {
+                const caps = await (window as any)["go"]["main"]["App"]["GetServeCapabilities"]();
+                if (caps) setServeCaps({ ...defaultCapabilities, ...caps });
+            } catch { /* desktop mode or error — keep defaults (all enabled) */ }
+        })();
+    }, []);
+
     // Auto-update: startup check against GitHub Releases.
     const [updateInfo, setUpdateInfo] = useState<{ available: boolean; current_version: string; latest_version: string; release_url: string; asset_url: string } | null>(null);
     const [isApplyingUpdate, setIsApplyingUpdate] = useState(false);
     useEffect(() => {
+        if (!serveCaps.selfUpdate) return; // disabled in serve mode
         const t = window.setTimeout(async () => {
             try {
                 if (getSettings().autoCheckUpdates === false) return;
@@ -474,10 +489,13 @@ function App() {
             case "debug":
                 return <DebugLoggerPage />;
             case "audio-analysis":
+                if (!serveCaps.audioAnalysis) return <div className="p-8 text-muted-foreground">Audio analysis is not available in browser mode.</div>;
                 return <AudioAnalysisPage />;
             case "audio-converter":
+                if (!serveCaps.audioConvert) return <div className="p-8 text-muted-foreground">Audio converter is not available in browser mode.</div>;
                 return <AudioConverterPage />;
             case "audio-resampler":
+                if (!serveCaps.audioResample) return <div className="p-8 text-muted-foreground">Audio resampler is not available in browser mode.</div>;
                 return <AudioResamplerPage />;
             case "file-manager":
                 return <FileManagerPage />;
@@ -488,6 +506,7 @@ function App() {
             case "queue":
                 return <QueuePage />;
             case "lyrics-manager":
+                if (!serveCaps.lyricsFolder) return <div className="p-8 text-muted-foreground">Lyrics manager is not available in browser mode.</div>;
                 return <LyricsManagerPage />;
             default:
                 return (<>
@@ -510,7 +529,7 @@ function App() {
                 </>);
         }
     };
-    return (<TooltipProvider>
+    return (<ServeCapabilitiesContext.Provider value={serveCaps}><TooltipProvider>
         <div className="h-screen overflow-hidden bg-background">
             <TitleBar />
             <Sidebar currentPage={currentPage} onPageChange={handlePageChange}/>
@@ -656,6 +675,6 @@ function App() {
                 </DialogContent>
             </Dialog>
         </div>
-    </TooltipProvider>);
+    </TooltipProvider></ServeCapabilitiesContext.Provider>);
 }
 export default App;

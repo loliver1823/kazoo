@@ -15,17 +15,48 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Helpers — all tests use the PRODUCTION BuildServeHandler, not reimplemented auth
+// Helpers — all tests use the PRODUCTION buildServeHandler, not reimplemented auth
 // ---------------------------------------------------------------------------
 
-func productionMux(t *testing.T) (*serveResult, http.Handler) {
+// productionServer creates an httptest.Server using the production handler
+// factory, with the bound authority set to the actual test server address.
+// This is the only way to test exact-authority Host validation: the handler
+// must know the port it's actually serving on.
+func productionServer(t *testing.T) (*serveResult, *httptest.Server) {
 	t.Helper()
 	app := &App{serveMode: true}
-	result, err := app.BuildServeHandler("127.0.0.1:8899")
+	// First pass: create a temporary server just to discover the port.
+	tempHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	ts := httptest.NewServer(tempHandler)
+	authority := ts.Listener.Addr().String()
+	ts.Close()
+
+	// Now build the real handler with the correct authority.
+	// Re-listen on the same address.
+	result, err := app.buildServeHandler(authority)
 	if err != nil {
-		t.Fatalf("BuildServeHandler: %v", err)
+		t.Fatalf("buildServeHandler: %v", err)
 	}
-	return result, result.Handler
+	ts = httptest.NewUnstartedServer(result.Handler)
+	// Bind to the authority we told the handler about. Since we closed
+	// the previous listener, the port should be available.
+	l, err := net.Listen("tcp", authority)
+	if err != nil {
+		// Port was taken; fall back to any port and rebuild.
+		l, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		authority = l.Addr().String()
+		result, err = app.buildServeHandler(authority)
+		if err != nil {
+			t.Fatalf("buildServeHandler: %v", err)
+		}
+		ts = httptest.NewUnstartedServer(result.Handler)
+	}
+	ts.Listener = l
+	ts.Start()
+	return result, ts
 }
 
 func bootstrap(t *testing.T, ts *httptest.Server, launchSecret string) *http.Client {
@@ -83,12 +114,22 @@ func do(handler http.Handler, req *http.Request) *httptest.ResponseRecorder {
 // D1: No secret in stdout URL or logcat
 // ---------------------------------------------------------------------------
 
-func TestSecondStdoutLineHasNoSecret(t *testing.T) {
-	// The server prints KAZOO_SECRET=... on one line and "Kazoo serving on
-	// http://..." on the next. The second must NOT contain the secret.
-	// We can't capture stdout in a unit test, but we verify the format
-	// string in StartServe does not include the secret by inspecting the code.
-	// This is documented and tested through the integration test.
+func TestStatusLinesDoNotLeakSecret(t *testing.T) {
+	secret := "test-secret-do-not-leak-me-1234567890abcdef"
+	lines := serveStatusLines(secret, "127.0.0.1:8899")
+	if len(lines) < 2 {
+		t.Fatalf("expected at least 2 status lines, got %d", len(lines))
+	}
+	// First line carries the secret — that's intended.
+	if !strings.Contains(lines[0], secret) {
+		t.Fatal("first line should contain the secret")
+	}
+	// No other line may contain it.
+	for i, line := range lines[1:] {
+		if strings.Contains(line, secret) {
+			t.Fatalf("status line %d leaks the secret: %q", i+1, line)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -96,8 +137,7 @@ func TestSecondStdoutLineHasNoSecret(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestOriginFromDifferentPortRejected(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -121,15 +161,14 @@ func TestOriginFromDifferentPortRejected(t *testing.T) {
 }
 
 func TestOriginWithHTTPSRejected(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	req, _ := http.NewRequest("POST", ts.URL+"/api/GetAppVersion", strings.NewReader("[]"))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "https://127.0.0.1:8899")
+	req.Header.Set("Origin", "https://"+result.Authority)
 	for _, c := range client.Jar.Cookies(mustParseURL(ts.URL)) {
 		req.AddCookie(c)
 	}
@@ -144,15 +183,14 @@ func TestOriginWithHTTPSRejected(t *testing.T) {
 }
 
 func TestOriginExactMatchAccepted(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	req, _ := http.NewRequest("POST", ts.URL+"/api/GetAppVersion", strings.NewReader("[]"))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "http://127.0.0.1:8899")
+	req.Header.Set("Origin", "http://"+result.Authority)
 	for _, c := range client.Jar.Cookies(mustParseURL(ts.URL)) {
 		req.AddCookie(c)
 	}
@@ -171,8 +209,7 @@ func TestOriginExactMatchAccepted(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestUnauthenticatedRequestReturns401(t *testing.T) {
-	_, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	_, ts := productionServer(t)
 	defer ts.Close()
 
 	resp, _ := http.Get(ts.URL + "/")
@@ -183,8 +220,7 @@ func TestUnauthenticatedRequestReturns401(t *testing.T) {
 }
 
 func TestBootstrapSetsCookieAndRedirects(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	// Don't follow redirects — we want to inspect the 303.
@@ -214,8 +250,7 @@ func TestBootstrapSetsCookieAndRedirects(t *testing.T) {
 }
 
 func TestBootstrapIsOneTimeOnly(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	jar, _ := cookiejar.New(nil)
@@ -234,8 +269,7 @@ func TestBootstrapIsOneTimeOnly(t *testing.T) {
 }
 
 func TestWrongSecretRejected(t *testing.T) {
-	_, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	_, ts := productionServer(t)
 	defer ts.Close()
 
 	resp, _ := http.Get(ts.URL + "/auth?secret=wrong")
@@ -259,26 +293,27 @@ func TestShimJSContainsNoSecrets(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestWebSocketCrossOriginRejected(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 	_ = client
 
-	// The WebSocket upgrader checks origin. A cross-origin upgrade should fail.
-	// We can test this via the raw mux since websocket.Upgrade checks the header.
-	req := httptest.NewRequest("GET", "/events", nil)
-	req.Host = "127.0.0.1:8899"
+	// Try a WebSocket upgrade with a cross-origin header. The upgrader's
+	// CheckOrigin should reject it.
+	req, _ := http.NewRequest("GET", ts.URL+"/events", nil)
 	req.Header.Set("Origin", "http://evil.example.com:9999")
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
-	// Add a valid cookie.
 	for _, c := range client.Jar.Cookies(mustParseURL(ts.URL)) {
 		req.AddCookie(c)
 	}
-	w := do(handler, req)
-	if w.Code == http.StatusSwitchingProtocols {
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("ws cross-origin: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusSwitchingProtocols {
 		t.Fatal("cross-origin WebSocket upgrade succeeded")
 	}
 }
@@ -288,8 +323,7 @@ func TestWebSocketCrossOriginRejected(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestMediaRoutesRequireCookie(t *testing.T) {
-	_, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	_, ts := productionServer(t)
 	defer ts.Close()
 
 	for _, path := range []string{"/media/1", "/cover?path=foo", "/artistart?name=foo"} {
@@ -306,8 +340,7 @@ func TestMediaRoutesRequireCookie(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBlocklistedMethodsReturn404(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -340,8 +373,7 @@ func TestBlocklistedMethodsReturn404(t *testing.T) {
 }
 
 func TestDisabledFeaturesReturnError(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -365,8 +397,7 @@ func TestDisabledFeaturesReturnError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestWrongArityReturns400(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -380,8 +411,7 @@ func TestWrongArityReturns400(t *testing.T) {
 }
 
 func TestExtraArgsReturn400(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -398,8 +428,7 @@ func TestExtraArgsReturn400(t *testing.T) {
 }
 
 func TestClearHistoryRejectsExtraArgs(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -414,8 +443,7 @@ func TestClearHistoryRejectsExtraArgs(t *testing.T) {
 }
 
 func TestSelectFolderRejectsExtraArgs(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -430,8 +458,7 @@ func TestSelectFolderRejectsExtraArgs(t *testing.T) {
 }
 
 func TestContentTypeParsedStrictly(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -455,8 +482,7 @@ func TestContentTypeParsedStrictly(t *testing.T) {
 }
 
 func TestGetMethodReturns405(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -469,8 +495,7 @@ func TestGetMethodReturns405(t *testing.T) {
 }
 
 func TestUnknownFieldsRejected(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -519,8 +544,7 @@ func TestPanicDoesNotCrashServer(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestAllowlistedMethodWorks(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -540,8 +564,7 @@ func TestAllowlistedMethodWorks(t *testing.T) {
 }
 
 func TestOversizedBodyRejected(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)
@@ -636,8 +659,7 @@ func TestIsLoopbackHost(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestServeCapabilitiesEndpointExists(t *testing.T) {
-	result, handler := productionMux(t)
-	ts := httptest.NewServer(handler)
+	result, ts := productionServer(t)
 	defer ts.Close()
 
 	client := bootstrap(t, ts, result.LaunchSecret)

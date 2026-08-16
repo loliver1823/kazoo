@@ -2397,15 +2397,53 @@ func MaxDiscForAlbum(albumID string) int {
 	return max
 }
 
+// isContainedIn reports whether resolved is inside root after both are cleaned
+// and symlinks resolved. The precise check rejects ".." and "../*" without
+// rejecting a legitimate component that happens to start with "..".
+func isContainedIn(root, resolved string) bool {
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// resolveForContainment resolves a path through symlinks for containment
+// checking. For existing paths, EvalSymlinks resolves the full chain. For
+// paths that don't exist yet (new files), it resolves the nearest existing
+// parent and appends the remaining components — a symlink in the parent
+// directory is still caught.
+func resolveForContainment(path string) string {
+	cleaned := filepath.Clean(path)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err == nil {
+		return resolved
+	}
+	// Path doesn't exist. Walk up to find the nearest existing ancestor.
+	dir := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	for dir != cleaned {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(resolved, base)
+		}
+		base = filepath.Join(filepath.Base(dir), base)
+		cleaned = dir
+		dir = filepath.Dir(dir)
+	}
+	return filepath.Clean(path)
+}
+
 // PathIsUnderLibraryRoot reports whether path is inside one of the registered
-// library folders. Uses filepath.Rel for volume-aware containment rather than
-// string prefixes — C:\Music2 is not inside C:\Music. Returns the matching
-// root if contained, "" otherwise.
+// library folders. Uses filepath.EvalSymlinks + filepath.Rel for symlink-safe,
+// volume-aware containment — a symlink or junction under a library root that
+// resolves outside it is caught. C:\Music2 is not inside C:\Music. Returns the
+// matching root if contained, "" otherwise.
 func PathIsUnderLibraryRoot(path string) string {
 	if libDB == nil || strings.TrimSpace(path) == "" {
 		return ""
 	}
-	cleaned := filepath.Clean(path)
+	resolved := resolveForContainment(path)
 	rows, err := libDB.Query("SELECT path FROM library_folders")
 	if err != nil {
 		return ""
@@ -2416,14 +2454,8 @@ func PathIsUnderLibraryRoot(path string) string {
 		if rows.Scan(&root) != nil {
 			continue
 		}
-		root = filepath.Clean(root)
-		rel, err := filepath.Rel(root, cleaned)
-		if err != nil {
-			continue
-		}
-		// filepath.Rel succeeds even for siblings (returns "../sibling").
-		// A contained path never starts with "..".
-		if !strings.HasPrefix(rel, "..") {
+		rootResolved := resolveForContainment(root)
+		if isContainedIn(rootResolved, resolved) {
 			return root
 		}
 	}
@@ -2431,21 +2463,14 @@ func PathIsUnderLibraryRoot(path string) string {
 }
 
 // PathIsUnderConfiguredRoot reports whether a path is inside a library root
-// or the app's config directory. This is the boundary for paths the serve-mode
-// API accepts — nothing outside these roots is reachable.
+// or the app's config directory. Symlink/junction-safe.
 func PathIsUnderConfiguredRoot(path string) bool {
 	if PathIsUnderLibraryRoot(path) != "" {
 		return true
 	}
-	// Also allow the app config dir (~/.spindle) for things like artist art.
 	appDir, err := GetAppDir()
 	if err != nil {
 		return false
 	}
-	cleaned := filepath.Clean(path)
-	rel, err := filepath.Rel(filepath.Clean(appDir), cleaned)
-	if err != nil {
-		return false
-	}
-	return !strings.HasPrefix(rel, "..")
+	return isContainedIn(resolveForContainment(appDir), resolveForContainment(path))
 }
