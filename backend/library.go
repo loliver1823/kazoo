@@ -29,8 +29,12 @@ var libDB *sql.DB
 
 // CloseLibraryDB closes the library database connection. Exported for
 // test cleanup so hermetic tests can delete t.TempDir without file locks.
+// On SQLite, closing the last connection removes -wal and -shm files.
 func CloseLibraryDB() {
 	if libDB != nil {
+		// Force a checkpoint before close to flush the WAL and release
+		// all file handles, preventing Windows file-lock issues.
+		libDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 		libDB.Close()
 		libDB = nil
 	}

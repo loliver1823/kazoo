@@ -8,7 +8,7 @@ import { applyTheme } from "@/lib/themes";
 import { OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
 import { EventsOn, EventsOff, Quit } from "../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { isServeMode, initialCapabilities, parseCapabilities, ServeCapabilitiesContext, type ServeCapabilities } from "@/lib/serve-mode";
+import { useServeCapabilities, ServeCapabilitiesProvider } from "@/lib/serve-mode";
 import { TitleBar } from "@/components/TitleBar";
 import { Sidebar, type PageType } from "@/components/Sidebar";
 import { Header } from "@/components/Header";
@@ -39,7 +39,7 @@ import { ensureApiStatusCheckStarted } from "@/lib/api-status";
 import { useDownloadQueueDialog } from "@/hooks/useDownloadQueueDialog";
 import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 import { buildPlaylistFolderName } from "@/lib/playlist";
-function App() {
+function AppContent() {
     const [currentPage, setCurrentPage] = useState<PageType>("library");
     const contentScrollRef = useRef<HTMLDivElement | null>(null);
     const playlistSyncOriginRef = useRef<PageType | null>(null);
@@ -64,22 +64,7 @@ function App() {
     const availability = useAvailability();
     const downloadQueue = useDownloadQueueDialog();
     const downloadProgress = useDownloadProgress();
-    // Serve-mode capability detection: the shim sets __kazoo_serve_mode
-    // synchronously before the app loads. In serve mode, start with
-    // DENY-BY-DEFAULT (serveDefaultCapabilities). The fetch may enable
-    // individual features; if it fails, capabilities stay locked down.
-    const [serveCaps, setServeCaps] = useState<ServeCapabilities>(initialCapabilities);
-    useEffect(() => {
-        if (!isServeMode()) return;
-        (async () => {
-            try {
-                const caps = await (window as any)["go"]["main"]["App"]["GetServeCapabilities"]();
-                setServeCaps(parseCapabilities(caps));
-            } catch {
-                // Fetch failed — stay locked down (fail-closed).
-            }
-        })();
-    }, []);
+    const serveCaps = useServeCapabilities();
 
     // Auto-update: startup check against GitHub Releases.
     const [updateInfo, setUpdateInfo] = useState<{ available: boolean; current_version: string; latest_version: string; release_url: string; asset_url: string } | null>(null);
@@ -535,7 +520,7 @@ function App() {
                 </>);
         }
     };
-    return (<ServeCapabilitiesContext.Provider value={serveCaps}><TooltipProvider>
+    return (<TooltipProvider>
         <div className="h-screen overflow-hidden bg-background">
             <TitleBar />
             <Sidebar currentPage={currentPage} onPageChange={handlePageChange}/>
@@ -681,6 +666,10 @@ function App() {
                 </DialogContent>
             </Dialog>
         </div>
-    </TooltipProvider></ServeCapabilitiesContext.Provider>);
+    </TooltipProvider>);
+}
+
+function App() {
+    return (<ServeCapabilitiesProvider><AppContent /></ServeCapabilitiesProvider>);
 }
 export default App;

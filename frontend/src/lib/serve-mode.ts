@@ -6,7 +6,7 @@
 // until the server explicitly enables it. If the fetch fails or returns
 // malformed data, the frontend stays locked down.
 
-import { createContext, useContext } from "react";
+import { createContext, createElement, useContext, useState, useEffect, type ReactNode } from "react";
 
 export interface ServeCapabilities {
     selfUpdate: boolean;
@@ -91,4 +91,32 @@ export function isServeMode(): boolean {
     } catch {
         return false;
     }
+}
+
+/**
+ * Provider component that owns the capability fetch lifecycle.
+ * Wraps children in ServeCapabilitiesContext.Provider so any descendant
+ * calling useServeCapabilities() sees the fetched (or fail-closed) value
+ * instead of the module-level default.
+ */
+export function ServeCapabilitiesProvider({ children }: { children: ReactNode }) {
+    // Lazy initializer: evaluate isServeMode() at render time so the
+    // provider picks up serve-mode even if the module loaded earlier.
+    const [serveCaps, setServeCaps] = useState<ServeCapabilities>(() =>
+        isServeMode() ? serveDefaultCapabilities : desktopCapabilities
+    );
+
+    useEffect(() => {
+        if (!isServeMode()) return;
+        (async () => {
+            try {
+                const caps = await (window as any)["go"]["main"]["App"]["GetServeCapabilities"]();
+                setServeCaps(parseCapabilities(caps));
+            } catch {
+                // Fetch failed — stay locked down (fail-closed).
+            }
+        })();
+    }, []);
+
+    return createElement(ServeCapabilitiesContext.Provider, { value: serveCaps }, children);
 }

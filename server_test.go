@@ -133,6 +133,9 @@ func hermeticHome(t *testing.T, configJSON string) string {
 	}
 	t.Setenv("USERPROFILE", tmpHome)
 	t.Setenv("HOME", tmpHome) // for os.UserHomeDir on non-Windows
+	// Isolate KAZOO_DEFAULT_MUSIC_DIR so an externally-set value
+	// cannot leak a real path into the authority roots.
+	t.Setenv("KAZOO_DEFAULT_MUSIC_DIR", filepath.Join(tmpHome, "Music"))
 	return tmpHome
 }
 
@@ -776,17 +779,27 @@ func TestServeCapabilitiesEndpointExists(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestIntegrationRealListener(t *testing.T) {
+	// Test the production handler on a real net.Listener without calling
+	// app.startup — that would initialise databases, start background
+	// workers, and touch the user profile.
+	hermeticHome(t, "")
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	addr := listener.Addr().String()
-	listener.Close()
 
 	app := &App{serveMode: true}
-	app.startup(nil)
+	result, err := app.buildServeHandler(addr)
+	if err != nil {
+		listener.Close()
+		t.Fatalf("buildServeHandler: %v", err)
+	}
 
-	go func() { _ = app.StartServe(addr) }()
+	srv := &http.Server{Handler: result.Handler}
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(func() { srv.Close() })
 
 	client := &http.Client{Timeout: 5 * time.Second}
 	deadline := time.Now().Add(5 * time.Second)
@@ -965,45 +978,13 @@ func TestServeRootsAreImmutablePerHandler(t *testing.T) {
 }
 
 func TestTwoHandlersHaveDifferentRoots(t *testing.T) {
-	// Two handlers with genuinely different download paths. Each must
-	// accept its own root and reject the other's.
-	// Use hermeticServer-style port-discovery so the handler's bound
-	// authority matches the httptest server's actual address.
-
-	buildHandler := func(home, dlPath string) (*serveResult, *httptest.Server) {
-		t.Helper()
-		backend.CloseLibraryDB() // close any previous DB before switching homes
-		os.Setenv("USERPROFILE", home)
-		os.Setenv("HOME", home)
-		if err := backend.InitLibraryDB(); err != nil {
-			t.Fatalf("InitLibraryDB: %v", err)
-		}
-		app := &App{serveMode: true}
-		tmp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-		authority := tmp.Listener.Addr().String()
-		tmp.Close()
-		r, err := app.buildServeHandler(authority)
-		if err != nil {
-			t.Fatalf("buildServeHandler: %v", err)
-		}
-		ts := httptest.NewUnstartedServer(r.Handler)
-		l, err := net.Listen("tcp", authority)
-		if err != nil {
-			l, err = net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
-			}
-			authority = l.Addr().String()
-			r, err = app.buildServeHandler(authority)
-			if err != nil {
-				t.Fatalf("buildServeHandler: %v", err)
-			}
-			ts = httptest.NewUnstartedServer(r.Handler)
-		}
-		ts.Listener = l
-		ts.Start()
-		return r, ts
-	}
+	// Two handlers built with genuinely different download paths. Each must
+	// accept its own root (200) and reject the other's (400).
+	//
+	// Uses CheckFilesExistence with an empty track list (non-mutating) so
+	// no config is written by the test. Each handler's environment is set
+	// via t.Setenv — never raw os.Setenv — so Go's test cleanup restores
+	// everything.
 
 	// Set up two isolated homes with different download paths.
 	dir1 := t.TempDir()
@@ -1017,9 +998,6 @@ func TestTwoHandlersHaveDifferentRoots(t *testing.T) {
 		filepath.Join(home2, ".spindle"), filepath.Join(home2, "Music")} {
 		os.MkdirAll(d, 0755)
 	}
-	// Register CloseLibraryDB AFTER t.TempDir so LIFO cleanup runs
-	// CloseLibraryDB first, before TempDir tries to remove the files.
-	t.Cleanup(backend.CloseLibraryDB)
 
 	cfg1, _ := json.Marshal(dlPath1)
 	cfg2, _ := json.Marshal(dlPath2)
@@ -1028,92 +1006,146 @@ func TestTwoHandlersHaveDifferentRoots(t *testing.T) {
 	os.WriteFile(filepath.Join(home2, ".spindle", "config.json"),
 		[]byte(fmt.Sprintf(`{"downloadPath":%s}`, string(cfg2))), 0644)
 
-	// Save and restore env.
-	origProfile := os.Getenv("USERPROFILE")
-	origHome := os.Getenv("HOME")
-	defer func() {
-		os.Setenv("USERPROFILE", origProfile)
-		os.Setenv("HOME", origHome)
-	}()
-
-	r1, ts1 := buildHandler(home1, dlPath1)
+	// Build handler 1 under home1's environment.
+	t.Setenv("USERPROFILE", home1)
+	t.Setenv("HOME", home1)
+	t.Setenv("KAZOO_DEFAULT_MUSIC_DIR", filepath.Join(home1, "Music"))
+	app1 := &App{serveMode: true}
+	tmp1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	authority1 := tmp1.Listener.Addr().String()
+	tmp1.Close()
+	r1, err := app1.buildServeHandler(authority1)
+	if err != nil {
+		t.Fatalf("handler 1: %v", err)
+	}
+	ts1 := httptest.NewUnstartedServer(r1.Handler)
+	l1, err := net.Listen("tcp", authority1)
+	if err != nil {
+		l1, _ = net.Listen("tcp", "127.0.0.1:0")
+		authority1 = l1.Addr().String()
+		r1, _ = app1.buildServeHandler(authority1)
+		ts1 = httptest.NewUnstartedServer(r1.Handler)
+	}
+	ts1.Listener = l1
+	ts1.Start()
 	defer ts1.Close()
-	r2, ts2 := buildHandler(home2, dlPath2)
-	defer ts2.Close()
 
-	// Restore env so we don't affect later tests.
-	os.Setenv("USERPROFILE", origProfile)
-	os.Setenv("HOME", origHome)
+	// Build handler 2 under home2's environment.
+	t.Setenv("USERPROFILE", home2)
+	t.Setenv("HOME", home2)
+	t.Setenv("KAZOO_DEFAULT_MUSIC_DIR", filepath.Join(home2, "Music"))
+	app2 := &App{serveMode: true}
+	tmp2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	authority2 := tmp2.Listener.Addr().String()
+	tmp2.Close()
+	r2, err := app2.buildServeHandler(authority2)
+	if err != nil {
+		t.Fatalf("handler 2: %v", err)
+	}
+	ts2 := httptest.NewUnstartedServer(r2.Handler)
+	l2, err := net.Listen("tcp", authority2)
+	if err != nil {
+		l2, _ = net.Listen("tcp", "127.0.0.1:0")
+		authority2 = l2.Addr().String()
+		r2, _ = app2.buildServeHandler(authority2)
+		ts2 = httptest.NewUnstartedServer(r2.Handler)
+	}
+	ts2.Listener = l2
+	ts2.Start()
+	defer ts2.Close()
 
 	c1 := bootstrap(t, ts1, r1.LaunchSecret)
 	c2 := bootstrap(t, ts2, r2.LaunchSecret)
 
-	// Handler 1 accepts dlPath1.
-	resp := postAPI(t, c1, ts1.URL, "SaveSettings", `[{"downloadPath":`+string(cfg1)+`}]`)
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest {
-		t.Fatalf("handler 1 rejected its own root %s", dlPath1)
+	// Helper: CheckFilesExistence with empty track list — non-mutating.
+	// The endpoint validates outputDir (arg 0) against the handler's
+	// frozen roots: 200 if contained, 400 if outside.
+	checkDir := func(client *http.Client, tsURL, dir string) int {
+		t.Helper()
+		body := `[` + mustJSON(t, dir) + `,"", []]`
+		resp := postAPI(t, client, tsURL, "CheckFilesExistence", body)
+		resp.Body.Close()
+		return resp.StatusCode
 	}
 
-	// Handler 1 rejects dlPath2.
-	resp = postAPI(t, c1, ts1.URL, "SaveSettings", `[{"downloadPath":`+string(cfg2)+`}]`)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("handler 1 accepted handler 2's root: got %d, want 400", resp.StatusCode)
+	// Handler 1 accepts dlPath1 → exactly 200.
+	if s := checkDir(c1, ts1.URL, dlPath1); s != http.StatusOK {
+		t.Fatalf("handler 1 own root: got %d, want 200", s)
 	}
-
-	// Handler 2 accepts dlPath2.
-	resp = postAPI(t, c2, ts2.URL, "SaveSettings", `[{"downloadPath":`+string(cfg2)+`}]`)
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest {
-		t.Fatalf("handler 2 rejected its own root %s", dlPath2)
+	// Handler 1 rejects dlPath2 → exactly 400.
+	if s := checkDir(c1, ts1.URL, dlPath2); s != http.StatusBadRequest {
+		t.Fatalf("handler 1 other root: got %d, want 400", s)
 	}
-
-	// Handler 2 rejects dlPath1.
-	resp = postAPI(t, c2, ts2.URL, "SaveSettings", `[{"downloadPath":`+string(cfg1)+`}]`)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("handler 2 accepted handler 1's root: got %d, want 400", resp.StatusCode)
+	// Handler 2 accepts dlPath2 → exactly 200.
+	if s := checkDir(c2, ts2.URL, dlPath2); s != http.StatusOK {
+		t.Fatalf("handler 2 own root: got %d, want 200", s)
+	}
+	// Handler 2 rejects dlPath1 → exactly 400.
+	if s := checkDir(c2, ts2.URL, dlPath1); s != http.StatusBadRequest {
+		t.Fatalf("handler 2 other root: got %d, want 400", s)
 	}
 }
 
 // F3: Validate exact effective paths (hermetic)
-func TestDownloadTrackEmptyOutputDirResolvesToDownloadPath(t *testing.T) {
+
+// TestServeDownloadPathReturnsConfigured verifies the path resolution
+// contract: after saving a downloadPath, that exact path is accepted by
+// the endpoint's frozen validator (200), while an unrelated absolute path
+// is rejected (400). This proves the roots captured at handler-build time
+// include the configured downloadPath.
+func TestServeDownloadPathReturnsConfigured(t *testing.T) {
 	tmpHome, result, ts := hermeticServer(t, "")
 	dlPath := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// Set a valid downloadPath so empty OutputDir resolves to it.
+	// Set downloadPath via SaveSettings — must return exactly 200.
 	resp := postAPI(t, client, ts.URL, "SaveSettings", `[{"downloadPath":`+mustJSON(t, dlPath)+`}]`)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("SaveSettings: got %d, want 200", resp.StatusCode)
 	}
 
-	// Empty OutputDir: the handler replaces it with downloadPath.
-	// The request then fails for credential reasons (500), not path reasons (400).
-	body := `[{"service":"tidal","query":"test","output_dir":""}]`
-	resp = postAPI(t, client, ts.URL, "DownloadTrack", body)
+	// The configured downloadPath must be accepted by CheckFilesExistence → exactly 200.
+	resp = postAPI(t, client, ts.URL, "CheckFilesExistence", `[`+mustJSON(t, dlPath)+`,"", []]`)
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest {
-		t.Fatal("empty output_dir was rejected as bad path — should resolve to downloadPath")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("configured downloadPath: got %d, want 200", resp.StatusCode)
+	}
+
+	// An unrelated absolute path must be rejected → exactly 400.
+	resp = postAPI(t, client, ts.URL, "CheckFilesExistence", `["C:\\Windows\\System32","", []]`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unrelated path: got %d, want 400", resp.StatusCode)
 	}
 }
 
-func TestDownloadTrackDotOutputDirResolvesToDownloadPath(t *testing.T) {
+// TestEmptyDotOutputDirResolvedByDownloadTrack verifies that empty and "."
+// OutputDir values in DownloadTrack are NOT rejected as bad paths — they
+// are replaced with the configured downloadPath before validation. We
+// accept 500 (credential failure) or 200 as proof the path resolved;
+// only 400 indicates a bug.
+func TestEmptyDotOutputDirResolvedByDownloadTrack(t *testing.T) {
 	tmpHome, result, ts := hermeticServer(t, "")
 	dlPath := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	resp := postAPI(t, client, ts.URL, "SaveSettings", `[{"downloadPath":`+mustJSON(t, dlPath)+`}]`)
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SaveSettings: got %d, want 200", resp.StatusCode)
+	}
 
-	// "." OutputDir: same as empty — replaced with downloadPath.
-	body := `[{"service":"tidal","query":"test","output_dir":"."}]`
-	resp = postAPI(t, client, ts.URL, "DownloadTrack", body)
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest {
-		t.Fatal("'.' output_dir was rejected as bad path — should resolve to downloadPath")
+	for _, dir := range []string{"", "."} {
+		body := `[{"service":"tidal","query":"test","output_dir":` + mustJSON(t, dir) + `}]`
+		resp = postAPI(t, client, ts.URL, "DownloadTrack", body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusBadRequest {
+			t.Fatalf("output_dir=%q was rejected as bad path; should resolve to %s", dir, dlPath)
+		}
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("output_dir=%q: got unexpected %d", dir, resp.StatusCode)
+		}
 	}
 }
 
@@ -1150,9 +1182,13 @@ func TestDownloadTrackPlaylistFolderValidated(t *testing.T) {
 		mustJSON(t, dlPath) + `,"playlist_name":"My Playlist"}]`
 	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
 	resp.Body.Close()
-	// Must not be 400 (playlist subfolder is under a valid root).
+	// A 400 would mean the playlist subfolder was rejected as outside roots.
+	// 500 is expected (no credentials). Both 200 and 500 prove path validation passed.
 	if resp.StatusCode == http.StatusBadRequest {
 		t.Fatal("valid playlist subfolder was rejected as outside roots")
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("playlist subfolder: got unexpected %d", resp.StatusCode)
 	}
 }
 
@@ -1163,13 +1199,21 @@ func TestDownloadLyricsEmptyOutputDirHandled(t *testing.T) {
 
 	resp := postAPI(t, client, ts.URL, "SaveSettings", `[{"downloadPath":`+mustJSON(t, dlPath)+`}]`)
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SaveSettings: got %d, want 200", resp.StatusCode)
+	}
 
 	body := `[{"track_name":"Test","artist_name":"Artist","output_dir":""}]`
 	resp = postAPI(t, client, ts.URL, "DownloadLyrics", body)
 	resp.Body.Close()
-	// Must not be 400 — empty is replaced with downloadPath.
+	// A 400 would mean the path was rejected. 500 means the path resolved
+	// correctly but the lyrics download itself failed (expected). 200 would
+	// mean it completed.
 	if resp.StatusCode == http.StatusBadRequest {
 		t.Fatal("empty output_dir in DownloadLyrics was rejected — should resolve to downloadPath")
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("DownloadLyrics empty dir: got unexpected %d", resp.StatusCode)
 	}
 }
 
@@ -1309,9 +1353,14 @@ func TestSetArtistImageAllowsLocalURL(t *testing.T) {
 	body := `["TestArtist",` + mustJSON(t, imgServer.URL+"/photo.jpg") + `]`
 	resp := postAPI(t, client, ts.URL, "SetArtistImage", body)
 	resp.Body.Close()
-	// May fail for other reasons (artist not found) but NOT with 400 path error.
+	// A 400 would mean the URL was incorrectly rejected as a local path
+	// outside the library. 500 is expected (artist not found in empty DB).
+	// Only 200 or 500 are acceptable; 400 proves a bug.
 	if resp.StatusCode == http.StatusBadRequest {
 		t.Fatal("URL source was rejected as outside library")
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("URL source: got unexpected %d", resp.StatusCode)
 	}
 }
 
