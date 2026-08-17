@@ -60,6 +60,20 @@ export const serveDefaultCapabilities: ServeCapabilities = {
     imageSelection: false,
 };
 
+/**
+ * Strict capability parser: starts from all-false defaults and enables only
+ * keys that exist in `serveDefaultCapabilities` whose value is literal
+ * `true` (not truthy — not 1, not "true", not {}).
+ */
+export function parseCapabilities(caps: unknown): ServeCapabilities {
+    const parsed: ServeCapabilities = { ...serveDefaultCapabilities };
+    if (!caps || typeof caps !== "object") return parsed;
+    for (const key of Object.keys(serveDefaultCapabilities) as (keyof ServeCapabilities)[]) {
+        if ((caps as Record<string, unknown>)[key] === true) parsed[key] = true;
+    }
+    return parsed;
+}
+
 // initialCapabilities is resolved synchronously at module load time.
 // Serve mode starts locked down; desktop mode starts fully enabled.
 export const initialCapabilities: ServeCapabilities =

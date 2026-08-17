@@ -27,6 +27,15 @@ import (
 
 var libDB *sql.DB
 
+// CloseLibraryDB closes the library database connection. Exported for
+// test cleanup so hermetic tests can delete t.TempDir without file locks.
+func CloseLibraryDB() {
+	if libDB != nil {
+		libDB.Close()
+		libDB = nil
+	}
+}
+
 // Artist roles — mirror com.musicplayer.shared.model.ArtistRole.
 const (
 	RolePrimary     = "primary"

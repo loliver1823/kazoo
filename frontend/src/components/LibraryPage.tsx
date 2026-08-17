@@ -1881,17 +1881,19 @@ function ArtSection({ currentPath, currentArtist, bannerArtist, art, setArt, lab
                 {preview ? <img src={preview} alt="" className="w-full h-full object-cover" /> : <Music className="h-8 w-8 text-muted-foreground/40" />}
             </div>
             <div className="text-xs text-muted-foreground">{label}{art && <span className="text-primary"> · new {art.info.width}×{art.info.height} {art.info.format}</span>}</div>
-            <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === "Enter" && load(input)} placeholder="Local path or image URL…" className={`${editInput} w-full`} />
-            <div className="flex gap-1.5">
-                {artCaps.imageSelection && <Button size="sm" variant="secondary" className="flex-1" onClick={browse}>Browse</Button>}
-                <Button size="sm" variant="secondary" className="flex-1" onClick={() => load(input)} disabled={loading}>{loading ? <Spinner className="h-4 w-4" /> : "Load"}</Button>
-            </div>
-            {candidates && (
+            {artCaps.imageSelection && (<>
+                <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === "Enter" && load(input)} placeholder="Local path or image URL…" className={`${editInput} w-full`} />
+                <div className="flex gap-1.5">
+                    <Button size="sm" variant="secondary" className="flex-1" onClick={browse}>Browse</Button>
+                    <Button size="sm" variant="secondary" className="flex-1" onClick={() => load(input)} disabled={loading}>{loading ? <Spinner className="h-4 w-4" /> : "Load"}</Button>
+                </div>
+            </>)}
+            {candidates && artCaps.imageSelection && (
                 <Button size="sm" variant="outline" className="w-full" onClick={findOnline}>
                     <Sparkles className="h-3.5 w-3.5 mr-1.5" /> {candsOpen ? "Hide online options" : "Find online"}
                 </Button>
             )}
-            {candsOpen && (
+            {candsOpen && artCaps.imageSelection && (
                 <div className="max-h-64 overflow-y-auto grid grid-cols-2 gap-2 pr-1">
                     {candsLoading && <div className="col-span-2 py-4 flex justify-center"><Spinner className="h-4 w-4" /></div>}
                     {!candsLoading && (cands || []).map((c, i) => (

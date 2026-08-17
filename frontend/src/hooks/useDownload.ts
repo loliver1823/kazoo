@@ -4,8 +4,9 @@ import { getCachedQuality, getCachedAlbumQuality } from "@/lib/quality";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { getFirstArtist } from "@/lib/utils";
 import { logger } from "@/lib/logger";
-import { isServeMode } from "@/lib/serve-mode";
+import { useServeCapabilities } from "@/lib/serve-mode";
 import type { TrackMetadata } from "@/types/api";
+import type { ServeCapabilities } from "@/lib/serve-mode";
 
 // Downloads are executed by the backend queue runner. This hook only
 // enqueues items (with full metadata) and watches the queue to keep the
@@ -98,6 +99,13 @@ export function useDownload() {
     const [skippedTracks, setSkippedTracks] = useState<Set<string>>(new Set());
     const [currentDownloadInfo, setCurrentDownloadInfo] = useState<{ name: string; artists: string } | null>(null);
 
+    // Serve-mode capabilities: gate M3U/log exports on actual capability
+    // flags rather than a blanket isServeMode() check. The ref lets async
+    // callbacks (finishBatchExtras) read the latest value.
+    const caps = useServeCapabilities();
+    const capsRef = useRef<ServeCapabilities>(caps);
+    useEffect(() => { capsRef.current = caps; }, [caps]);
+
     // itemID -> the caller-facing track key (spotify id / qobuz_ pseudo id).
     const trackedRef = useRef<Map<string, string>>(new Map());
     const notifiedRef = useRef<Set<string>>(new Set());
@@ -110,10 +118,6 @@ export function useDownload() {
         const batch = batchRef.current;
         batchRef.current = null;
         if (!batch?.folderName) return;
-        // M3U and log file creation require filesystem access that serve mode
-        // does not expose (m3uExport / logExport are always false there).
-        // Suppress the calls entirely so we never hit the backend allowlist.
-        if (isServeMode()) return;
         const settings = getSettings();
         const paths: string[] = [];
         const failures: string[] = [];
@@ -123,7 +127,7 @@ export function useDownload() {
             if ((st.status === "completed" || st.status === "skipped") && st.file) paths.push(st.file);
             if (st.status === "failed") failures.push(`${key}: ${st.error || "failed"}`);
         }
-        if (settings.createM3u8File && paths.length > 0) {
+        if (settings.createM3u8File && paths.length > 0 && capsRef.current.m3uExport) {
             try {
                 await CreateM3U8File(batch.folderName, settings.downloadPath, paths);
                 toast.success("M3U8 playlist created");
@@ -131,7 +135,7 @@ export function useDownload() {
                 logger.error(`failed to create m3u8 playlist: ${err}`);
             }
         }
-        if (settings.exportLogsFile && failures.length > 0) {
+        if (settings.exportLogsFile && failures.length > 0 && capsRef.current.logExport) {
             const lines = [`Download Report - ${new Date().toLocaleString()}`, "-".repeat(50), "", ...failures];
             try { await CreateLogFile(batch.folderName, settings.downloadPath, lines); } catch { /* ignore */ }
         }

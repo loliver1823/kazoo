@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 
 	"kazoo/backend"
 	"strings"
@@ -24,6 +27,8 @@ import (
 // must know the port it's actually serving on.
 func productionServer(t *testing.T) (*serveResult, *httptest.Server) {
 	t.Helper()
+	// Redirect USERPROFILE so tests never read or write the real ~/.spindle.
+	hermeticHome(t, "")
 	app := &App{serveMode: true}
 	// First pass: create a temporary server just to discover the port.
 	tempHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
@@ -108,6 +113,86 @@ func do(handler http.Handler, req *http.Request) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	return w
+}
+
+// hermeticHome sets USERPROFILE to a new temporary directory with a
+// .spindle subfolder and optional config.json. All backend calls to
+// GetAppDir, LoadConfigSettings, and GetDefaultMusicPath read from this
+// isolated tree. Returns the temp home directory.
+func hermeticHome(t *testing.T, configJSON string) string {
+	t.Helper()
+	tmpHome := t.TempDir()
+	spindleDir := filepath.Join(tmpHome, ".spindle")
+	if err := os.MkdirAll(spindleDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if configJSON != "" {
+		if err := os.WriteFile(filepath.Join(spindleDir, "config.json"), []byte(configJSON), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome) // for os.UserHomeDir on non-Windows
+	return tmpHome
+}
+
+// hermeticServer creates an isolated test server. It sets USERPROFILE to
+// a temp dir containing .spindle/config.json with the given downloadPath,
+// so buildAuthorityRoots sees only that path (plus ~/.spindle and ~/Music).
+// No real user data is read or written.
+func hermeticServer(t *testing.T, downloadPath string) (tmpHome string, result *serveResult, ts *httptest.Server) {
+	t.Helper()
+	cfg := "{}"
+	if downloadPath != "" {
+		escaped, _ := json.Marshal(downloadPath)
+		cfg = fmt.Sprintf(`{"downloadPath":%s}`, string(escaped))
+	}
+	tmpHome = hermeticHome(t, cfg)
+
+	// Ensure the download path directory exists so ResolveForContainment
+	// can resolve it.
+	if downloadPath != "" {
+		os.MkdirAll(downloadPath, 0755)
+	}
+	// Also ensure ~/Music exists.
+	os.MkdirAll(filepath.Join(tmpHome, "Music"), 0755)
+
+	// Initialize the library database so handlers like EnsureLibraryFolder
+	// that require libDB can work. Close it after the test so t.TempDir
+	// cleanup can delete the file.
+	if err := backend.InitLibraryDB(); err != nil {
+		t.Fatalf("InitLibraryDB: %v", err)
+	}
+	t.Cleanup(backend.CloseLibraryDB)
+
+	app := &App{serveMode: true}
+	tempHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	ts = httptest.NewServer(tempHandler)
+	authority := ts.Listener.Addr().String()
+	ts.Close()
+
+	result, err := app.buildServeHandler(authority)
+	if err != nil {
+		t.Fatalf("buildServeHandler: %v", err)
+	}
+	ts = httptest.NewUnstartedServer(result.Handler)
+	l, err := net.Listen("tcp", authority)
+	if err != nil {
+		l, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		authority = l.Addr().String()
+		result, err = app.buildServeHandler(authority)
+		if err != nil {
+			t.Fatalf("buildServeHandler: %v", err)
+		}
+		ts = httptest.NewUnstartedServer(result.Handler)
+	}
+	ts.Listener = l
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return tmpHome, result, ts
 }
 
 // ---------------------------------------------------------------------------
@@ -790,67 +875,47 @@ func mustJSON(t *testing.T, s string) string {
 }
 
 // ---------------------------------------------------------------------------
-// F1: Default music path is a launch-authoritative root
+// HERMETIC CONTAINMENT TESTS — all use hermeticServer, never touch ~/.spindle
 // ---------------------------------------------------------------------------
 
+// F1: Default music path as authority root (hermetic)
 func TestDefaultMusicPathIsAuthorityRoot(t *testing.T) {
-	// On a clean install with no settings, the default music path
-	// (~/Music or KAZOO_DEFAULT_MUSIC_DIR) must be an accepted root.
-	result, ts := productionServer(t)
-	defer ts.Close()
+	tmpHome, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	defMusic := backend.GetDefaultMusicPath()
-	if defMusic == "" {
-		t.Skip("no default music path on this platform")
-	}
-	// SaveSettings with downloadPath = default music path must succeed
-	// (it's an authoritative root).
-	body := `[{"downloadPath":` + mustJSON(t, defMusic) + `}]`
+	// ~/Music is an authoritative root even with no downloadPath configured.
+	musicDir := filepath.Join(tmpHome, "Music")
+	body := `[{"downloadPath":` + mustJSON(t, musicDir) + `}]`
 	resp := postAPI(t, client, ts.URL, "SaveSettings", body)
 	defer resp.Body.Close()
-	// 200 or 500 (write error) is fine; 400 means it was rejected as outside roots.
-	if resp.StatusCode == http.StatusBadRequest {
-		t.Fatalf("default music path %q was rejected as outside roots", defMusic)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SaveSettings to ~/Music: got %d, want 200", resp.StatusCode)
 	}
 }
 
 func TestCleanInstallDefaultPathUsable(t *testing.T) {
-	// Simulates a clean Android install where KAZOO_DEFAULT_MUSIC_DIR is
-	// separate from HOME/.spindle. The default music path must be accepted
-	// as a root even when it doesn't match any library folder or downloadPath.
-	result, ts := productionServer(t)
-	defer ts.Close()
+	tmpHome, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	defMusic := backend.GetDefaultMusicPath()
-	if defMusic == "" {
-		t.Skip("no default music path on this platform")
-	}
-
-	// EnsureLibraryFolder should accept the default music path.
-	body := `[` + mustJSON(t, defMusic) + `]`
-	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", body)
+	musicDir := filepath.Join(tmpHome, "Music")
+	// EnsureLibraryFolder must accept ~/Music on a clean install.
+	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", `[`+mustJSON(t, musicDir)+`]`)
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusBadRequest {
-		t.Fatalf("clean install: default music path %q rejected: status %d", defMusic, resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("EnsureLibraryFolder ~/Music: got %d, want 200", resp.StatusCode)
 	}
 
 	// An unrelated path must still be rejected.
 	resp2 := postAPI(t, client, ts.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
 	defer resp2.Body.Close()
 	if resp2.StatusCode != http.StatusBadRequest {
-		t.Fatalf("unrelated path accepted despite clean-install roots: got %d, want 400", resp2.StatusCode)
+		t.Fatalf("unrelated path accepted: got %d, want 400", resp2.StatusCode)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// F2: Roots are immutable per handler
-// ---------------------------------------------------------------------------
-
+// F2: Roots are immutable per handler (hermetic)
 func TestEnsureLibraryFolderRejectsArbitraryRoot(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
@@ -861,8 +926,7 @@ func TestEnsureLibraryFolderRejectsArbitraryRoot(t *testing.T) {
 }
 
 func TestScanLibraryFolderRejectsArbitraryRoot(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	resp := postAPI(t, client, ts.URL, "ScanLibraryFolder", `["C:\\Windows\\System32"]`)
@@ -873,8 +937,7 @@ func TestScanLibraryFolderRejectsArbitraryRoot(t *testing.T) {
 }
 
 func TestSaveSettingsRejectsArbitraryDownloadPath(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[{"downloadPath":"C:\\Windows\\System32"}]`
@@ -886,16 +949,14 @@ func TestSaveSettingsRejectsArbitraryDownloadPath(t *testing.T) {
 }
 
 func TestServeRootsAreImmutablePerHandler(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// EnsureLibraryFolder is rejected for an arbitrary path.
 	body := `["C:\\Windows\\System32"]`
 	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", body)
 	resp.Body.Close()
 
-	// Verify the same path is still rejected — roots did not expand.
+	// Same path still rejected — roots did not expand.
 	resp2 := postAPI(t, client, ts.URL, "ScanLibraryFolder", body)
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusBadRequest {
@@ -903,74 +964,161 @@ func TestServeRootsAreImmutablePerHandler(t *testing.T) {
 	}
 }
 
-func TestTwoHandlersHaveIndependentRoots(t *testing.T) {
-	// Constructing two handlers must produce independent root sets.
-	// Mutations to the second handler's roots must not affect the first.
-	// Use the same port-discovery pattern as productionServer.
+func TestTwoHandlersHaveDifferentRoots(t *testing.T) {
+	// Two handlers with genuinely different download paths. Each must
+	// accept its own root and reject the other's.
+	// Use hermeticServer-style port-discovery so the handler's bound
+	// authority matches the httptest server's actual address.
 
-	r1, ts1 := productionServer(t)
+	buildHandler := func(home, dlPath string) (*serveResult, *httptest.Server) {
+		t.Helper()
+		backend.CloseLibraryDB() // close any previous DB before switching homes
+		os.Setenv("USERPROFILE", home)
+		os.Setenv("HOME", home)
+		if err := backend.InitLibraryDB(); err != nil {
+			t.Fatalf("InitLibraryDB: %v", err)
+		}
+		app := &App{serveMode: true}
+		tmp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		authority := tmp.Listener.Addr().String()
+		tmp.Close()
+		r, err := app.buildServeHandler(authority)
+		if err != nil {
+			t.Fatalf("buildServeHandler: %v", err)
+		}
+		ts := httptest.NewUnstartedServer(r.Handler)
+		l, err := net.Listen("tcp", authority)
+		if err != nil {
+			l, err = net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			authority = l.Addr().String()
+			r, err = app.buildServeHandler(authority)
+			if err != nil {
+				t.Fatalf("buildServeHandler: %v", err)
+			}
+			ts = httptest.NewUnstartedServer(r.Handler)
+		}
+		ts.Listener = l
+		ts.Start()
+		return r, ts
+	}
+
+	// Set up two isolated homes with different download paths.
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	dlPath1 := filepath.Join(dir1, "downloads")
+	dlPath2 := filepath.Join(dir2, "downloads")
+	home1 := filepath.Join(dir1, "home")
+	home2 := filepath.Join(dir2, "home")
+	for _, d := range []string{dlPath1, dlPath2,
+		filepath.Join(home1, ".spindle"), filepath.Join(home1, "Music"),
+		filepath.Join(home2, ".spindle"), filepath.Join(home2, "Music")} {
+		os.MkdirAll(d, 0755)
+	}
+	// Register CloseLibraryDB AFTER t.TempDir so LIFO cleanup runs
+	// CloseLibraryDB first, before TempDir tries to remove the files.
+	t.Cleanup(backend.CloseLibraryDB)
+
+	cfg1, _ := json.Marshal(dlPath1)
+	cfg2, _ := json.Marshal(dlPath2)
+	os.WriteFile(filepath.Join(home1, ".spindle", "config.json"),
+		[]byte(fmt.Sprintf(`{"downloadPath":%s}`, string(cfg1))), 0644)
+	os.WriteFile(filepath.Join(home2, ".spindle", "config.json"),
+		[]byte(fmt.Sprintf(`{"downloadPath":%s}`, string(cfg2))), 0644)
+
+	// Save and restore env.
+	origProfile := os.Getenv("USERPROFILE")
+	origHome := os.Getenv("HOME")
+	defer func() {
+		os.Setenv("USERPROFILE", origProfile)
+		os.Setenv("HOME", origHome)
+	}()
+
+	r1, ts1 := buildHandler(home1, dlPath1)
 	defer ts1.Close()
-	r2, ts2 := productionServer(t)
+	r2, ts2 := buildHandler(home2, dlPath2)
 	defer ts2.Close()
 
-	// Both should reject the same arbitrary path independently.
+	// Restore env so we don't affect later tests.
+	os.Setenv("USERPROFILE", origProfile)
+	os.Setenv("HOME", origHome)
+
 	c1 := bootstrap(t, ts1, r1.LaunchSecret)
 	c2 := bootstrap(t, ts2, r2.LaunchSecret)
 
-	resp1 := postAPI(t, c1, ts1.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
-	resp1.Body.Close()
-	resp2 := postAPI(t, c2, ts2.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
-	resp2.Body.Close()
-
-	if resp1.StatusCode != http.StatusBadRequest {
-		t.Fatalf("handler 1: got %d, want 400", resp1.StatusCode)
+	// Handler 1 accepts dlPath1.
+	resp := postAPI(t, c1, ts1.URL, "SaveSettings", `[{"downloadPath":`+string(cfg1)+`}]`)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatalf("handler 1 rejected its own root %s", dlPath1)
 	}
-	if resp2.StatusCode != http.StatusBadRequest {
-		t.Fatalf("handler 2: got %d, want 400", resp2.StatusCode)
+
+	// Handler 1 rejects dlPath2.
+	resp = postAPI(t, c1, ts1.URL, "SaveSettings", `[{"downloadPath":`+string(cfg2)+`}]`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("handler 1 accepted handler 2's root: got %d, want 400", resp.StatusCode)
+	}
+
+	// Handler 2 accepts dlPath2.
+	resp = postAPI(t, c2, ts2.URL, "SaveSettings", `[{"downloadPath":`+string(cfg2)+`}]`)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatalf("handler 2 rejected its own root %s", dlPath2)
+	}
+
+	// Handler 2 rejects dlPath1.
+	resp = postAPI(t, c2, ts2.URL, "SaveSettings", `[{"downloadPath":`+string(cfg1)+`}]`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("handler 2 accepted handler 1's root: got %d, want 400", resp.StatusCode)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// F3: Validate exact effective paths
-// ---------------------------------------------------------------------------
-
-func TestDownloadTrackEmptyOutputDirNotCWD(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+// F3: Validate exact effective paths (hermetic)
+func TestDownloadTrackEmptyOutputDirResolvesToDownloadPath(t *testing.T) {
+	tmpHome, result, ts := hermeticServer(t, "")
+	dlPath := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// An empty OutputDir must NOT result in "." (CWD).
-	// The handler replaces "" with the configured download path or rejects it.
+	// Set a valid downloadPath so empty OutputDir resolves to it.
+	resp := postAPI(t, client, ts.URL, "SaveSettings", `[{"downloadPath":`+mustJSON(t, dlPath)+`}]`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SaveSettings: got %d, want 200", resp.StatusCode)
+	}
+
+	// Empty OutputDir: the handler replaces it with downloadPath.
+	// The request then fails for credential reasons (500), not path reasons (400).
 	body := `[{"service":"tidal","query":"test","output_dir":""}]`
-	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
-	defer resp.Body.Close()
-	// A 400 proves the empty was not passed through as ".".
-	// A 500 proves the backend received an absolute path and failed
-	// for credential reasons. Both are correct.
-	// Only a 200 followed by CWD write would indicate a problem,
-	// but with no credentials configured, 200 is impossible.
-	if resp.StatusCode == http.StatusOK {
-		t.Log("WARNING: DownloadTrack with empty output_dir returned 200 — verify no CWD write occurred")
+	resp = postAPI(t, client, ts.URL, "DownloadTrack", body)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatal("empty output_dir was rejected as bad path — should resolve to downloadPath")
 	}
 }
 
-func TestDownloadTrackDotOutputDirNotCWD(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+func TestDownloadTrackDotOutputDirResolvesToDownloadPath(t *testing.T) {
+	tmpHome, result, ts := hermeticServer(t, "")
+	dlPath := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
+	resp := postAPI(t, client, ts.URL, "SaveSettings", `[{"downloadPath":`+mustJSON(t, dlPath)+`}]`)
+	resp.Body.Close()
+
+	// "." OutputDir: same as empty — replaced with downloadPath.
 	body := `[{"service":"tidal","query":"test","output_dir":"."}]`
-	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
-	defer resp.Body.Close()
-	// "." is relative — must be rejected as non-absolute or replaced.
-	if resp.StatusCode == http.StatusOK {
-		t.Log("WARNING: DownloadTrack with '.' output_dir returned 200 — verify no CWD write occurred")
+	resp = postAPI(t, client, ts.URL, "DownloadTrack", body)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatal("'.' output_dir was rejected as bad path — should resolve to downloadPath")
 	}
 }
 
 func TestDownloadTrackRelativeOutputDirRejected(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[{"service":"tidal","query":"test","output_dir":"relative/path"}]`
@@ -982,8 +1130,7 @@ func TestDownloadTrackRelativeOutputDirRejected(t *testing.T) {
 }
 
 func TestDownloadTrackTraversalOutputDirRejected(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[{"service":"tidal","query":"test","output_dir":"C:\\Music\\..\\..\\Windows"}]`
@@ -995,50 +1142,42 @@ func TestDownloadTrackTraversalOutputDirRejected(t *testing.T) {
 }
 
 func TestDownloadTrackPlaylistFolderValidated(t *testing.T) {
-	// The handler must validate the final effective path AFTER
-	// playlist-folder addition and sanitization.
-	result, ts := productionServer(t)
-	defer ts.Close()
+	tmpHome, result, ts := hermeticServer(t, "")
+	dlPath := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	defMusic := backend.GetDefaultMusicPath()
-	if defMusic == "" {
-		t.Skip("no default music path on this platform")
-	}
-	// Use a valid OutputDir but a PlaylistName that (after sanitization)
-	// should still stay under the root.
 	body := `[{"service":"tidal","query":"test","output_dir":` +
-		mustJSON(t, defMusic) + `,"playlist_name":"My Playlist"}]`
+		mustJSON(t, dlPath) + `,"playlist_name":"My Playlist"}]`
 	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
 	resp.Body.Close()
-	// Must not be rejected as outside roots (it's a sub-folder of defMusic).
+	// Must not be 400 (playlist subfolder is under a valid root).
 	if resp.StatusCode == http.StatusBadRequest {
 		t.Fatal("valid playlist subfolder was rejected as outside roots")
 	}
 }
 
-func TestDownloadLyricsEmptyOutputDirNotCWD(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+func TestDownloadLyricsEmptyOutputDirHandled(t *testing.T) {
+	tmpHome, result, ts := hermeticServer(t, "")
+	dlPath := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
+	resp := postAPI(t, client, ts.URL, "SaveSettings", `[{"downloadPath":`+mustJSON(t, dlPath)+`}]`)
+	resp.Body.Close()
+
 	body := `[{"track_name":"Test","artist_name":"Artist","output_dir":""}]`
-	resp := postAPI(t, client, ts.URL, "DownloadLyrics", body)
-	defer resp.Body.Close()
-	// Empty dir must be replaced or fail closed. Must NOT use CWD.
-	// A 400 "path must be an absolute path" proves the empty was not silently
-	// accepted as ".". A 500 proves it was replaced with an absolute path.
-	if resp.StatusCode == http.StatusOK {
-		t.Log("WARNING: DownloadLyrics with empty output_dir returned 200 — verify no CWD write occurred")
+	resp = postAPI(t, client, ts.URL, "DownloadLyrics", body)
+	resp.Body.Close()
+	// Must not be 400 — empty is replaced with downloadPath.
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatal("empty output_dir in DownloadLyrics was rejected — should resolve to downloadPath")
 	}
 }
 
 func TestCheckFilesExistenceValidatesBothDirs(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// outputDir outside roots.
+	// outputDir outside roots → 400.
 	body := `["C:\\Windows\\System32","C:\\Music",[]]`
 	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
 	resp.Body.Close()
@@ -1046,7 +1185,7 @@ func TestCheckFilesExistenceValidatesBothDirs(t *testing.T) {
 		t.Fatalf("outside outputDir: got %d, want 400", resp.StatusCode)
 	}
 
-	// rootDir outside roots.
+	// rootDir outside roots → 400.
 	body2 := `["","C:\\Windows\\System32",[]]`
 	resp2 := postAPI(t, client, ts.URL, "CheckFilesExistence", body2)
 	resp2.Body.Close()
@@ -1056,16 +1195,11 @@ func TestCheckFilesExistenceValidatesBothDirs(t *testing.T) {
 }
 
 func TestCheckFilesExistenceAbsoluteRelativePathRejected(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	tmpHome, result, ts := hermeticServer(t, "")
+	musicDir := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	defMusic := backend.GetDefaultMusicPath()
-	if defMusic == "" {
-		t.Skip("no default music path on this platform")
-	}
-	// Absolute RelativePath must be rejected.
-	body := `[` + mustJSON(t, defMusic) + `,"",` +
+	body := `[` + mustJSON(t, musicDir) + `,"",` +
 		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"C:\\Windows\\System32"}]]`
 	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
 	resp.Body.Close()
@@ -1075,16 +1209,11 @@ func TestCheckFilesExistenceAbsoluteRelativePathRejected(t *testing.T) {
 }
 
 func TestCheckFilesExistenceTraversalRelativePathRejected(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	tmpHome, result, ts := hermeticServer(t, "")
+	musicDir := filepath.Join(tmpHome, "Music")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	defMusic := backend.GetDefaultMusicPath()
-	if defMusic == "" {
-		t.Skip("no default music path on this platform")
-	}
-	// Traversal RelativePath must be rejected.
-	body := `[` + mustJSON(t, defMusic) + `,"",` +
+	body := `[` + mustJSON(t, musicDir) + `,"",` +
 		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"..\\..\\Windows"}]]`
 	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
 	resp.Body.Close()
@@ -1093,9 +1222,45 @@ func TestCheckFilesExistenceTraversalRelativePathRejected(t *testing.T) {
 	}
 }
 
+func TestCheckFilesExistenceEmptyOutputDirWithRelativePathRejected(t *testing.T) {
+	_, result, ts := hermeticServer(t, "")
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	// Empty outputDir + nonempty RelativePath → must be rejected.
+	body := `["","",` +
+		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"subdir"}]]`
+	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty outputDir + nonempty relative_path: got %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestCheckFilesExistenceSymlinkEscapeRejected(t *testing.T) {
+	tmpHome, result, ts := hermeticServer(t, "")
+	musicDir := filepath.Join(tmpHome, "Music")
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	// Create a symlink inside Music that points outside the trusted roots.
+	outsideDir := t.TempDir() // separate temp dir, NOT under tmpHome
+	linkPath := filepath.Join(musicDir, "escape-link")
+	if err := os.Symlink(outsideDir, linkPath); err != nil {
+		t.Skipf("cannot create symlink (permissions): %v", err)
+	}
+
+	// Use "escape-link" as the RelativePath. After filepath.Join and
+	// ResolveForContainment, it resolves to outsideDir — outside roots.
+	body := `[` + mustJSON(t, musicDir) + `,"",` +
+		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"escape-link"}]]`
+	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("symlink escape via relative_path: got %d, want 400", resp.StatusCode)
+	}
+}
+
 func TestGetFlacInfoBatchRejectsBatchWithEscape(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[["C:\\Windows\\System32\\test.flac"]]`
@@ -1107,8 +1272,7 @@ func TestGetFlacInfoBatchRejectsBatchWithEscape(t *testing.T) {
 }
 
 func TestSetArtistImageRejectsOutsideLocalFile(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `["TestArtist","C:\\Windows\\System32\\notepad.exe"]`
@@ -1120,8 +1284,7 @@ func TestSetArtistImageRejectsOutsideLocalFile(t *testing.T) {
 }
 
 func TestSetArtistBannerRejectsOutsideLocalFile(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `["TestArtist","C:\\Windows\\System32\\notepad.exe"]`
@@ -1132,12 +1295,18 @@ func TestSetArtistBannerRejectsOutsideLocalFile(t *testing.T) {
 	}
 }
 
-func TestSetArtistImageAllowsURL(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+func TestSetArtistImageAllowsLocalURL(t *testing.T) {
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	body := `["TestArtist","https://example.com/photo.jpg"]`
+	// Use a local httptest server instead of contacting example.com.
+	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write([]byte("fake-image-data"))
+	}))
+	defer imgServer.Close()
+
+	body := `["TestArtist",` + mustJSON(t, imgServer.URL+"/photo.jpg") + `]`
 	resp := postAPI(t, client, ts.URL, "SetArtistImage", body)
 	resp.Body.Close()
 	// May fail for other reasons (artist not found) but NOT with 400 path error.
@@ -1147,8 +1316,7 @@ func TestSetArtistImageAllowsURL(t *testing.T) {
 }
 
 func TestCoverEndpointRejectsOutsidePath(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	resp, err := client.Get(ts.URL + "/cover?path=C:\\Windows\\System32\\notepad.exe")
@@ -1162,8 +1330,7 @@ func TestCoverEndpointRejectsOutsidePath(t *testing.T) {
 }
 
 func TestPreviewRenameFilesBatchEscapeRejected(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[["C:\\Windows\\System32\\test.flac"],"{title}"]`
@@ -1174,13 +1341,9 @@ func TestPreviewRenameFilesBatchEscapeRejected(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Capabilities: all disabled by default
-// ---------------------------------------------------------------------------
-
 func TestServeCapabilitiesAllDisabledByDefault(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
+	_, result, ts := hermeticServer(t, "")
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	resp := postAPI(t, client, ts.URL, "GetServeCapabilities", "[]")
@@ -1209,56 +1372,39 @@ func TestServeCapabilitiesAllDisabledByDefault(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// validateRelativePath unit tests
+// Pure unit tests (no server, no filesystem, no network)
 // ---------------------------------------------------------------------------
 
 func TestValidateRelativePathAcceptsNormal(t *testing.T) {
-	if err := validateRelativePath("subdir"); err != nil {
-		t.Fatalf("simple subdir rejected: %v", err)
-	}
-	if err := validateRelativePath("Artist/Album"); err != nil {
-		t.Fatalf("nested subdir rejected: %v", err)
-	}
-	if err := validateRelativePath(""); err != nil {
-		t.Fatalf("empty rejected: %v", err)
+	for _, p := range []string{"subdir", "Artist/Album", ""} {
+		if err := validateRelativePath(p); err != nil {
+			t.Fatalf("validateRelativePath(%q) rejected: %v", p, err)
+		}
 	}
 }
 
 func TestValidateRelativePathRejectsAbsolute(t *testing.T) {
-	if err := validateRelativePath("C:\\Windows"); err == nil {
-		t.Fatal("absolute path accepted")
-	}
-	if err := validateRelativePath("D:\\Data"); err == nil {
-		t.Fatal("second drive absolute path accepted")
+	for _, p := range []string{`C:\Windows`, `D:\Data`} {
+		if err := validateRelativePath(p); err == nil {
+			t.Fatalf("validateRelativePath(%q) accepted absolute path", p)
+		}
 	}
 }
 
 func TestValidateRelativePathRejectsTraversal(t *testing.T) {
-	if err := validateRelativePath(".."); err == nil {
-		t.Fatal("bare traversal accepted")
-	}
-	if err := validateRelativePath("../../etc"); err == nil {
-		t.Fatal("traversal prefix accepted")
-	}
-	if err := validateRelativePath("subdir/../../escape"); err == nil {
-		t.Fatal("nested traversal accepted")
+	for _, p := range []string{"..", `../../etc`, `subdir/../../escape`} {
+		if err := validateRelativePath(p); err == nil {
+			t.Fatalf("validateRelativePath(%q) accepted traversal", p)
+		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// pathValidator unit tests
-// ---------------------------------------------------------------------------
-
 func TestPathValidatorRejectsEmptyDotRelative(t *testing.T) {
 	validate := pathValidator([]string{`C:\Music`})
-	if err := validate(""); err == nil {
-		t.Fatal("empty path accepted")
-	}
-	if err := validate("."); err == nil {
-		t.Fatal("dot path accepted")
-	}
-	if err := validate("relative/path"); err == nil {
-		t.Fatal("relative path accepted")
+	for _, p := range []string{"", ".", "relative/path"} {
+		if err := validate(p); err == nil {
+			t.Fatalf("pathValidator accepted %q", p)
+		}
 	}
 }
 
@@ -1277,11 +1423,25 @@ func TestPathValidatorRejectsOutside(t *testing.T) {
 }
 
 func TestPathValidatorFrozenCopy(t *testing.T) {
-	// Mutating the original roots slice must not affect the validator.
 	roots := []string{`C:\Music`}
 	validate := pathValidator(roots)
 	roots[0] = `C:\Windows`
 	if err := validate(`C:\Music\test.flac`); err != nil {
 		t.Fatalf("mutation affected frozen roots: %v", err)
+	}
+}
+
+// serveDownloadPath effective dir resolution
+func TestEffectiveOutputDirResolution(t *testing.T) {
+	// Empty or "." OutputDir must be replaced with a valid absolute path.
+	// The DownloadTrack handler does: if "" or "." → serveDownloadPath().
+	// This is a design contract, tested via hermeticServer integration above.
+	// Here we verify the pure validator rejects "." and "" directly.
+	validate := pathValidator([]string{`C:\Music`})
+	if err := validate(""); err == nil {
+		t.Fatal("empty passed validation — handler must substitute before calling")
+	}
+	if err := validate("."); err == nil {
+		t.Fatal("dot passed validation — handler must substitute before calling")
 	}
 }

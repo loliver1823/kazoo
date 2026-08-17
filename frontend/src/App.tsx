@@ -8,7 +8,7 @@ import { applyTheme } from "@/lib/themes";
 import { OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
 import { EventsOn, EventsOff, Quit } from "../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { isServeMode, initialCapabilities, serveDefaultCapabilities, ServeCapabilitiesContext, type ServeCapabilities } from "@/lib/serve-mode";
+import { isServeMode, initialCapabilities, parseCapabilities, ServeCapabilitiesContext, type ServeCapabilities } from "@/lib/serve-mode";
 import { TitleBar } from "@/components/TitleBar";
 import { Sidebar, type PageType } from "@/components/Sidebar";
 import { Header } from "@/components/Header";
@@ -74,17 +74,7 @@ function App() {
         (async () => {
             try {
                 const caps = await (window as any)["go"]["main"]["App"]["GetServeCapabilities"]();
-                if (caps && typeof caps === "object") {
-                    // Merge server response over the deny-by-default profile.
-                    // Only literal boolean true enables a feature — any other
-                    // truthy value (1, "true", non-empty object) stays denied.
-                    const parsed: ServeCapabilities = { ...serveDefaultCapabilities };
-                    for (const key of Object.keys(serveDefaultCapabilities) as (keyof ServeCapabilities)[]) {
-                        if (caps[key] === true) parsed[key] = true;
-                    }
-                    setServeCaps(parsed);
-                }
-                // If caps is null/undefined/non-object, stay locked down.
+                setServeCaps(parseCapabilities(caps));
             } catch {
                 // Fetch failed — stay locked down (fail-closed).
             }

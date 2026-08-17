@@ -595,11 +595,25 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 					return nil, err
 				}
 			}
-			// Validate every track's RelativePath — reject absolute paths
-			// and traversal escaping outputDir.
+			// Validate every track's RelativePath — reject absolute paths,
+			// traversal escaping outputDir, and symlink-resolved escapes.
 			for i, t := range a2 {
 				if err := validateRelativePath(t.RelativePath); err != nil {
 					return nil, &argError{fmt.Sprintf("tracks[%d].relative_path: %s", i, err.Error())}
+				}
+				// Nonempty RelativePath with empty outputDir would join to
+				// a relative path — reject before os.Stat can resolve it.
+				if t.RelativePath != "" && a0 == "" {
+					return nil, &argError{fmt.Sprintf("tracks[%d].relative_path: output_dir is required when relative_path is set", i)}
+				}
+				// Validate the final joined directory through the per-handler
+				// validator. This catches symlinks/junctions beneath outputDir
+				// that resolve outside the authoritative roots.
+				if t.RelativePath != "" && a0 != "" {
+					joined := filepath.Join(a0, t.RelativePath)
+					if err := validatePath(joined); err != nil {
+						return nil, &argError{fmt.Sprintf("tracks[%d].relative_path: effective path %s", i, err.Error())}
+					}
 				}
 			}
 			return a.CheckFilesExistence(a0, a1, a2), nil
