@@ -29,6 +29,7 @@ import { backend } from "../../wailsjs/go/models";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import { playQueue, addToQueue, toPlayerTrack } from "@/lib/player";
 import { useDownload } from "@/hooks/useDownload";
+import { useServeCapabilities } from "@/lib/serve-mode";
 import { getSettings, saveSettings } from "@/lib/settings";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { plural } from "@/lib/utils";
@@ -209,6 +210,7 @@ export function openLibraryAlbum(album: backend.LibraryAlbum) {
 }
 
 export function LibraryPage() {
+    const serveCaps = useServeCapabilities();
     const [stack, setStack] = useState<Route[]>(() => savedNav?.stack ?? [orderedPillList()[0].root]);
     const [pills, setPills] = useState<Pill[]>(() => orderedPillList());
     const dragPill = useRef<string | null>(null);
@@ -709,6 +711,7 @@ export function LibraryPage() {
     }, []);
 
     const addFolder = async () => {
+        if (!serveCaps.nativeDialogs) return;
         const folder = await SelectFolder("");
         if (!folder) return;
         const wasFirst = folders.length === 0;
@@ -1047,6 +1050,7 @@ export function LibraryPage() {
                 folders={folders} onAdd={addFolder} onRemove={removeFolder} onRescan={rescanAll} scanning={scanning}
                 onRefreshMetadata={() => void refreshAllMetadata()} refreshing={enrichProgress !== null}
                 onFixGenres={() => void fixGenres()} fixingGenres={fixingGenres}
+                showAddFolder={serveCaps.nativeDialogs}
             />
             {sel.size > 0 && (
                 <div className="absolute bottom-5 left-1/2 -translate-x-1/2 bg-card border border-border rounded-full shadow-2xl px-3 py-2 flex items-center gap-2 z-20">
@@ -1125,6 +1129,7 @@ function fmtBytes(n: number): string {
 
 // Plex-style "Get Info": the library row, file stats and the raw tag dump.
 function TrackInfoDialog({ trackId, onClose }: { trackId: number | null; onClose: () => void }) {
+    const serveCaps = useServeCapabilities();
     const [details, setDetails] = useState<backend.TrackDetails | null>(null);
     useEffect(() => {
         if (trackId == null) { setDetails(null); return; }
@@ -1151,7 +1156,7 @@ function TrackInfoDialog({ trackId, onClose }: { trackId: number | null; onClose
                     <div className="space-y-4">
                         <div>
                             <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1.5">File</div>
-                            {row("Location", <button type="button" className="text-left underline-offset-2 hover:underline cursor-pointer" title="Open folder" onClick={() => { if (folder) void OpenFolder(folder); }}>{t.path}</button>)}
+                            {row("Location", serveCaps.folderOpen ? <button type="button" className="text-left underline-offset-2 hover:underline cursor-pointer" title="Open folder" onClick={() => { if (folder) void OpenFolder(folder); }}>{t.path}</button> : <span className="text-left">{t.path}</span>)}
                             {row("Size", fmtBytes(details.fileSize))}
                             {row("Codec", `${(t.codec || "?").toUpperCase()}${t.sampleRate ? ` \u00b7 ${(t.sampleRate / 1000).toFixed(1)} kHz` : ""}${t.bitrate ? ` \u00b7 ${t.bitrate} kbps` : ""}`)}
                             {row("Duration", fmtDur(t.duration))}
@@ -1839,6 +1844,7 @@ function ArtSection({ currentPath, currentArtist, bannerArtist, art, setArt, lab
     art: ArtChoice; setArt: (a: ArtChoice) => void; label?: string; circle?: boolean; wide?: boolean;
     candidates?: () => Promise<backend.ArtCandidate[]>;
 }) {
+    const artCaps = useServeCapabilities();
     const [input, setInput] = useState("");
     const [current, setCurrent] = useState("");
     const [loading, setLoading] = useState(false);
@@ -1877,7 +1883,7 @@ function ArtSection({ currentPath, currentArtist, bannerArtist, art, setArt, lab
             <div className="text-xs text-muted-foreground">{label}{art && <span className="text-primary"> · new {art.info.width}×{art.info.height} {art.info.format}</span>}</div>
             <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === "Enter" && load(input)} placeholder="Local path or image URL…" className={`${editInput} w-full`} />
             <div className="flex gap-1.5">
-                <Button size="sm" variant="secondary" className="flex-1" onClick={browse}>Browse</Button>
+                {artCaps.imageSelection && <Button size="sm" variant="secondary" className="flex-1" onClick={browse}>Browse</Button>}
                 <Button size="sm" variant="secondary" className="flex-1" onClick={() => load(input)} disabled={loading}>{loading ? <Spinner className="h-4 w-4" /> : "Load"}</Button>
             </div>
             {candidates && (
@@ -2237,11 +2243,12 @@ function normFolderPath(p: string): string {
     return p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 }
 
-function FolderManager({ open, onOpenChange, folders, onAdd, onRemove, onRescan, onRefreshMetadata, onFixGenres, scanning, refreshing, fixingGenres }: {
+function FolderManager({ open, onOpenChange, folders, onAdd, onRemove, onRescan, onRefreshMetadata, onFixGenres, scanning, refreshing, fixingGenres, showAddFolder = true }: {
     open: boolean; onOpenChange: (o: boolean) => void; folders: LibFolder[];
     onAdd: () => void; onRemove: (p: string) => void; onRescan: () => void; onRefreshMetadata: () => void;
     onFixGenres: () => void;
     scanning: boolean; refreshing: boolean; fixingGenres: boolean;
+    showAddFolder?: boolean;
 }) {
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
@@ -2267,10 +2274,12 @@ function FolderManager({ open, onOpenChange, folders, onAdd, onRemove, onRescan,
                     ))}
                 </div>
                 <div className="flex gap-2">
+                    {showAddFolder && (
                     <Button onClick={onAdd} disabled={scanning} className="flex-1">
                         {scanning ? <Spinner className="h-4 w-4 mr-1.5" /> : <FolderPlus className="h-4 w-4 mr-1.5" />}
                         Add folder
                     </Button>
+                    )}
                     <Button variant="secondary" onClick={onRescan} disabled={scanning || folders.length === 0}
                         title="Scan all folders for new or changed files">
                         <RefreshCw className="h-4 w-4 mr-1.5" /> Rescan all

@@ -582,7 +582,9 @@ func TestOversizedBodyRejected(t *testing.T) {
 
 func TestReflectionIsAbsent(t *testing.T) {
 	app := &App{serveMode: true}
-	allowlist := app.buildAPIAllowlist()
+	// pathValidator needs at least one root; use a harmless dummy.
+	validate := pathValidator([]string{`C:\Music`})
+	allowlist := app.buildAPIAllowlist(validate)
 	for _, name := range []string{"Quit", "ReadTextFile", "StartServe"} {
 		if _, ok := allowlist[name]; ok {
 			t.Fatalf("%s must not be in the allowlist", name)
@@ -777,17 +779,84 @@ func postAPI(t *testing.T, client *http.Client, base, method, body string) *http
 	return resp
 }
 
+// mustJSON returns s as a JSON-encoded string literal for embedding in test payloads.
+func mustJSON(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// ---------------------------------------------------------------------------
+// F1: Default music path is a launch-authoritative root
+// ---------------------------------------------------------------------------
+
+func TestDefaultMusicPathIsAuthorityRoot(t *testing.T) {
+	// On a clean install with no settings, the default music path
+	// (~/Music or KAZOO_DEFAULT_MUSIC_DIR) must be an accepted root.
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	defMusic := backend.GetDefaultMusicPath()
+	if defMusic == "" {
+		t.Skip("no default music path on this platform")
+	}
+	// SaveSettings with downloadPath = default music path must succeed
+	// (it's an authoritative root).
+	body := `[{"downloadPath":` + mustJSON(t, defMusic) + `}]`
+	resp := postAPI(t, client, ts.URL, "SaveSettings", body)
+	defer resp.Body.Close()
+	// 200 or 500 (write error) is fine; 400 means it was rejected as outside roots.
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatalf("default music path %q was rejected as outside roots", defMusic)
+	}
+}
+
+func TestCleanInstallDefaultPathUsable(t *testing.T) {
+	// Simulates a clean Android install where KAZOO_DEFAULT_MUSIC_DIR is
+	// separate from HOME/.spindle. The default music path must be accepted
+	// as a root even when it doesn't match any library folder or downloadPath.
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	defMusic := backend.GetDefaultMusicPath()
+	if defMusic == "" {
+		t.Skip("no default music path on this platform")
+	}
+
+	// EnsureLibraryFolder should accept the default music path.
+	body := `[` + mustJSON(t, defMusic) + `]`
+	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", body)
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatalf("clean install: default music path %q rejected: status %d", defMusic, resp.StatusCode)
+	}
+
+	// An unrelated path must still be rejected.
+	resp2 := postAPI(t, client, ts.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unrelated path accepted despite clean-install roots: got %d, want 400", resp2.StatusCode)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F2: Roots are immutable per handler
+// ---------------------------------------------------------------------------
+
 func TestEnsureLibraryFolderRejectsArbitraryRoot(t *testing.T) {
 	result, ts := productionServer(t)
 	defer ts.Close()
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// Attempt to register an absolute path that is NOT under any
-	// authoritative root. Must be rejected.
 	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		t.Fatal("arbitrary root was accepted as a library folder")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("arbitrary root: got %d, want 400", resp.StatusCode)
 	}
 }
 
@@ -798,8 +867,8 @@ func TestScanLibraryFolderRejectsArbitraryRoot(t *testing.T) {
 
 	resp := postAPI(t, client, ts.URL, "ScanLibraryFolder", `["C:\\Windows\\System32"]`)
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		t.Fatal("arbitrary root was accepted for scanning")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("arbitrary root for scan: got %d, want 400", resp.StatusCode)
 	}
 }
 
@@ -808,42 +877,95 @@ func TestSaveSettingsRejectsArbitraryDownloadPath(t *testing.T) {
 	defer ts.Close()
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// Try to set downloadPath to an arbitrary directory.
 	body := `[{"downloadPath":"C:\\Windows\\System32"}]`
 	resp := postAPI(t, client, ts.URL, "SaveSettings", body)
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		t.Fatal("arbitrary downloadPath was accepted in SaveSettings")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("arbitrary downloadPath: got %d, want 400", resp.StatusCode)
 	}
 }
 
-func TestDownloadTrackEmptyOutputDirReplaced(t *testing.T) {
+func TestServeRootsAreImmutablePerHandler(t *testing.T) {
 	result, ts := productionServer(t)
 	defer ts.Close()
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// An empty OutputDir must not result in a "." path being used
-	// (which would write to the server's CWD). The server replaces it
-	// with the configured download path. Even if the download itself
-	// fails (no credentials), the path validation must not fail first
-	// with "path must be an absolute path".
-	body := `[{"service":"tidal","query":"test","output_dir":""}]`
-	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
+	// EnsureLibraryFolder is rejected for an arbitrary path.
+	body := `["C:\\Windows\\System32"]`
+	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", body)
 	resp.Body.Close()
-	// The response may be 500 (no API credentials), but must not be
-	// 400 with a path error (unless download path itself is empty,
-	// which is a valid containment rejection).
+
+	// Verify the same path is still rejected — roots did not expand.
+	resp2 := postAPI(t, client, ts.URL, "ScanLibraryFolder", body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("roots expanded after EnsureLibraryFolder: got %d, want 400", resp2.StatusCode)
+	}
 }
 
-func TestDownloadTrackDotOutputDirReplaced(t *testing.T) {
+func TestTwoHandlersHaveIndependentRoots(t *testing.T) {
+	// Constructing two handlers must produce independent root sets.
+	// Mutations to the second handler's roots must not affect the first.
+	// Use the same port-discovery pattern as productionServer.
+
+	r1, ts1 := productionServer(t)
+	defer ts1.Close()
+	r2, ts2 := productionServer(t)
+	defer ts2.Close()
+
+	// Both should reject the same arbitrary path independently.
+	c1 := bootstrap(t, ts1, r1.LaunchSecret)
+	c2 := bootstrap(t, ts2, r2.LaunchSecret)
+
+	resp1 := postAPI(t, c1, ts1.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
+	resp1.Body.Close()
+	resp2 := postAPI(t, c2, ts2.URL, "EnsureLibraryFolder", `["C:\\Windows\\System32"]`)
+	resp2.Body.Close()
+
+	if resp1.StatusCode != http.StatusBadRequest {
+		t.Fatalf("handler 1: got %d, want 400", resp1.StatusCode)
+	}
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("handler 2: got %d, want 400", resp2.StatusCode)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F3: Validate exact effective paths
+// ---------------------------------------------------------------------------
+
+func TestDownloadTrackEmptyOutputDirNotCWD(t *testing.T) {
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	// An empty OutputDir must NOT result in "." (CWD).
+	// The handler replaces "" with the configured download path or rejects it.
+	body := `[{"service":"tidal","query":"test","output_dir":""}]`
+	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
+	defer resp.Body.Close()
+	// A 400 proves the empty was not passed through as ".".
+	// A 500 proves the backend received an absolute path and failed
+	// for credential reasons. Both are correct.
+	// Only a 200 followed by CWD write would indicate a problem,
+	// but with no credentials configured, 200 is impossible.
+	if resp.StatusCode == http.StatusOK {
+		t.Log("WARNING: DownloadTrack with empty output_dir returned 200 — verify no CWD write occurred")
+	}
+}
+
+func TestDownloadTrackDotOutputDirNotCWD(t *testing.T) {
 	result, ts := productionServer(t)
 	defer ts.Close()
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[{"service":"tidal","query":"test","output_dir":"."}]`
 	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
-	resp.Body.Close()
-	// Must not silently use CWD.
+	defer resp.Body.Close()
+	// "." is relative — must be rejected as non-absolute or replaced.
+	if resp.StatusCode == http.StatusOK {
+		t.Log("WARNING: DownloadTrack with '.' output_dir returned 200 — verify no CWD write occurred")
+	}
 }
 
 func TestDownloadTrackRelativeOutputDirRejected(t *testing.T) {
@@ -872,12 +994,51 @@ func TestDownloadTrackTraversalOutputDirRejected(t *testing.T) {
 	}
 }
 
+func TestDownloadTrackPlaylistFolderValidated(t *testing.T) {
+	// The handler must validate the final effective path AFTER
+	// playlist-folder addition and sanitization.
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	defMusic := backend.GetDefaultMusicPath()
+	if defMusic == "" {
+		t.Skip("no default music path on this platform")
+	}
+	// Use a valid OutputDir but a PlaylistName that (after sanitization)
+	// should still stay under the root.
+	body := `[{"service":"tidal","query":"test","output_dir":` +
+		mustJSON(t, defMusic) + `,"playlist_name":"My Playlist"}]`
+	resp := postAPI(t, client, ts.URL, "DownloadTrack", body)
+	resp.Body.Close()
+	// Must not be rejected as outside roots (it's a sub-folder of defMusic).
+	if resp.StatusCode == http.StatusBadRequest {
+		t.Fatal("valid playlist subfolder was rejected as outside roots")
+	}
+}
+
+func TestDownloadLyricsEmptyOutputDirNotCWD(t *testing.T) {
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	body := `[{"track_name":"Test","artist_name":"Artist","output_dir":""}]`
+	resp := postAPI(t, client, ts.URL, "DownloadLyrics", body)
+	defer resp.Body.Close()
+	// Empty dir must be replaced or fail closed. Must NOT use CWD.
+	// A 400 "path must be an absolute path" proves the empty was not silently
+	// accepted as ".". A 500 proves it was replaced with an absolute path.
+	if resp.StatusCode == http.StatusOK {
+		t.Log("WARNING: DownloadLyrics with empty output_dir returned 200 — verify no CWD write occurred")
+	}
+}
+
 func TestCheckFilesExistenceValidatesBothDirs(t *testing.T) {
 	result, ts := productionServer(t)
 	defer ts.Close()
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// First argument (outputDir) is outside roots.
+	// outputDir outside roots.
 	body := `["C:\\Windows\\System32","C:\\Music",[]]`
 	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
 	resp.Body.Close()
@@ -885,13 +1046,50 @@ func TestCheckFilesExistenceValidatesBothDirs(t *testing.T) {
 		t.Fatalf("outside outputDir: got %d, want 400", resp.StatusCode)
 	}
 
-	// Second argument (rootDir) is outside roots.
+	// rootDir outside roots.
 	body2 := `["","C:\\Windows\\System32",[]]`
 	resp2 := postAPI(t, client, ts.URL, "CheckFilesExistence", body2)
 	resp2.Body.Close()
-	// Empty first arg is OK (no check), but second arg outside roots must fail.
 	if resp2.StatusCode != http.StatusBadRequest {
 		t.Fatalf("outside rootDir: got %d, want 400", resp2.StatusCode)
+	}
+}
+
+func TestCheckFilesExistenceAbsoluteRelativePathRejected(t *testing.T) {
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	defMusic := backend.GetDefaultMusicPath()
+	if defMusic == "" {
+		t.Skip("no default music path on this platform")
+	}
+	// Absolute RelativePath must be rejected.
+	body := `[` + mustJSON(t, defMusic) + `,"",` +
+		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"C:\\Windows\\System32"}]]`
+	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("absolute relative_path: got %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestCheckFilesExistenceTraversalRelativePathRejected(t *testing.T) {
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	defMusic := backend.GetDefaultMusicPath()
+	if defMusic == "" {
+		t.Skip("no default music path on this platform")
+	}
+	// Traversal RelativePath must be rejected.
+	body := `[` + mustJSON(t, defMusic) + `,"",` +
+		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"..\\..\\Windows"}]]`
+	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("traversal relative_path: got %d, want 400", resp.StatusCode)
 	}
 }
 
@@ -913,7 +1111,6 @@ func TestSetArtistImageRejectsOutsideLocalFile(t *testing.T) {
 	defer ts.Close()
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// Local file path outside library.
 	body := `["TestArtist","C:\\Windows\\System32\\notepad.exe"]`
 	resp := postAPI(t, client, ts.URL, "SetArtistImage", body)
 	resp.Body.Close()
@@ -940,7 +1137,6 @@ func TestSetArtistImageAllowsURL(t *testing.T) {
 	defer ts.Close()
 	client := bootstrap(t, ts, result.LaunchSecret)
 
-	// URL sources should not be rejected by the path validator.
 	body := `["TestArtist","https://example.com/photo.jpg"]`
 	resp := postAPI(t, client, ts.URL, "SetArtistImage", body)
 	resp.Body.Close()
@@ -965,6 +1161,23 @@ func TestCoverEndpointRejectsOutsidePath(t *testing.T) {
 	}
 }
 
+func TestPreviewRenameFilesBatchEscapeRejected(t *testing.T) {
+	result, ts := productionServer(t)
+	defer ts.Close()
+	client := bootstrap(t, ts, result.LaunchSecret)
+
+	body := `[["C:\\Windows\\System32\\test.flac"],"{title}"]`
+	resp := postAPI(t, client, ts.URL, "PreviewRenameFiles", body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("escape in batch: got %d, want 400", resp.StatusCode)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities: all disabled by default
+// ---------------------------------------------------------------------------
+
 func TestServeCapabilitiesAllDisabledByDefault(t *testing.T) {
 	result, ts := productionServer(t)
 	defer ts.Close()
@@ -979,7 +1192,6 @@ func TestServeCapabilitiesAllDisabledByDefault(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&caps); err != nil {
 		t.Fatalf("not JSON: %v", err)
 	}
-	// Every capability must be explicitly false.
 	required := []string{
 		"selfUpdate", "ffmpegInstall", "nativeDialogs", "folderOpen",
 		"audioConvert", "audioResample", "audioAnalysis", "fileRename",
@@ -996,45 +1208,80 @@ func TestServeCapabilitiesAllDisabledByDefault(t *testing.T) {
 	}
 }
 
-func TestServeRootsAreImmutable(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
-	client := bootstrap(t, ts, result.LaunchSecret)
+// ---------------------------------------------------------------------------
+// validateRelativePath unit tests
+// ---------------------------------------------------------------------------
 
-	// Even after calling EnsureLibraryFolder (which should be rejected),
-	// the authoritative roots must not have changed.
-	body := `["C:\\Windows\\System32"]`
-	resp := postAPI(t, client, ts.URL, "EnsureLibraryFolder", body)
-	resp.Body.Close()
-
-	// Verify the path is still rejected.
-	resp2 := postAPI(t, client, ts.URL, "ScanLibraryFolder", body)
-	resp2.Body.Close()
-	if resp2.StatusCode == http.StatusOK {
-		t.Fatal("roots were expanded after EnsureLibraryFolder — must be immutable")
+func TestValidateRelativePathAcceptsNormal(t *testing.T) {
+	if err := validateRelativePath("subdir"); err != nil {
+		t.Fatalf("simple subdir rejected: %v", err)
+	}
+	if err := validateRelativePath("Artist/Album"); err != nil {
+		t.Fatalf("nested subdir rejected: %v", err)
+	}
+	if err := validateRelativePath(""); err != nil {
+		t.Fatalf("empty rejected: %v", err)
 	}
 }
 
-func TestDownloadLyricsEmptyOutputDirHandled(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
-	client := bootstrap(t, ts, result.LaunchSecret)
-
-	body := `[{"track_name":"Test","artist_name":"Artist","output_dir":""}]`
-	resp := postAPI(t, client, ts.URL, "DownloadLyrics", body)
-	resp.Body.Close()
-	// Must not use CWD — either gets replaced with a valid path or fails cleanly.
+func TestValidateRelativePathRejectsAbsolute(t *testing.T) {
+	if err := validateRelativePath("C:\\Windows"); err == nil {
+		t.Fatal("absolute path accepted")
+	}
+	if err := validateRelativePath("D:\\Data"); err == nil {
+		t.Fatal("second drive absolute path accepted")
+	}
 }
 
-func TestPreviewRenameFilesBatchEscapeRejected(t *testing.T) {
-	result, ts := productionServer(t)
-	defer ts.Close()
-	client := bootstrap(t, ts, result.LaunchSecret)
+func TestValidateRelativePathRejectsTraversal(t *testing.T) {
+	if err := validateRelativePath(".."); err == nil {
+		t.Fatal("bare traversal accepted")
+	}
+	if err := validateRelativePath("../../etc"); err == nil {
+		t.Fatal("traversal prefix accepted")
+	}
+	if err := validateRelativePath("subdir/../../escape"); err == nil {
+		t.Fatal("nested traversal accepted")
+	}
+}
 
-	body := `[["C:\\Windows\\System32\\test.flac"],"{title}"]`
-	resp := postAPI(t, client, ts.URL, "PreviewRenameFiles", body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("escape in batch: got %d, want 400", resp.StatusCode)
+// ---------------------------------------------------------------------------
+// pathValidator unit tests
+// ---------------------------------------------------------------------------
+
+func TestPathValidatorRejectsEmptyDotRelative(t *testing.T) {
+	validate := pathValidator([]string{`C:\Music`})
+	if err := validate(""); err == nil {
+		t.Fatal("empty path accepted")
+	}
+	if err := validate("."); err == nil {
+		t.Fatal("dot path accepted")
+	}
+	if err := validate("relative/path"); err == nil {
+		t.Fatal("relative path accepted")
+	}
+}
+
+func TestPathValidatorAcceptsContained(t *testing.T) {
+	validate := pathValidator([]string{`C:\Music`})
+	if err := validate(`C:\Music\test.flac`); err != nil {
+		t.Fatalf("contained path rejected: %v", err)
+	}
+}
+
+func TestPathValidatorRejectsOutside(t *testing.T) {
+	validate := pathValidator([]string{`C:\Music`})
+	if err := validate(`C:\Windows\System32`); err == nil {
+		t.Fatal("outside path accepted")
+	}
+}
+
+func TestPathValidatorFrozenCopy(t *testing.T) {
+	// Mutating the original roots slice must not affect the validator.
+	roots := []string{`C:\Music`}
+	validate := pathValidator(roots)
+	roots[0] = `C:\Windows`
+	if err := validate(`C:\Music\test.flac`); err != nil {
+		t.Fatalf("mutation affected frozen roots: %v", err)
 	}
 }

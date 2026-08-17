@@ -715,6 +715,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                 </Label>
               </div>
 
+              {caps.logExport && (
               <div className="flex items-center gap-3">
                 <Switch id="export-logs-file" checked={tempSettings.exportLogsFile} onCheckedChange={(checked) => setTempSettings((prev) => ({
                 ...prev,
@@ -724,8 +725,10 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                   Generate Failed Logs
                 </Label>
               </div>
+              )}
             </div>
 
+            {caps.m3uExport && (
             <div className="space-y-4 lg:pl-0">
               <h3 className="text-sm font-semibold text-muted-foreground">M3U8 Playlist</h3>
 
@@ -739,6 +742,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                 </Label>
               </div>
             </div>
+            )}
               </div>
             </div>);
         })()}

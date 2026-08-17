@@ -182,17 +182,18 @@ type serveConfig struct {
 //   1. The application data directory (~/.spindle).
 //   2. Every library folder that was registered at launch time.
 //   3. The downloadPath that was configured at launch time.
+//   4. The default music path (~/Music or KAZOO_DEFAULT_MUSIC_DIR),
+//      supporting clean Android installs where HOME/.spindle and
+//      the external music directory are separate paths.
 //
 // In desktop mode (Wails), all paths are accepted — the user controls
 // the filesystem via native dialogs.
 
-// serveAuthorityRoots holds the resolved root set, immutable after init.
-// nil means desktop mode (no restrictions).
-var serveAuthorityRoots []string
-
-// initServeRoots captures the current library folders and download path
-// as the immutable authority set for serve mode.
-func initServeRoots() {
+// buildAuthorityRoots captures the current library folders, download path,
+// and default music path as the immutable authority set for serve mode.
+// Returns a defensively copied slice. Each caller gets its own copy —
+// constructing a second handler does not mutate the first handler's roots.
+func buildAuthorityRoots() []string {
 	var roots []string
 	// App data dir is always trusted.
 	if appDir, err := backend.GetAppDir(); err == nil {
@@ -210,42 +211,51 @@ func initServeRoots() {
 			roots = append(roots, backend.ResolveForContainment(dp))
 		}
 	}
-	serveAuthorityRoots = roots
+	// Default music path — supports clean installs where no downloadPath
+	// is configured yet. On Android, KAZOO_DEFAULT_MUSIC_DIR points to
+	// app-scoped external storage, which is separate from HOME/.spindle.
+	if defMusic := backend.GetDefaultMusicPath(); defMusic != "" && filepath.IsAbs(defMusic) {
+		roots = append(roots, backend.ResolveForContainment(defMusic))
+	}
+	return roots
 }
 
-// pathUnderServeRoots checks whether path is contained within any
-// server-authoritative root. Returns true if in desktop mode (no restrictions)
-// or if the path resolves under at least one root.
-func pathUnderServeRoots(path string) bool {
-	if serveAuthorityRoots == nil {
-		return true // desktop mode — no serve-mode restrictions
-	}
-	resolved := backend.ResolveForContainment(path)
-	for _, root := range serveAuthorityRoots {
-		if backend.IsContainedIn(root, resolved) {
-			return true
+// pathValidator creates a validation function bound to a frozen copy of the
+// given roots. The returned function is safe for concurrent use and cannot
+// be affected by later calls to buildAuthorityRoots.
+type pathValidatorFunc func(string) error
+
+func pathValidator(roots []string) pathValidatorFunc {
+	frozen := make([]string, len(roots))
+	copy(frozen, roots)
+	return func(path string) error {
+		p := strings.TrimSpace(path)
+		if p == "" || p == "." || !filepath.IsAbs(p) {
+			return &argError{"path must be an absolute path"}
 		}
+		resolved := backend.ResolveForContainment(p)
+		for _, root := range frozen {
+			if backend.IsContainedIn(root, resolved) {
+				return nil
+			}
+		}
+		return &argError{"path is outside server-authoritative roots"}
 	}
-	return false
 }
 
-// requireServeContainedPath validates that a path is under a server-authoritative
-// root. Returns an argError (400) if not. In desktop mode, delegates to the
-// existing library-root check.
-func requireServeContainedPath(path string) error {
-	p := strings.TrimSpace(path)
-	if p == "" || p == "." || !filepath.IsAbs(p) {
-		return &argError{"path must be an absolute path"}
-	}
-	if serveAuthorityRoots != nil {
-		if !pathUnderServeRoots(p) {
-			return &argError{"path is outside server-authoritative roots"}
-		}
+// validateRelativePath rejects RelativePath values that are absolute or contain
+// traversal components (".."). The RelativePath is expected to be a simple
+// subdirectory relative to the validated outputDir.
+func validateRelativePath(rel string) error {
+	if rel == "" {
 		return nil
 	}
-	// Desktop mode: use existing check.
-	if !backend.PathIsUnderConfiguredRoot(p) {
-		return &argError{"path is outside the library"}
+	if filepath.IsAbs(rel) {
+		return &argError{"relative_path must not be absolute"}
+	}
+	cleaned := filepath.Clean(rel)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return &argError{"relative_path must not escape the output directory"}
 	}
 	return nil
 }
@@ -291,7 +301,7 @@ func authMiddleware(cfg serveConfig, next http.Handler) http.Handler {
 
 type apiHandler func(rawArgs []json.RawMessage) (interface{}, error)
 
-func (a *App) buildAPIAllowlist() map[string]apiHandler {
+func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHandler {
 	// The allowlist IS the security boundary. Every method the frontend
 	// legitimately calls is here with its exact argument types.
 	//
@@ -316,6 +326,14 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 	//
 	// DISABLED (serve mode not supported):
 	//   SelectFolder, SelectFile — native dialogs; return error in serve mode
+	//
+	// NON-FILESYSTEM path-bearing fields (no containment needed):
+	//   RemoveLibraryFolder(path string) — deletes a row from library_folders
+	//     in SQLite by exact path match. It cannot expand the serve-mode trust
+	//     boundary because authoritative roots are immutable per handler.
+	//   SkipDownloadItem(itemID, filePath string) — sets the status of a
+	//     download queue item; the filePath is stored in queue state but is not
+	//     used for filesystem access in this call path.
 	//
 	// Adding a method here is a security decision. Review before adding.
 
@@ -432,7 +450,17 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if a0.OutputDir == "" || a0.OutputDir == "." {
 				a0.OutputDir = a.serveDownloadPath()
 			}
-			if err := requireContainedPath(a0.OutputDir); err != nil {
+			if err := validatePath(a0.OutputDir); err != nil {
+				return nil, err
+			}
+			// Validate the FINAL effective path after playlist-folder addition
+			// and sanitization — the same transforms DownloadTrack applies.
+			effectiveDir := a0.OutputDir
+			if a0.PlaylistName != "" {
+				effectiveDir = filepath.Join(effectiveDir, backend.SanitizeFilename(a0.PlaylistName))
+			}
+			effectiveDir = backend.SanitizeFolderPath(effectiveDir)
+			if err := validatePath(effectiveDir); err != nil {
 				return nil, err
 			}
 			return a.DownloadTrack(a0)
@@ -558,13 +586,20 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			}
 			// Validate both directory inputs.
 			if a0 != "" {
-				if err := requireContainedPath(a0); err != nil {
+				if err := validatePath(a0); err != nil {
 					return nil, err
 				}
 			}
 			if a1 != "" {
-				if err := requireContainedPath(a1); err != nil {
+				if err := validatePath(a1); err != nil {
 					return nil, err
+				}
+			}
+			// Validate every track's RelativePath — reject absolute paths
+			// and traversal escaping outputDir.
+			for i, t := range a2 {
+				if err := validateRelativePath(t.RelativePath); err != nil {
+					return nil, &argError{fmt.Sprintf("tracks[%d].relative_path: %s", i, err.Error())}
 				}
 			}
 			return a.CheckFilesExistence(a0, a1, a2), nil
@@ -576,7 +611,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.ScanLibraryFolder(a0)
@@ -586,7 +621,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.EnsureLibraryFolder(a0)
@@ -767,7 +802,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.GetEmbeddedCover(a0)
@@ -777,7 +812,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.GetTrackCredits(a0)
@@ -787,7 +822,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.GetEditableMetadata(a0)
@@ -797,7 +832,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0.Path); err != nil {
+			if err := validatePath(a0.Path); err != nil {
 				return nil, err
 			}
 			return nil, a.WriteTrackMetadata(a0)
@@ -825,7 +860,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			}
 			// If source is a local path (not a URL), validate containment.
 			if a1 != "" && !strings.HasPrefix(a1, "http://") && !strings.HasPrefix(a1, "https://") {
-				if err := requireContainedPath(a1); err != nil {
+				if err := validatePath(a1); err != nil {
 					return nil, err
 				}
 			}
@@ -838,7 +873,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 				return nil, err
 			}
 			for _, p := range a0 {
-				if err := requireContainedPath(p); err != nil {
+				if err := validatePath(p); err != nil {
 					return nil, err
 				}
 			}
@@ -849,7 +884,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.ReadEmbeddedLyrics(a0)
@@ -860,7 +895,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.ExtractLyricsToLRC(a0, a1)
@@ -871,7 +906,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 				return nil, err
 			}
 			for _, p := range a0 {
-				if err := requireContainedPath(p); err != nil {
+				if err := validatePath(p); err != nil {
 					return nil, err
 				}
 			}
@@ -908,7 +943,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			}
 			// If source is a local path (not a URL), validate containment.
 			if a1 != "" && !strings.HasPrefix(a1, "http://") && !strings.HasPrefix(a1, "https://") {
-				if err := requireContainedPath(a1); err != nil {
+				if err := validatePath(a1); err != nil {
 					return nil, err
 				}
 			}
@@ -928,7 +963,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			}
 			// If source is a local path (not a URL), validate containment.
 			if a1 != "" && !strings.HasPrefix(a1, "http://") && !strings.HasPrefix(a1, "https://") {
-				if err := requireContainedPath(a1); err != nil {
+				if err := validatePath(a1); err != nil {
 					return nil, err
 				}
 			}
@@ -1189,7 +1224,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if a0.OutputDir == "" || a0.OutputDir == "." {
 				a0.OutputDir = a.serveDownloadPath()
 			}
-			if err := requireContainedPath(a0.OutputDir); err != nil {
+			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
 			return a.DownloadLyrics(a0)
@@ -1199,7 +1234,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3, &a4); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.DownloadLyricsForFile(a0, a1, a2, a3, a4)
@@ -1212,7 +1247,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if a0.OutputDir == "" || a0.OutputDir == "." {
 				a0.OutputDir = a.serveDownloadPath()
 			}
-			if err := requireContainedPath(a0.OutputDir); err != nil {
+			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
 			return a.DownloadCover(a0)
@@ -1225,7 +1260,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if a0.OutputDir == "" || a0.OutputDir == "." {
 				a0.OutputDir = a.serveDownloadPath()
 			}
-			if err := requireContainedPath(a0.OutputDir); err != nil {
+			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
 			return a.DownloadHeader(a0)
@@ -1238,7 +1273,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if a0.OutputDir == "" || a0.OutputDir == "." {
 				a0.OutputDir = a.serveDownloadPath()
 			}
-			if err := requireContainedPath(a0.OutputDir); err != nil {
+			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
 			return a.DownloadGalleryImage(a0)
@@ -1251,7 +1286,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if a0.OutputDir == "" || a0.OutputDir == "." {
 				a0.OutputDir = a.serveDownloadPath()
 			}
-			if err := requireContainedPath(a0.OutputDir); err != nil {
+			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
 			return a.DownloadAvatar(a0)
@@ -1261,7 +1296,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
 				return nil, err
 			}
-			if err := requireContainedPath(a0); err != nil {
+			if err := validatePath(a0); err != nil {
 				return nil, err
 			}
 			return a.SaveLyrics(a0, a1)
@@ -1345,7 +1380,7 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			// authoritative roots. A caller cannot establish an arbitrary
 			// downloadPath to manufacture a new trusted root.
 			if dp, ok := a0["downloadPath"].(string); ok && strings.TrimSpace(dp) != "" {
-				if err := requireContainedPath(dp); err != nil {
+				if err := validatePath(dp); err != nil {
 					return nil, &argError{"downloadPath: " + err.Error()}
 				}
 			}
@@ -1583,14 +1618,6 @@ var serveCapabilities = map[string]bool{
 // entries syntactically uniform.
 func apiWrap(fn apiHandler) apiHandler { return fn }
 
-// requireContainedPath validates that a path is under a server-authoritative
-// root (in serve mode) or a configured root (in desktop mode). Returns an
-// argError (400) if not. This is the boundary that prevents serve-mode API
-// calls from reaching arbitrary files.
-func requireContainedPath(path string) error {
-	return requireServeContainedPath(path)
-}
-
 // serveDownloadPath returns the configured download path from settings.
 // Used as a safe default when a request omits OutputDir.
 func (a *App) serveDownloadPath() string {
@@ -1760,12 +1787,14 @@ func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 	launchSecret := generateSecret()
 	serveHub = &eventHub{conns: map[*websocket.Conn]bool{}}
 
-	// Capture the current library folders and download path as the immutable
-	// set of trusted roots for serve mode. These cannot be expanded by the
-	// browser client.
-	initServeRoots()
+	// Capture the current library folders, download path, and default music
+	// path as the immutable set of trusted roots for serve mode. Each handler
+	// gets its own frozen copy — constructing a second handler never changes
+	// the first handler's policy.
+	roots := buildAuthorityRoots()
+	validate := pathValidator(roots)
 
-	allowlist := a.buildAPIAllowlist()
+	allowlist := a.buildAPIAllowlist(validate)
 
 	dist, err := fs.Sub(assets, "frontend/dist")
 	if err != nil {
@@ -1793,7 +1822,17 @@ func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 	})
 	media := backend.MediaHTTPHandler()
 	inner.Handle("/media/", media)
-	inner.Handle("/cover", media)
+	// Wrap /cover to validate the path query parameter against the
+	// per-handler immutable roots rather than the live DB state.
+	inner.HandleFunc("/cover", func(w http.ResponseWriter, r *http.Request) {
+		if path := r.URL.Query().Get("path"); path != "" {
+			if err := validate(path); err != nil {
+				http.Error(w, "path is outside the library", http.StatusForbidden)
+				return
+			}
+		}
+		media.ServeHTTP(w, r)
+	})
 	inner.Handle("/artistart", media)
 	fileServer := http.FileServer(http.FS(dist))
 	inner.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

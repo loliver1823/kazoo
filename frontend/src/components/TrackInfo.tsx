@@ -8,6 +8,7 @@ import { usePreview } from "@/hooks/usePreview";
 import { AvailabilityLinks, hasAvailabilityLinks } from "./AvailabilityLinks";
 import { SourceSelect } from "./SourceSelect";
 import { buildClickableArtists, getClickableArtistKey } from "@/lib/artist-links";
+import { useServeCapabilities } from "@/lib/serve-mode";
 interface TrackInfoProps {
     track: TrackMetadata & {
         album_name: string;
@@ -46,6 +47,7 @@ interface TrackInfoProps {
     onBack?: () => void;
 }
 export function TrackInfo({ track, downloadingTrack, isDownloaded, isFailed, isSkipped, downloadingLyricsTrack, downloadedLyrics, failedLyrics, skippedLyrics, checkingAvailability, availability, downloadingCover, downloadedCover, failedCover, skippedCover, onDownload, onDownloadLyrics, onCheckAvailability, onDownloadCover, onOpenFolder, onAlbumClick, onArtistClick, onBack, }: TrackInfoProps) {
+    const caps = useServeCapabilities();
     const { playPreview, loadingPreview, playingTrack } = usePreview();
     const hasAlbumClick = !!(onAlbumClick && track.album_id && track.album_url);
     const clickableArtists = buildClickableArtists(track.artists, track.artists_data, track.artist_id, track.artist_url);
@@ -175,7 +177,7 @@ export function TrackInfo({ track, downloadingTrack, isDownloaded, isFailed, isS
                 <AvailabilityLinks availability={availability}/>
               </TooltipContent>
             </Tooltip>)}
-            {isDownloaded && (<Tooltip>
+            {isDownloaded && caps.folderOpen && (<Tooltip>
               <TooltipTrigger asChild>
                 <Button onClick={onOpenFolder} variant="outline" size="icon">
                   <FolderOpen className="h-4 w-4"/>

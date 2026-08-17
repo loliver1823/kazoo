@@ -76,8 +76,13 @@ function App() {
                 const caps = await (window as any)["go"]["main"]["App"]["GetServeCapabilities"]();
                 if (caps && typeof caps === "object") {
                     // Merge server response over the deny-by-default profile.
-                    // Only explicitly-true keys become enabled.
-                    setServeCaps({ ...serveDefaultCapabilities, ...caps });
+                    // Only literal boolean true enables a feature — any other
+                    // truthy value (1, "true", non-empty object) stays denied.
+                    const parsed: ServeCapabilities = { ...serveDefaultCapabilities };
+                    for (const key of Object.keys(serveDefaultCapabilities) as (keyof ServeCapabilities)[]) {
+                        if (caps[key] === true) parsed[key] = true;
+                    }
+                    setServeCaps(parsed);
                 }
                 // If caps is null/undefined/non-object, stay locked down.
             } catch {
@@ -374,6 +379,7 @@ function App() {
         }
     };
     const handleOpenFolder = async () => {
+        if (!serveCaps.folderOpen) return;
         const settings = getSettings();
         if (!settings.downloadPath) {
             toast.error("Download path not set");

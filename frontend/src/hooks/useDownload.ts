@@ -4,6 +4,7 @@ import { getCachedQuality, getCachedAlbumQuality } from "@/lib/quality";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { getFirstArtist } from "@/lib/utils";
 import { logger } from "@/lib/logger";
+import { isServeMode } from "@/lib/serve-mode";
 import type { TrackMetadata } from "@/types/api";
 
 // Downloads are executed by the backend queue runner. This hook only
@@ -109,6 +110,10 @@ export function useDownload() {
         const batch = batchRef.current;
         batchRef.current = null;
         if (!batch?.folderName) return;
+        // M3U and log file creation require filesystem access that serve mode
+        // does not expose (m3uExport / logExport are always false there).
+        // Suppress the calls entirely so we never hit the backend allowlist.
+        if (isServeMode()) return;
         const settings = getSettings();
         const paths: string[] = [];
         const failures: string[] = [];
