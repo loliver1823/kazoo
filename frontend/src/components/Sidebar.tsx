@@ -11,6 +11,7 @@ import { Library, Download, ListOrdered } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger, } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
+import { useServeCapabilities } from "@/lib/serve-mode";
 export type PageType = "main" | "library" | "playlist-sync" | "queue" | "settings" | "debug" | "audio-analysis" | "audio-converter" | "audio-resampler" | "file-manager" | "lyrics-manager" | "projects" | "support";
 interface SidebarProps {
     currentPage: PageType;
@@ -21,6 +22,7 @@ interface AnimatedIconHandle {
     stopAnimation: () => void;
 }
 export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
+    const caps = useServeCapabilities();
     // Live count of active work (queued + downloading) for the Queue badge.
     const [activeQueueCount, setActiveQueueCount] = useState(0);
     useEffect(() => {
@@ -111,26 +113,36 @@ export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
                         </TooltipContent>
                     </Tooltip>
                     <DropdownMenuContent side="right" sideOffset={14} className="min-w-50 ml-2">
+                        {caps.audioAnalysis && (
                         <DropdownMenuItem onClick={() => onPageChange("audio-analysis")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(analyzerIconRef)}>
                             <ActivityIcon ref={analyzerIconRef} size={16}/>
                             <span>Audio Quality Analyzer</span>
                         </DropdownMenuItem>
+                        )}
+                        {caps.audioResample && (
                         <DropdownMenuItem onClick={() => onPageChange("audio-resampler")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(resamplerIconRef)}>
                             <AudioLinesIcon ref={resamplerIconRef} size={16}/>
                             <span>Audio Resampler</span>
                         </DropdownMenuItem>
+                        )}
+                        {caps.audioConvert && (
                         <DropdownMenuItem onClick={() => onPageChange("audio-converter")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(converterIconRef)}>
                             <FileMusicIcon ref={converterIconRef} size={16}/>
                             <span>Audio Converter</span>
                         </DropdownMenuItem>
+                        )}
+                        {caps.fileRename && (
                         <DropdownMenuItem onClick={() => onPageChange("file-manager")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(fileManagerIconRef)}>
                             <FilePenIcon ref={fileManagerIconRef} size={16}/>
                             <span>File Organizer</span>
                         </DropdownMenuItem>
+                        )}
+                        {caps.lyricsFolder && (
                         <DropdownMenuItem onClick={() => onPageChange("lyrics-manager")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(lyricsManagerIconRef)}>
                             <FileTextIcon ref={lyricsManagerIconRef} size={16}/>
                             <span>Lyrics Manager</span>
                         </DropdownMenuItem>
+                        )}
                         <DropdownMenuItem onClick={() => onPageChange("debug")} className="gap-3 cursor-pointer py-2 px-3">
                             <TerminalIcon size={16}/>
                             <span>Debug Logs</span>

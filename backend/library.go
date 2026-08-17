@@ -2434,6 +2434,14 @@ func resolveForContainment(path string) string {
 	return filepath.Clean(path)
 }
 
+// ResolveForContainment is the exported form of resolveForContainment.
+// Used by the serve-mode authoritative root system.
+func ResolveForContainment(path string) string { return resolveForContainment(path) }
+
+// IsContainedIn is the exported form of isContainedIn.
+// Used by the serve-mode authoritative root system.
+func IsContainedIn(root, resolved string) bool { return isContainedIn(root, resolved) }
+
 // PathIsUnderLibraryRoot reports whether path is inside one of the registered
 // library folders. Uses filepath.EvalSymlinks + filepath.Rel for symlink-safe,
 // volume-aware containment — a symlink or junction under a library root that

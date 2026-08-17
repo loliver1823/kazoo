@@ -183,6 +183,13 @@ func serveCoverThumb(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "path required", http.StatusBadRequest)
 		return
 	}
+	// Validate the path is under a configured root (library folder or app
+	// data dir). This prevents /cover from being used to probe arbitrary
+	// filesystem paths.
+	if !PathIsUnderConfiguredRoot(path) {
+		http.Error(w, "path is outside the library", http.StatusForbidden)
+		return
+	}
 	size := 320
 	if s, err := strconv.Atoi(r.URL.Query().Get("s")); err == nil && s >= 64 && s <= 1280 {
 		size = s

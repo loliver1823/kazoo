@@ -1,7 +1,10 @@
-// Serve-mode capability detection. In serve mode, the shim sets
-// window.runtime.Environment to return { platform: 'server' }. The app
-// queries GetServeCapabilities on startup to learn which features are
-// available, and the UI hides controls for anything disabled.
+// Serve-mode capability detection. The shim sets window.__kazoo_serve_mode
+// synchronously before the app loads. The app queries GetServeCapabilities
+// on startup to learn which features the server allows.
+//
+// SECURITY: Serve mode starts DENY-BY-DEFAULT — every capability is false
+// until the server explicitly enables it. If the fetch fails or returns
+// malformed data, the frontend stays locked down.
 
 import { createContext, useContext } from "react";
 
@@ -21,9 +24,9 @@ export interface ServeCapabilities {
     imageSelection: boolean;
 }
 
-// All enabled by default (desktop mode). Serve mode overrides these from
-// the GetServeCapabilities response.
-export const defaultCapabilities: ServeCapabilities = {
+// Desktop mode: everything enabled. Used only when __kazoo_serve_mode is
+// NOT set (i.e., the Wails desktop app).
+export const desktopCapabilities: ServeCapabilities = {
     selfUpdate: true,
     ffmpegInstall: true,
     nativeDialogs: true,
@@ -39,7 +42,30 @@ export const defaultCapabilities: ServeCapabilities = {
     imageSelection: true,
 };
 
-export const ServeCapabilitiesContext = createContext<ServeCapabilities>(defaultCapabilities);
+// Serve mode: DENY-BY-DEFAULT. The initial state before GetServeCapabilities
+// returns. If the fetch fails, this stays — fail-closed.
+export const serveDefaultCapabilities: ServeCapabilities = {
+    selfUpdate: false,
+    ffmpegInstall: false,
+    nativeDialogs: false,
+    folderOpen: false,
+    audioConvert: false,
+    audioResample: false,
+    audioAnalysis: false,
+    fileRename: false,
+    m3uExport: false,
+    logExport: false,
+    spectrumSave: false,
+    lyricsFolder: false,
+    imageSelection: false,
+};
+
+// initialCapabilities is resolved synchronously at module load time.
+// Serve mode starts locked down; desktop mode starts fully enabled.
+export const initialCapabilities: ServeCapabilities =
+    isServeMode() ? serveDefaultCapabilities : desktopCapabilities;
+
+export const ServeCapabilitiesContext = createContext<ServeCapabilities>(initialCapabilities);
 
 export function useServeCapabilities(): ServeCapabilities {
     return useContext(ServeCapabilitiesContext);
@@ -47,20 +73,6 @@ export function useServeCapabilities(): ServeCapabilities {
 
 export function isServeMode(): boolean {
     try {
-        // The shim sets this synchronously before the app loads.
-        const env = (window as any).runtime?.Environment;
-        if (typeof env === "function") {
-            // In Wails desktop mode, Environment returns a promise. In the
-            // shim it returns a resolved promise. We check synchronously by
-            // looking at the synchronous return value's platform.
-            const result = env();
-            if (result && typeof result.then === "function") {
-                // Wails desktop — can't check synchronously. Default to
-                // desktop mode (all features enabled).
-                return false;
-            }
-        }
-        // Check the platform marker the shim sets.
         return (window as any).__kazoo_serve_mode === true;
     } catch {
         return false;

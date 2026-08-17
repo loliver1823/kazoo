@@ -11,6 +11,7 @@ import { getSettings, getSettingsWithDefaults, saveSettings, resetToDefaultSetti
 import { FormatEditor } from "@/components/FormatEditor";
 import { themes, applyTheme } from "@/lib/themes";
 import { OpenConfigFolder, CheckCustomTidalAPI, CheckCustomQobuzAPI, EnsureLibraryFolder } from "../../wailsjs/go/main/App";
+import { useServeCapabilities } from "@/lib/serve-mode";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { openExternal } from "@/lib/utils";
 import { ApiStatusTab } from "./ApiStatusTab";
@@ -21,6 +22,7 @@ interface SettingsPageProps {
 }
 type CustomTidalApiStatus = "idle" | "checking" | "online" | "offline";
 export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: SettingsPageProps) {
+    const caps = useServeCapabilities();
     const [savedSettings, setSavedSettings] = useState<SettingsType>(getSettings());
     const [tempSettings, setTempSettings] = useState<SettingsType>(savedSettings);
     const [isDark, setIsDark] = useState(document.documentElement.classList.contains("dark"));
@@ -251,6 +253,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
       <div className="flex items-center justify-between shrink-0">
         <h1 className="text-2xl font-bold">Settings</h1>
         <div className="flex gap-2">
+          {caps.folderOpen && (
           <Button variant="outline" onClick={async () => {
             try {
                 await OpenConfigFolder();
@@ -262,6 +265,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
             <FolderLock className="h-4 w-4"/>
             Open Config Folder
           </Button>
+          )}
           <Button variant="outline" onClick={() => setShowResetConfirm(true)} className="gap-1.5">
             <RotateCcw className="h-4 w-4"/>
             Reset to Default
@@ -381,6 +385,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                 </Label>
               </div>
 
+              {caps.selfUpdate && (
               <div className="flex items-center gap-3 pt-2">
                 <Switch id="auto-check-updates" checked={tempSettings.autoCheckUpdates !== false} onCheckedChange={(checked) => setTempSettings((prev) => ({
                 ...prev,
@@ -394,6 +399,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                   Check now
                 </Button>
               </div>
+              )}
             </div>
 
             <div className="space-y-4 md:pl-8">

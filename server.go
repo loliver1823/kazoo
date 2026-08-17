@@ -29,6 +29,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -164,6 +165,89 @@ const (
 type serveConfig struct {
 	sessionToken   string // cookie value
 	boundAuthority string // e.g. "127.0.0.1:8899"
+}
+
+// ---------------------------------------------------------------------------
+// Server-authoritative roots
+// ---------------------------------------------------------------------------
+//
+// In serve mode, the set of trusted filesystem roots is determined at server
+// startup and cannot be expanded by the browser client. A caller-supplied
+// path (e.g. a new library folder, a download OutputDir, or a settings
+// downloadPath) is only accepted if it is already contained by one of these
+// roots. This prevents a compromised or hostile frontend from manufacturing
+// trusted roots through SaveSettings → EnsureLibraryFolder.
+//
+// Roots are:
+//   1. The application data directory (~/.spindle).
+//   2. Every library folder that was registered at launch time.
+//   3. The downloadPath that was configured at launch time.
+//
+// In desktop mode (Wails), all paths are accepted — the user controls
+// the filesystem via native dialogs.
+
+// serveAuthorityRoots holds the resolved root set, immutable after init.
+// nil means desktop mode (no restrictions).
+var serveAuthorityRoots []string
+
+// initServeRoots captures the current library folders and download path
+// as the immutable authority set for serve mode.
+func initServeRoots() {
+	var roots []string
+	// App data dir is always trusted.
+	if appDir, err := backend.GetAppDir(); err == nil {
+		roots = append(roots, backend.ResolveForContainment(appDir))
+	}
+	// Current library folders.
+	if folders, err := backend.GetLibraryFolders(); err == nil {
+		for _, f := range folders {
+			roots = append(roots, backend.ResolveForContainment(f.Path))
+		}
+	}
+	// Current download path from settings.
+	if cfg, err := backend.LoadConfigSettings(); err == nil && cfg != nil {
+		if dp, ok := cfg["downloadPath"].(string); ok && strings.TrimSpace(dp) != "" {
+			roots = append(roots, backend.ResolveForContainment(dp))
+		}
+	}
+	serveAuthorityRoots = roots
+}
+
+// pathUnderServeRoots checks whether path is contained within any
+// server-authoritative root. Returns true if in desktop mode (no restrictions)
+// or if the path resolves under at least one root.
+func pathUnderServeRoots(path string) bool {
+	if serveAuthorityRoots == nil {
+		return true // desktop mode — no serve-mode restrictions
+	}
+	resolved := backend.ResolveForContainment(path)
+	for _, root := range serveAuthorityRoots {
+		if backend.IsContainedIn(root, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+// requireServeContainedPath validates that a path is under a server-authoritative
+// root. Returns an argError (400) if not. In desktop mode, delegates to the
+// existing library-root check.
+func requireServeContainedPath(path string) error {
+	p := strings.TrimSpace(path)
+	if p == "" || p == "." || !filepath.IsAbs(p) {
+		return &argError{"path must be an absolute path"}
+	}
+	if serveAuthorityRoots != nil {
+		if !pathUnderServeRoots(p) {
+			return &argError{"path is outside server-authoritative roots"}
+		}
+		return nil
+	}
+	// Desktop mode: use existing check.
+	if !backend.PathIsUnderConfiguredRoot(p) {
+		return &argError{"path is outside the library"}
+	}
+	return nil
 }
 
 func authMiddleware(cfg serveConfig, next http.Handler) http.Handler {
@@ -343,10 +427,13 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir != "" && a0.OutputDir != "." {
-				if err := requireContainedPath(a0.OutputDir); err != nil {
-					return nil, err
-				}
+			// OutputDir must be an absolute path under an authoritative root.
+			// Empty or "." is replaced with the configured download path.
+			if a0.OutputDir == "" || a0.OutputDir == "." {
+				a0.OutputDir = a.serveDownloadPath()
+			}
+			if err := requireContainedPath(a0.OutputDir); err != nil {
+				return nil, err
 			}
 			return a.DownloadTrack(a0)
 		}),
@@ -469,6 +556,17 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
 				return nil, err
 			}
+			// Validate both directory inputs.
+			if a0 != "" {
+				if err := requireContainedPath(a0); err != nil {
+					return nil, err
+				}
+			}
+			if a1 != "" {
+				if err := requireContainedPath(a1); err != nil {
+					return nil, err
+				}
+			}
 			return a.CheckFilesExistence(a0, a1, a2), nil
 		}),
 
@@ -478,11 +576,17 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			if err := requireContainedPath(a0); err != nil {
+				return nil, err
+			}
 			return a.ScanLibraryFolder(a0)
 		}),
 		"EnsureLibraryFolder": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
 			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			if err := requireContainedPath(a0); err != nil {
 				return nil, err
 			}
 			return a.EnsureLibraryFolder(a0)
@@ -766,6 +870,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			for _, p := range a0 {
+				if err := requireContainedPath(p); err != nil {
+					return nil, err
+				}
+			}
 			return a.GetFlacInfoBatch(a0), nil
 		}),
 
@@ -797,6 +906,12 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
 				return nil, err
 			}
+			// If source is a local path (not a URL), validate containment.
+			if a1 != "" && !strings.HasPrefix(a1, "http://") && !strings.HasPrefix(a1, "https://") {
+				if err := requireContainedPath(a1); err != nil {
+					return nil, err
+				}
+			}
 			return nil, a.SetArtistImage(a0, a1)
 		}),
 		"GetArtistBanner": apiWrap(func(args []json.RawMessage) (interface{}, error) {
@@ -810,6 +925,12 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			var a0, a1 string
 			if err := strictUnmarshal(args, &a0, &a1); err != nil {
 				return nil, err
+			}
+			// If source is a local path (not a URL), validate containment.
+			if a1 != "" && !strings.HasPrefix(a1, "http://") && !strings.HasPrefix(a1, "https://") {
+				if err := requireContainedPath(a1); err != nil {
+					return nil, err
+				}
 			}
 			return nil, a.SetArtistBanner(a0, a1)
 		}),
@@ -1065,10 +1186,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir != "" {
-				if err := requireContainedPath(a0.OutputDir); err != nil {
-					return nil, err
-				}
+			if a0.OutputDir == "" || a0.OutputDir == "." {
+				a0.OutputDir = a.serveDownloadPath()
+			}
+			if err := requireContainedPath(a0.OutputDir); err != nil {
+				return nil, err
 			}
 			return a.DownloadLyrics(a0)
 		}),
@@ -1087,10 +1209,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir != "" {
-				if err := requireContainedPath(a0.OutputDir); err != nil {
-					return nil, err
-				}
+			if a0.OutputDir == "" || a0.OutputDir == "." {
+				a0.OutputDir = a.serveDownloadPath()
+			}
+			if err := requireContainedPath(a0.OutputDir); err != nil {
+				return nil, err
 			}
 			return a.DownloadCover(a0)
 		}),
@@ -1099,10 +1222,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir != "" {
-				if err := requireContainedPath(a0.OutputDir); err != nil {
-					return nil, err
-				}
+			if a0.OutputDir == "" || a0.OutputDir == "." {
+				a0.OutputDir = a.serveDownloadPath()
+			}
+			if err := requireContainedPath(a0.OutputDir); err != nil {
+				return nil, err
 			}
 			return a.DownloadHeader(a0)
 		}),
@@ -1111,10 +1235,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir != "" {
-				if err := requireContainedPath(a0.OutputDir); err != nil {
-					return nil, err
-				}
+			if a0.OutputDir == "" || a0.OutputDir == "." {
+				a0.OutputDir = a.serveDownloadPath()
+			}
+			if err := requireContainedPath(a0.OutputDir); err != nil {
+				return nil, err
 			}
 			return a.DownloadGalleryImage(a0)
 		}),
@@ -1123,10 +1248,11 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir != "" {
-				if err := requireContainedPath(a0.OutputDir); err != nil {
-					return nil, err
-				}
+			if a0.OutputDir == "" || a0.OutputDir == "." {
+				a0.OutputDir = a.serveDownloadPath()
+			}
+			if err := requireContainedPath(a0.OutputDir); err != nil {
+				return nil, err
 			}
 			return a.DownloadAvatar(a0)
 		}),
@@ -1214,6 +1340,14 @@ func (a *App) buildAPIAllowlist() map[string]apiHandler {
 			var a0 map[string]interface{}
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
+			}
+			// In serve mode, validate path-bearing settings fields against
+			// authoritative roots. A caller cannot establish an arbitrary
+			// downloadPath to manufacture a new trusted root.
+			if dp, ok := a0["downloadPath"].(string); ok && strings.TrimSpace(dp) != "" {
+				if err := requireContainedPath(dp); err != nil {
+					return nil, &argError{"downloadPath: " + err.Error()}
+				}
 			}
 			return nil, a.SaveSettings(a0)
 		}),
@@ -1449,17 +1583,23 @@ var serveCapabilities = map[string]bool{
 // entries syntactically uniform.
 func apiWrap(fn apiHandler) apiHandler { return fn }
 
-// requireContainedPath validates that a path is under a library root or the
-// app config directory. Returns an argError (400) if not. This is the
-// boundary that prevents serve-mode API calls from reaching arbitrary files.
+// requireContainedPath validates that a path is under a server-authoritative
+// root (in serve mode) or a configured root (in desktop mode). Returns an
+// argError (400) if not. This is the boundary that prevents serve-mode API
+// calls from reaching arbitrary files.
 func requireContainedPath(path string) error {
-	if strings.TrimSpace(path) == "" {
-		return &argError{"path is required"}
+	return requireServeContainedPath(path)
+}
+
+// serveDownloadPath returns the configured download path from settings.
+// Used as a safe default when a request omits OutputDir.
+func (a *App) serveDownloadPath() string {
+	if m, err := a.LoadSettings(); err == nil && m != nil {
+		if dp, ok := m["downloadPath"].(string); ok && strings.TrimSpace(dp) != "" {
+			return dp
+		}
 	}
-	if !backend.PathIsUnderConfiguredRoot(path) {
-		return &argError{"path is outside the library"}
-	}
-	return nil
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,6 +1759,12 @@ func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 	sessionToken := generateSecret()
 	launchSecret := generateSecret()
 	serveHub = &eventHub{conns: map[*websocket.Conn]bool{}}
+
+	// Capture the current library folders and download path as the immutable
+	// set of trusted roots for serve mode. These cannot be expanded by the
+	// browser client.
+	initServeRoots()
+
 	allowlist := a.buildAPIAllowlist()
 
 	dist, err := fs.Sub(assets, "frontend/dist")

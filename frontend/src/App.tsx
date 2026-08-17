@@ -8,7 +8,7 @@ import { applyTheme } from "@/lib/themes";
 import { OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
 import { EventsOn, EventsOff, Quit } from "../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { isServeMode, defaultCapabilities, ServeCapabilitiesContext, type ServeCapabilities } from "@/lib/serve-mode";
+import { isServeMode, initialCapabilities, serveDefaultCapabilities, ServeCapabilitiesContext, type ServeCapabilities } from "@/lib/serve-mode";
 import { TitleBar } from "@/components/TitleBar";
 import { Sidebar, type PageType } from "@/components/Sidebar";
 import { Header } from "@/components/Header";
@@ -65,15 +65,24 @@ function App() {
     const downloadQueue = useDownloadQueueDialog();
     const downloadProgress = useDownloadProgress();
     // Serve-mode capability detection: the shim sets __kazoo_serve_mode
-    // before the app loads. Query the backend for which features are available.
-    const [serveCaps, setServeCaps] = useState<ServeCapabilities>(defaultCapabilities);
+    // synchronously before the app loads. In serve mode, start with
+    // DENY-BY-DEFAULT (serveDefaultCapabilities). The fetch may enable
+    // individual features; if it fails, capabilities stay locked down.
+    const [serveCaps, setServeCaps] = useState<ServeCapabilities>(initialCapabilities);
     useEffect(() => {
         if (!isServeMode()) return;
         (async () => {
             try {
                 const caps = await (window as any)["go"]["main"]["App"]["GetServeCapabilities"]();
-                if (caps) setServeCaps({ ...defaultCapabilities, ...caps });
-            } catch { /* desktop mode or error — keep defaults (all enabled) */ }
+                if (caps && typeof caps === "object") {
+                    // Merge server response over the deny-by-default profile.
+                    // Only explicitly-true keys become enabled.
+                    setServeCaps({ ...serveDefaultCapabilities, ...caps });
+                }
+                // If caps is null/undefined/non-object, stay locked down.
+            } catch {
+                // Fetch failed — stay locked down (fail-closed).
+            }
         })();
     }, []);
 
@@ -81,7 +90,7 @@ function App() {
     const [updateInfo, setUpdateInfo] = useState<{ available: boolean; current_version: string; latest_version: string; release_url: string; asset_url: string } | null>(null);
     const [isApplyingUpdate, setIsApplyingUpdate] = useState(false);
     useEffect(() => {
-        if (!serveCaps.selfUpdate) return; // disabled in serve mode
+        if (!serveCaps.selfUpdate) return; // disabled in serve mode — no timer, no listener
         const t = window.setTimeout(async () => {
             try {
                 if (getSettings().autoCheckUpdates === false) return;
@@ -103,7 +112,7 @@ function App() {
         };
         window.addEventListener("kazoo:check-updates", onManualCheck);
         return () => { window.clearTimeout(t); window.removeEventListener("kazoo:check-updates", onManualCheck); };
-    }, []);
+    }, [serveCaps.selfUpdate]);
     // Community download verification: the backend opens the challenge in
     // the system browser; this toast is the fallback path (popup blocked,
     // or serve mode where the backend can't open one).
@@ -498,6 +507,7 @@ function App() {
                 if (!serveCaps.audioResample) return <div className="p-8 text-muted-foreground">Audio resampler is not available in browser mode.</div>;
                 return <AudioResamplerPage />;
             case "file-manager":
+                if (!serveCaps.fileRename) return <div className="p-8 text-muted-foreground">File organizer is not available in browser mode.</div>;
                 return <FileManagerPage />;
             case "library":
                 return <LibraryPage />;
@@ -627,7 +637,7 @@ function App() {
                 </DialogContent>
             </Dialog>
 
-            <Dialog open={isFFmpegInstalled === false} onOpenChange={() => { }}>
+            <Dialog open={isFFmpegInstalled === false && serveCaps.ffmpegInstall} onOpenChange={() => { }}>
                 <DialogContent className="max-w-112.5 [&>button]:hidden p-6 gap-5">
                     <DialogHeader className="space-y-2">
                         <DialogTitle className="text-lg font-bold tracking-tight">
