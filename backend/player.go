@@ -232,10 +232,14 @@ func ensureCoverThumb(audioPath string, size int) string {
 	data, err := taglib.ReadImage(norm.NFC.String(audioPath))
 	if err != nil || len(data) == 0 {
 		if cover := folderCoverPath(audioPath); cover != "" {
-			data, _ = os.ReadFile(cover)
+			data, _ = ReadLocalImageBytes(cover, MaxImageFileBytes)
 		}
 	}
 	if len(data) == 0 {
+		return ""
+	}
+	// Enforce byte-size limit on embedded art (taglib returns the full blob).
+	if int64(len(data)) > MaxImageFileBytes {
 		return ""
 	}
 	// Drop stale thumbs for this file (older mtimes / other sizes stay valid
@@ -250,11 +254,7 @@ func ensureCoverThumb(audioPath string, size int) string {
 
 	img, _, err := SafeDecode(data)
 	if err != nil {
-		// Undecodable or oversized — serve the original bytes; browsers sniff.
-		tmp := out + ".part"
-		if os.WriteFile(tmp, data, 0o644) == nil && os.Rename(tmp, out) == nil {
-			return out
-		}
+		// Undecodable, oversized, or truncated — refuse to serve.
 		return ""
 	}
 	b := img.Bounds()

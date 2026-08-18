@@ -138,12 +138,16 @@ func buildTagMap(filePath string, metadata Metadata) map[string][]string {
 }
 
 func writeTagImage(filePath string, coverPath string) error {
-	imgData, err := os.ReadFile(coverPath)
+	imgData, err := ReadLocalImageBytes(coverPath, MaxImageFileBytes)
 	if err != nil {
 		return fmt.Errorf("failed to read cover image: %w", err)
 	}
 	if len(imgData) == 0 {
 		return fmt.Errorf("cover image is empty")
+	}
+	// Validate the image is complete and within dimension limits (AUD-004/AUD-019).
+	if _, _, verr := ValidateImageBytes(imgData); verr != nil {
+		return fmt.Errorf("cover image invalid: %w", verr)
 	}
 
 	mimeType := http.DetectContentType(imgData)
@@ -262,6 +266,14 @@ func extractCoverArtWithTagLib(filePath string) (string, error) {
 	}
 	if len(imgData) == 0 {
 		return "", fmt.Errorf("no cover art found")
+	}
+	// Reject oversized embedded art (AUD-004/AUD-019).
+	if int64(len(imgData)) > MaxImageFileBytes {
+		return "", fmt.Errorf("embedded cover art exceeds %d byte limit", MaxImageFileBytes)
+	}
+	// Validate the image is complete and within dimension limits.
+	if _, _, verr := ValidateImageBytes(imgData); verr != nil {
+		return "", fmt.Errorf("embedded cover art invalid: %w", verr)
 	}
 
 	ext := imageExtensionFromBytes(imgData)

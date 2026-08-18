@@ -271,8 +271,12 @@ func artistImageDataURL(path string) string {
 	if path == "" {
 		return ""
 	}
-	data, err := os.ReadFile(path)
+	data, err := ReadLocalImageBytes(path, MaxImageFileBytes)
 	if err != nil || len(data) == 0 {
+		return ""
+	}
+	// Validate before serving to the browser (AUD-004/AUD-019).
+	if _, _, verr := ValidateImageBytes(data); verr != nil {
 		return ""
 	}
 	mime := "image/jpeg"

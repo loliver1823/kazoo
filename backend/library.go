@@ -2288,20 +2288,28 @@ func GetEmbeddedCover(path string) (string, error) {
 
 	data, err := taglib.ReadImage(norm.NFC.String(path))
 	url := ""
-	if err == nil && len(data) > 0 {
-		mime := "image/jpeg"
-		if imageExtensionFromBytes(data) == ".png" {
-			mime = "image/png"
-		}
-		url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
-	} else if cover := folderCoverPath(path); cover != "" {
-		// no embedded art — fall back to a sidecar cover.jpg/folder.jpg
-		if fdata, ferr := os.ReadFile(cover); ferr == nil && len(fdata) > 0 {
+	if err == nil && len(data) > 0 && int64(len(data)) <= MaxImageFileBytes {
+		// Validate the embedded image before serving it (AUD-004/AUD-019).
+		if _, _, verr := ValidateImageBytes(data); verr == nil {
 			mime := "image/jpeg"
-			if imageExtensionFromBytes(fdata) == ".png" {
+			if imageExtensionFromBytes(data) == ".png" {
 				mime = "image/png"
 			}
-			url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(fdata)
+			url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+		}
+	}
+	if url == "" {
+		if cover := folderCoverPath(path); cover != "" {
+			// no embedded art — fall back to a sidecar cover.jpg/folder.jpg
+			if fdata, ferr := ReadLocalImageBytes(cover, MaxImageFileBytes); ferr == nil && len(fdata) > 0 {
+				if _, _, verr := ValidateImageBytes(fdata); verr == nil {
+					mime := "image/jpeg"
+					if imageExtensionFromBytes(fdata) == ".png" {
+						mime = "image/png"
+					}
+					url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(fdata)
+				}
+			}
 		}
 	}
 	coverMu.Lock()

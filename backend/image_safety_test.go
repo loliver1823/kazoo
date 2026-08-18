@@ -99,8 +99,8 @@ func TestCheckImageConfig_ValidDimensions(t *testing.T) {
 		{"1x1", 1, 1},
 		{"typical cover 640x640", 640, 640},
 		{"large cover 3000x3000", 3000, 3000},
-		{"max dimension 16384x1", MaxImageDimension, 1},
-		{"max square within pixel budget", 10000, 10000},
+		{"max dimension 8192x1", MaxImageDimension, 1},
+		{"max square within pixel budget", 6000, 6000},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,7 +123,7 @@ func TestCheckImageConfig_InvalidDimensions(t *testing.T) {
 		{"negative height", 100, -1},
 		{"exceeds max dimension width", MaxImageDimension + 1, 100},
 		{"exceeds max dimension height", 100, MaxImageDimension + 1},
-		{"exceeds max pixels", 10001, 10000}, // 100_010_000 > 100M
+		{"exceeds max pixels", 6001, 6001}, // 36_012_001 > 36M
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,11 +176,11 @@ func TestSafeDecodeConfig_RejectsOversizedDimensions(t *testing.T) {
 }
 
 func TestSafeDecodeConfig_RejectsDecompressionBomb(t *testing.T) {
-	// 16384×7000 = 114_688_000 pixels > MaxImagePixels (100M), both dims ≤ 16384.
-	data := makePNGHeader(16384, 7000)
+	// 8000×5000 = 40_000_000 pixels > MaxImagePixels (36M), both dims ≤ 8192.
+	data := makePNGHeader(8000, 5000)
 	_, _, err := SafeDecodeConfig(data)
 	if err == nil {
-		t.Fatal("expected rejection for decompression bomb (114M pixels)")
+		t.Fatal("expected rejection for decompression bomb (40M pixels)")
 	}
 	if !strings.Contains(err.Error(), "too many pixels") {
 		t.Errorf("error should mention 'too many pixels', got: %v", err)

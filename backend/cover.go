@@ -111,27 +111,7 @@ func (c *CoverClient) DownloadCoverToPath(coverURL, outputPath string, embedMaxQ
 		downloadURL = c.getMaxResolutionURL(downloadURL)
 	}
 
-	resp, err := c.httpClient.Get(downloadURL)
-	if err != nil {
-		return fmt.Errorf("failed to download cover: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to download cover: HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("failed to create file: %v", err)
-	}
-	defer file.Close()
-
-	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
-		return fmt.Errorf("failed to write cover file: %v", err)
-	}
-
-	return nil
+	return DownloadAndValidateImage(c.httpClient, downloadURL, outputPath)
 }
 
 func (c *CoverClient) ApplyMacOSFLACFileIcon(filePath, coverURL string, iconSize int, embedMaxQualityCover bool) error {
@@ -237,35 +217,10 @@ func (c *CoverClient) DownloadCover(req CoverDownloadRequest) (*CoverDownloadRes
 
 	downloadURL := c.getMaxResolutionURL(req.CoverURL)
 
-	resp, err := c.httpClient.Get(downloadURL)
-	if err != nil {
+	if err := DownloadAndValidateImage(c.httpClient, downloadURL, filePath); err != nil {
 		return &CoverDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download cover: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &CoverDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download cover: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &CoverDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
-		return &CoverDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write cover file: %v", err),
 		}, err
 	}
 
@@ -318,35 +273,10 @@ func (c *CoverClient) DownloadHeader(req HeaderDownloadRequest) (*HeaderDownload
 		}, nil
 	}
 
-	resp, err := c.httpClient.Get(req.HeaderURL)
-	if err != nil {
+	if err := DownloadAndValidateImage(c.httpClient, req.HeaderURL, filePath); err != nil {
 		return &HeaderDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download header: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &HeaderDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download header: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &HeaderDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
-		return &HeaderDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write header file: %v", err),
 		}, err
 	}
 
@@ -414,35 +344,10 @@ func (c *CoverClient) DownloadGalleryImage(req GalleryImageDownloadRequest) (*Ga
 		}, nil
 	}
 
-	resp, err := c.httpClient.Get(req.ImageURL)
-	if err != nil {
+	if err := DownloadAndValidateImage(c.httpClient, req.ImageURL, filePath); err != nil {
 		return &GalleryImageDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download gallery image: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &GalleryImageDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download gallery image: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &GalleryImageDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
-		return &GalleryImageDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write gallery image file: %v", err),
 		}, err
 	}
 
@@ -509,35 +414,10 @@ func (c *CoverClient) DownloadAvatar(req AvatarDownloadRequest) (*AvatarDownload
 		}, nil
 	}
 
-	resp, err := c.httpClient.Get(req.AvatarURL)
-	if err != nil {
+	if err := DownloadAndValidateImage(c.httpClient, req.AvatarURL, filePath); err != nil {
 		return &AvatarDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download avatar: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &AvatarDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download avatar: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &AvatarDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
-		return &AvatarDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write avatar file: %v", err),
 		}, err
 	}
 

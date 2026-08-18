@@ -9,13 +9,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"image/jpeg"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	_ "image/gif"
 	_ "image/png"
@@ -58,32 +55,23 @@ func folderCoverPath(trackPath string) string {
 }
 
 // loadImageBytes reads an image from a local path or http(s) URL.
+// Both paths enforce MaxImageDownloadBytes / MaxImageFileBytes — oversized
+// inputs are rejected, not silently truncated (AUD-004/AUD-019).
 func loadImageBytes(source string) ([]byte, error) {
 	source = strings.TrimSpace(source)
 	if source == "" {
 		return nil, fmt.Errorf("no image source")
 	}
-	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		client := &http.Client{Timeout: 30 * time.Second}
-		resp, err := client.Get(source)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
-		}
-		return io.ReadAll(io.LimitReader(resp.Body, 30<<20)) // 30 MB cap
-	}
-	return os.ReadFile(norm.NFC.String(source))
+	return ReadImageBytes(norm.NFC.String(source), MaxImageDownloadBytes)
 }
 
-// toEmbeddable returns image bytes suitable for embedding (JPEG/PNG kept as-is;
-// anything else — e.g. webp — is decoded and re-encoded to JPEG) + a mime type.
-// All paths validate dimensions via SafeDecodeConfig/SafeDecode to prevent
-// decompression bombs (AUD-004/AUD-019).
+// toEmbeddable returns image bytes suitable for embedding (JPEG/PNG kept
+// as-is; anything else — e.g. webp — is decoded and re-encoded to JPEG) +
+// a mime type. ALL formats are fully decoded via SafeDecode to confirm the
+// image is complete, well-formed, and within dimension/pixel limits. A
+// header-valid but truncated JPEG/PNG is therefore rejected (AUD-004/AUD-019).
 func toEmbeddable(data []byte) ([]byte, string, error) {
-	_, format, err := SafeDecodeConfig(data)
+	_, format, err := SafeDecode(data)
 	if err != nil {
 		return nil, "", err
 	}
@@ -93,10 +81,8 @@ func toEmbeddable(data []byte) ([]byte, string, error) {
 	case "png":
 		return data, "image/png", nil
 	default:
-		img, _, err := SafeDecode(data)
-		if err != nil {
-			return nil, "", err
-		}
+		// Re-decode for the pixel data (SafeDecode already proved it's valid).
+		img, _, _ := SafeDecode(data)
 		var buf bytes.Buffer
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
 			return nil, "", err
@@ -226,7 +212,7 @@ func EmbedFolderCover(filePath string) (bool, error) {
 	if cover == "" {
 		return false, nil
 	}
-	data, err := os.ReadFile(cover)
+	data, err := ReadLocalImageBytes(cover, MaxImageFileBytes)
 	if err != nil {
 		return false, err
 	}
