@@ -21,47 +21,43 @@ import (
 // Helpers — all tests use the PRODUCTION buildServeHandler, not reimplemented auth
 // ---------------------------------------------------------------------------
 
+// listenAndServe creates a listener on an ephemeral port, builds the
+// production handler bound to that address, and returns a started
+// httptest.Server with deterministic listener ownership. The server is
+// closed via t.Cleanup — callers need not defer ts.Close().
+func listenAndServe(t *testing.T, app *App) (*serveResult, *httptest.Server) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	authority := l.Addr().String()
+	result, err := app.buildServeHandler(authority)
+	if err != nil {
+		l.Close()
+		t.Fatalf("buildServeHandler: %v", err)
+	}
+	ts := httptest.NewUnstartedServer(result.Handler)
+	// Close the listener that NewUnstartedServer created automatically
+	// before replacing it with our owned listener. This prevents a leak.
+	ts.Listener.Close()
+	ts.Listener = l
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return result, ts
+}
+
 // productionServer creates an httptest.Server using the production handler
 // factory, with the bound authority set to the actual test server address.
 // This is the only way to test exact-authority Host validation: the handler
-// must know the port it's actually serving on.
+// must know the port it's actually serving on. Cleanup is registered
+// via t.Cleanup — callers need not defer ts.Close().
 func productionServer(t *testing.T) (*serveResult, *httptest.Server) {
 	t.Helper()
 	// Redirect USERPROFILE so tests never read or write the real ~/.spindle.
 	hermeticHome(t, "")
 	app := &App{serveMode: true}
-	// First pass: create a temporary server just to discover the port.
-	tempHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
-	ts := httptest.NewServer(tempHandler)
-	authority := ts.Listener.Addr().String()
-	ts.Close()
-
-	// Now build the real handler with the correct authority.
-	// Re-listen on the same address.
-	result, err := app.buildServeHandler(authority)
-	if err != nil {
-		t.Fatalf("buildServeHandler: %v", err)
-	}
-	ts = httptest.NewUnstartedServer(result.Handler)
-	// Bind to the authority we told the handler about. Since we closed
-	// the previous listener, the port should be available.
-	l, err := net.Listen("tcp", authority)
-	if err != nil {
-		// Port was taken; fall back to any port and rebuild.
-		l, err = net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		authority = l.Addr().String()
-		result, err = app.buildServeHandler(authority)
-		if err != nil {
-			t.Fatalf("buildServeHandler: %v", err)
-		}
-		ts = httptest.NewUnstartedServer(result.Handler)
-	}
-	ts.Listener = l
-	ts.Start()
-	return result, ts
+	return listenAndServe(t, app)
 }
 
 func bootstrap(t *testing.T, ts *httptest.Server, launchSecret string) *http.Client {
@@ -142,7 +138,7 @@ func hermeticHome(t *testing.T, configJSON string) string {
 // hermeticServer creates an isolated test server. It sets USERPROFILE to
 // a temp dir containing .spindle/config.json with the given downloadPath,
 // so buildAuthorityRoots sees only that path (plus ~/.spindle and ~/Music).
-// No real user data is read or written.
+// No real user data is read or written. Cleanup is registered via t.Cleanup.
 func hermeticServer(t *testing.T, downloadPath string) (tmpHome string, result *serveResult, ts *httptest.Server) {
 	t.Helper()
 	cfg := "{}"
@@ -169,32 +165,7 @@ func hermeticServer(t *testing.T, downloadPath string) (tmpHome string, result *
 	t.Cleanup(backend.CloseLibraryDB)
 
 	app := &App{serveMode: true}
-	tempHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
-	ts = httptest.NewServer(tempHandler)
-	authority := ts.Listener.Addr().String()
-	ts.Close()
-
-	result, err := app.buildServeHandler(authority)
-	if err != nil {
-		t.Fatalf("buildServeHandler: %v", err)
-	}
-	ts = httptest.NewUnstartedServer(result.Handler)
-	l, err := net.Listen("tcp", authority)
-	if err != nil {
-		l, err = net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		authority = l.Addr().String()
-		result, err = app.buildServeHandler(authority)
-		if err != nil {
-			t.Fatalf("buildServeHandler: %v", err)
-		}
-		ts = httptest.NewUnstartedServer(result.Handler)
-	}
-	ts.Listener = l
-	ts.Start()
-	t.Cleanup(ts.Close)
+	result, ts = listenAndServe(t, app)
 	return tmpHome, result, ts
 }
 
@@ -226,7 +197,7 @@ func TestStatusLinesDoNotLeakSecret(t *testing.T) {
 
 func TestOriginFromDifferentPortRejected(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -250,7 +221,7 @@ func TestOriginFromDifferentPortRejected(t *testing.T) {
 
 func TestOriginWithHTTPSRejected(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -272,7 +243,7 @@ func TestOriginWithHTTPSRejected(t *testing.T) {
 
 func TestOriginExactMatchAccepted(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -298,7 +269,7 @@ func TestOriginExactMatchAccepted(t *testing.T) {
 
 func TestUnauthenticatedRequestReturns401(t *testing.T) {
 	_, ts := productionServer(t)
-	defer ts.Close()
+
 
 	resp, _ := http.Get(ts.URL + "/")
 	resp.Body.Close()
@@ -309,7 +280,7 @@ func TestUnauthenticatedRequestReturns401(t *testing.T) {
 
 func TestBootstrapSetsCookieAndRedirects(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	// Don't follow redirects — we want to inspect the 303.
 	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -339,7 +310,7 @@ func TestBootstrapSetsCookieAndRedirects(t *testing.T) {
 
 func TestBootstrapIsOneTimeOnly(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
@@ -358,7 +329,7 @@ func TestBootstrapIsOneTimeOnly(t *testing.T) {
 
 func TestWrongSecretRejected(t *testing.T) {
 	_, ts := productionServer(t)
-	defer ts.Close()
+
 
 	resp, _ := http.Get(ts.URL + "/auth?secret=wrong")
 	resp.Body.Close()
@@ -382,7 +353,7 @@ func TestShimJSContainsNoSecrets(t *testing.T) {
 
 func TestWebSocketCrossOriginRejected(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 	_ = client
@@ -412,7 +383,7 @@ func TestWebSocketCrossOriginRejected(t *testing.T) {
 
 func TestMediaRoutesRequireCookie(t *testing.T) {
 	_, ts := productionServer(t)
-	defer ts.Close()
+
 
 	for _, path := range []string{"/media/1", "/cover?path=foo", "/artistart?name=foo"} {
 		resp, _ := http.Get(ts.URL + path)
@@ -429,7 +400,7 @@ func TestMediaRoutesRequireCookie(t *testing.T) {
 
 func TestBlocklistedMethodsReturn404(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -462,7 +433,7 @@ func TestBlocklistedMethodsReturn404(t *testing.T) {
 
 func TestDisabledFeaturesReturnError(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -486,7 +457,7 @@ func TestDisabledFeaturesReturnError(t *testing.T) {
 
 func TestWrongArityReturns400(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -500,7 +471,7 @@ func TestWrongArityReturns400(t *testing.T) {
 
 func TestExtraArgsReturn400(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -517,7 +488,7 @@ func TestExtraArgsReturn400(t *testing.T) {
 
 func TestClearHistoryRejectsExtraArgs(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -532,7 +503,7 @@ func TestClearHistoryRejectsExtraArgs(t *testing.T) {
 
 func TestSelectFolderRejectsExtraArgs(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -547,7 +518,7 @@ func TestSelectFolderRejectsExtraArgs(t *testing.T) {
 
 func TestContentTypeParsedStrictly(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -571,7 +542,7 @@ func TestContentTypeParsedStrictly(t *testing.T) {
 
 func TestGetMethodReturns405(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -584,7 +555,7 @@ func TestGetMethodReturns405(t *testing.T) {
 
 func TestUnknownFieldsRejected(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -633,7 +604,7 @@ func TestPanicDoesNotCrashServer(t *testing.T) {
 
 func TestAllowlistedMethodWorks(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -653,7 +624,7 @@ func TestAllowlistedMethodWorks(t *testing.T) {
 
 func TestOversizedBodyRejected(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -750,7 +721,7 @@ func TestIsLoopbackHost(t *testing.T) {
 
 func TestServeCapabilitiesEndpointExists(t *testing.T) {
 	result, ts := productionServer(t)
-	defer ts.Close()
+
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -803,24 +774,35 @@ func TestIntegrationRealListener(t *testing.T) {
 
 	client := &http.Client{Timeout: 5 * time.Second}
 	deadline := time.Now().Add(5 * time.Second)
+	ready := false
 	for time.Now().Before(deadline) {
 		resp, err := client.Get("http://" + addr + "/")
 		if err == nil {
 			resp.Body.Close()
+			ready = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if !ready {
+		t.Fatal("server never became ready within 5 s")
+	}
 
 	// Unauthenticated / → 401.
-	resp, _ := client.Get("http://" + addr + "/")
+	resp, err := client.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthed /: got %d, want 401", resp.StatusCode)
 	}
 
 	// Unauthenticated /media/1 → 401.
-	resp, _ = client.Get("http://" + addr + "/media/1")
+	resp, err = client.Get("http://" + addr + "/media/1")
+	if err != nil {
+		t.Fatalf("GET /media/1: %v", err)
+	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthed /media/1: got %d, want 401", resp.StatusCode)
@@ -984,7 +966,7 @@ func TestTwoHandlersHaveDifferentRoots(t *testing.T) {
 	// Uses CheckFilesExistence with an empty track list (non-mutating) so
 	// no config is written by the test. Each handler's environment is set
 	// via t.Setenv — never raw os.Setenv — so Go's test cleanup restores
-	// everything.
+	// everything. Listener ownership is managed by listenAndServe.
 
 	// Set up two isolated homes with different download paths.
 	dir1 := t.TempDir()
@@ -1011,48 +993,14 @@ func TestTwoHandlersHaveDifferentRoots(t *testing.T) {
 	t.Setenv("HOME", home1)
 	t.Setenv("KAZOO_DEFAULT_MUSIC_DIR", filepath.Join(home1, "Music"))
 	app1 := &App{serveMode: true}
-	tmp1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	authority1 := tmp1.Listener.Addr().String()
-	tmp1.Close()
-	r1, err := app1.buildServeHandler(authority1)
-	if err != nil {
-		t.Fatalf("handler 1: %v", err)
-	}
-	ts1 := httptest.NewUnstartedServer(r1.Handler)
-	l1, err := net.Listen("tcp", authority1)
-	if err != nil {
-		l1, _ = net.Listen("tcp", "127.0.0.1:0")
-		authority1 = l1.Addr().String()
-		r1, _ = app1.buildServeHandler(authority1)
-		ts1 = httptest.NewUnstartedServer(r1.Handler)
-	}
-	ts1.Listener = l1
-	ts1.Start()
-	defer ts1.Close()
+	r1, ts1 := listenAndServe(t, app1)
 
 	// Build handler 2 under home2's environment.
 	t.Setenv("USERPROFILE", home2)
 	t.Setenv("HOME", home2)
 	t.Setenv("KAZOO_DEFAULT_MUSIC_DIR", filepath.Join(home2, "Music"))
 	app2 := &App{serveMode: true}
-	tmp2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	authority2 := tmp2.Listener.Addr().String()
-	tmp2.Close()
-	r2, err := app2.buildServeHandler(authority2)
-	if err != nil {
-		t.Fatalf("handler 2: %v", err)
-	}
-	ts2 := httptest.NewUnstartedServer(r2.Handler)
-	l2, err := net.Listen("tcp", authority2)
-	if err != nil {
-		l2, _ = net.Listen("tcp", "127.0.0.1:0")
-		authority2 = l2.Addr().String()
-		r2, _ = app2.buildServeHandler(authority2)
-		ts2 = httptest.NewUnstartedServer(r2.Handler)
-	}
-	ts2.Listener = l2
-	ts2.Start()
-	defer ts2.Close()
+	r2, ts2 := listenAndServe(t, app2)
 
 	c1 := bootstrap(t, ts1, r1.LaunchSecret)
 	c2 := bootstrap(t, ts2, r2.LaunchSecret)
@@ -1480,17 +1428,39 @@ func TestPathValidatorFrozenCopy(t *testing.T) {
 	}
 }
 
-// serveDownloadPath effective dir resolution
+// serveDownloadPath effective dir resolution — pathValidator must reject bare ""/".".
 func TestEffectiveOutputDirResolution(t *testing.T) {
-	// Empty or "." OutputDir must be replaced with a valid absolute path.
-	// The DownloadTrack handler does: if "" or "." → serveDownloadPath().
-	// This is a design contract, tested via hermeticServer integration above.
-	// Here we verify the pure validator rejects "." and "" directly.
 	validate := pathValidator([]string{`C:\Music`})
 	if err := validate(""); err == nil {
 		t.Fatal("empty passed validation — handler must substitute before calling")
 	}
 	if err := validate("."); err == nil {
 		t.Fatal("dot passed validation — handler must substitute before calling")
+	}
+}
+
+// resolveServeOutputDir — exact production helper tests
+func TestResolveServeOutputDir(t *testing.T) {
+	// Use a path distinct from ~/Music and ~/.spindle to prove the
+	// configured path is what's substituted, not a default.
+	configured := `D:\Custom\Downloads`
+
+	// Empty → configured path.
+	if got := resolveServeOutputDir("", configured); got != configured {
+		t.Fatalf("empty → %q, want %q", got, configured)
+	}
+	// Dot → configured path.
+	if got := resolveServeOutputDir(".", configured); got != configured {
+		t.Fatalf("dot → %q, want %q", got, configured)
+	}
+	// Explicit path → unchanged.
+	explicit := `E:\Other\Path`
+	if got := resolveServeOutputDir(explicit, configured); got != explicit {
+		t.Fatalf("explicit → %q, want %q", got, explicit)
+	}
+	// A different configured path produces different results.
+	configured2 := `F:\Alt\Dir`
+	if got := resolveServeOutputDir("", configured2); got != configured2 {
+		t.Fatalf("empty with alt configured → %q, want %q", got, configured2)
 	}
 }

@@ -74,12 +74,11 @@ export function parseCapabilities(caps: unknown): ServeCapabilities {
     return parsed;
 }
 
-// initialCapabilities is resolved synchronously at module load time.
-// Serve mode starts locked down; desktop mode starts fully enabled.
-export const initialCapabilities: ServeCapabilities =
-    isServeMode() ? serveDefaultCapabilities : desktopCapabilities;
-
-export const ServeCapabilitiesContext = createContext<ServeCapabilities>(initialCapabilities);
+// Context default is unconditionally fail-closed (all-false). If the
+// provider is ever missing from the component tree, consumers see
+// serveDefaultCapabilities — deny-by-default. The provider selects
+// desktopCapabilities (all-true) when not in serve mode.
+export const ServeCapabilitiesContext = createContext<ServeCapabilities>(serveDefaultCapabilities);
 
 export function useServeCapabilities(): ServeCapabilities {
     return useContext(ServeCapabilitiesContext);

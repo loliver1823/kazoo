@@ -447,9 +447,7 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			}
 			// OutputDir must be an absolute path under an authoritative root.
 			// Empty or "." is replaced with the configured download path.
-			if a0.OutputDir == "" || a0.OutputDir == "." {
-				a0.OutputDir = a.serveDownloadPath()
-			}
+			a0.OutputDir = resolveServeOutputDir(a0.OutputDir, a.serveDownloadPath())
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
@@ -1235,9 +1233,7 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir == "" || a0.OutputDir == "." {
-				a0.OutputDir = a.serveDownloadPath()
-			}
+			a0.OutputDir = resolveServeOutputDir(a0.OutputDir, a.serveDownloadPath())
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
@@ -1258,9 +1254,7 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir == "" || a0.OutputDir == "." {
-				a0.OutputDir = a.serveDownloadPath()
-			}
+			a0.OutputDir = resolveServeOutputDir(a0.OutputDir, a.serveDownloadPath())
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
@@ -1271,9 +1265,7 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir == "" || a0.OutputDir == "." {
-				a0.OutputDir = a.serveDownloadPath()
-			}
+			a0.OutputDir = resolveServeOutputDir(a0.OutputDir, a.serveDownloadPath())
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
@@ -1284,9 +1276,7 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir == "" || a0.OutputDir == "." {
-				a0.OutputDir = a.serveDownloadPath()
-			}
+			a0.OutputDir = resolveServeOutputDir(a0.OutputDir, a.serveDownloadPath())
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
@@ -1297,9 +1287,7 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			if a0.OutputDir == "" || a0.OutputDir == "." {
-				a0.OutputDir = a.serveDownloadPath()
-			}
+			a0.OutputDir = resolveServeOutputDir(a0.OutputDir, a.serveDownloadPath())
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
@@ -1631,6 +1619,16 @@ var serveCapabilities = map[string]bool{
 // apiWrap is a pass-through that exists only to make the allowlist map
 // entries syntactically uniform.
 func apiWrap(fn apiHandler) apiHandler { return fn }
+
+// resolveServeOutputDir resolves an empty or "." output directory to the
+// configured download path. An explicit non-empty, non-"." input is returned
+// unchanged. Used by DownloadTrack and all other download handlers.
+func resolveServeOutputDir(input, configuredPath string) string {
+	if input == "" || input == "." {
+		return configuredPath
+	}
+	return input
+}
 
 // serveDownloadPath returns the configured download path from settings.
 // Used as a safe default when a request omits OutputDir.

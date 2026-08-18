@@ -12,6 +12,22 @@ import type { ServeCapabilities } from "@/lib/serve-mode";
 // enqueues items (with full metadata) and watches the queue to keep the
 // per-component UI state (spinners, checkmarks, batch progress) alive.
 
+/**
+ * Production gating predicate: returns true only when the settings flag,
+ * actual data, AND the serve-mode capability all agree. Used by
+ * finishBatchExtras and tested directly by the behavioral test suite.
+ */
+export function shouldExportM3u(caps: ServeCapabilities, createM3u8File: boolean, pathCount: number): boolean {
+    return createM3u8File && pathCount > 0 && caps.m3uExport;
+}
+
+/**
+ * Production gating predicate for failure-log exports.
+ */
+export function shouldExportLog(caps: ServeCapabilities, exportLogsFile: boolean, failureCount: number): boolean {
+    return exportLogsFile && failureCount > 0 && caps.logExport;
+}
+
 const App = () => (window as any)["go"]["main"]["App"];
 
 const CreateM3U8File = (playlistName: string, outputDir: string, filePaths: string[]): Promise<void> => App()["CreateM3U8File"](playlistName, outputDir, filePaths);
@@ -127,7 +143,7 @@ export function useDownload() {
             if ((st.status === "completed" || st.status === "skipped") && st.file) paths.push(st.file);
             if (st.status === "failed") failures.push(`${key}: ${st.error || "failed"}`);
         }
-        if (settings.createM3u8File && paths.length > 0 && capsRef.current.m3uExport) {
+        if (shouldExportM3u(capsRef.current, !!settings.createM3u8File, paths.length)) {
             try {
                 await CreateM3U8File(batch.folderName, settings.downloadPath, paths);
                 toast.success("M3U8 playlist created");
@@ -135,7 +151,7 @@ export function useDownload() {
                 logger.error(`failed to create m3u8 playlist: ${err}`);
             }
         }
-        if (settings.exportLogsFile && failures.length > 0 && capsRef.current.logExport) {
+        if (shouldExportLog(capsRef.current, !!settings.exportLogsFile, failures.length)) {
             const lines = [`Download Report - ${new Date().toLocaleString()}`, "-".repeat(50), "", ...failures];
             try { await CreateLogFile(batch.folderName, settings.downloadPath, lines); } catch { /* ignore */ }
         }
