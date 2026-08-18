@@ -183,8 +183,8 @@ type serveConfig struct {
 //   2. Every library folder that was registered at launch time.
 //   3. The downloadPath that was configured at launch time.
 //   4. The default music path (~/Music or KAZOO_DEFAULT_MUSIC_DIR),
-//      supporting clean Android installs where HOME/.spindle and
-//      the external music directory are separate paths.
+//      supporting installs where HOME/.spindle and the music
+//      directory are separate paths.
 //
 // In desktop mode (Wails), all paths are accepted — the user controls
 // the filesystem via native dialogs.
@@ -212,8 +212,7 @@ func buildAuthorityRoots() []string {
 		}
 	}
 	// Default music path — supports clean installs where no downloadPath
-	// is configured yet. On Android, KAZOO_DEFAULT_MUSIC_DIR points to
-	// app-scoped external storage, which is separate from HOME/.spindle.
+	// is configured yet.
 	if defMusic := backend.GetDefaultMusicPath(); defMusic != "" && filepath.IsAbs(defMusic) {
 		roots = append(roots, backend.ResolveForContainment(defMusic))
 	}

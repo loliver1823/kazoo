@@ -6,7 +6,6 @@ package backend
 // WavPack, WMA, AIFF, DSD, …), and waveform peak extraction for the seek bar.
 
 import (
-	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -249,9 +248,9 @@ func ensureCoverThumb(audioPath string, size int) string {
 		}
 	}
 
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, _, err := SafeDecode(data)
 	if err != nil {
-		// Undecodable (e.g. webp) — serve the original bytes; browsers sniff.
+		// Undecodable or oversized — serve the original bytes; browsers sniff.
 		tmp := out + ".part"
 		if os.WriteFile(tmp, data, 0o644) == nil && os.Rename(tmp, out) == nil {
 			return out

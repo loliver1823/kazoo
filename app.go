@@ -26,8 +26,8 @@ import (
 
 type App struct {
 	ctx context.Context
-	// serveMode: running headless behind the HTTP bridge (browser/Android)
-	// instead of a Wails window — no native dialogs, events go via WebSocket.
+	// serveMode: running headless behind the HTTP bridge (browser) instead
+	// of a Wails window — no native dialogs, events go via WebSocket.
 	serveMode bool
 }
 
@@ -316,9 +316,7 @@ func (a *App) startup(ctx context.Context) {
 
 	// Community downloads need a one-time browser verification (v7.2.0
 	// protocol). Desktop opens the system browser directly; serve mode
-	// (browser/Android) additionally gets an event so the frontend can
-	// open it — the Android shell routes external URLs to the system
-	// browser, and the callback lands on this process's localhost.
+	// additionally gets an event so the frontend can open it.
 	backend.SetCommunityVerificationHandlers(
 		func(target string) {
 			if !a.serveMode && a.ctx != nil {
@@ -371,15 +369,13 @@ func (a *App) shutdown(ctx context.Context) {
 }
 
 // openSystemBrowser opens a URL in the default browser without the Wails
-// runtime — used in serve mode. On Android there is no shell opener; the
-// WebView shell handles the community:verify event instead.
+// runtime — used in serve mode.
 func openSystemBrowser(target string) {
 	switch goruntime.GOOS {
 	case "windows":
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start()
 	case "darwin":
 		_ = exec.Command("open", target).Start()
-	case "android":
 	default:
 		_ = exec.Command("xdg-open", target).Start()
 	}

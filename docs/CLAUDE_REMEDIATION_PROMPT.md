@@ -61,17 +61,16 @@ key or trusted manifest format. Do not invent a production private key or commit
 secrets. You may implement the verification mechanism and test fixtures while
 clearly identifying the external signing-material requirement.
 
-### Phase 2: toolchain and Android release integrity
+### Phase 2: toolchain and dependency integrity
 
-Implement AUD-003 and AUD-004.
+Implement AUD-004 (AUD-003 is out of scope — Android was discontinued and removed).
 
 - Upgrade Go and affected Go modules to the fixed versions or newer compatible
   releases.
 - Refresh frontend dependencies and lockfiles, then rerun vulnerability scans.
-- Configure Android release signing through CI secrets, build `assembleRelease`,
-  derive a monotonic version code, and align desktop/Android version names.
-- Never commit the keystore or credentials. Add signature and version checks to
-  CI and document the required secret names.
+- Add encoded-byte, decoded-width/height, and total-pixel limits to every
+  downloaded/embedded image decode path.
+- Add boundary, oversized, malformed, and decompression-bomb regression tests.
 
 ### Phase 3: persistence and referential integrity
 
@@ -114,7 +113,6 @@ AUD-030.
 - Correct UNC, extended Windows, drive, POSIX, and sibling-prefix path behavior.
 - Bound and validate all image/network downloads.
 - Prevent slow WebSocket clients from blocking event delivery.
-- Move Android server ownership out of an individual activity.
 - Propagate context cancellation instead of leaking timed-out goroutines.
 - Validate converter/resampler parameters and use bounded concurrency.
 - Fail closed when cryptographic randomness is unavailable.
@@ -124,11 +122,10 @@ AUD-030.
 Implement AUD-031 through AUD-034 after correctness is stable.
 
 - CI must run `go test ./...`, `go vet ./...`, race tests on a capable runner,
-  frontend lint/tests/build, vulnerability scans, Wails builds, and Android
-  release/signature/upgrade checks.
+  frontend lint/tests/build, vulnerability scans, and Wails builds.
 - Exclude generated Wails bindings from lint; do not hide application-source
   findings with blanket disables.
-- Pin Wails CLI, Actions, Gradle wrapper, pnpm, and other build inputs.
+- Pin Wails CLI, Actions, pnpm, and other build inputs.
 - Add page-level code splitting and report measured chunk/startup improvements.
 
 ## Engineering rules
@@ -163,7 +160,7 @@ cd frontend && pnpm run test
 cd frontend && pnpm run build
 ```
 
-Also run the Wails production build and Android release build/signature checks.
+Also run the Wails production build.
 If a tool is unavailable, state the exact missing prerequisite and do not convert
 the check into a pass.
 

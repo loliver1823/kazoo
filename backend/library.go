@@ -1,7 +1,7 @@
 package backend
 
-// Local music library (MediaMonkey-style) + PC-companion model for the
-// Music-Player Android app. Scans folders into a SQLite catalog, modelling
+// Local music library (MediaMonkey-style). Scans folders into a SQLite
+// catalog, modelling
 // multiple artists per track WITH ROLES (primary/featuring/album_artist/
 // collaboration) to match the KMP shared/Models.Track contract — so songs can
 // appear on multiple artist pages ("Appears on", feat/collab). Pure-Go SQLite.

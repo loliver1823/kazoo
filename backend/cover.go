@@ -127,8 +127,7 @@ func (c *CoverClient) DownloadCoverToPath(coverURL, outputPath string, embedMaxQ
 	}
 	defer file.Close()
 
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
+	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
 		return fmt.Errorf("failed to write cover file: %v", err)
 	}
 
@@ -172,7 +171,7 @@ func ResizeImageForIcon(sourcePath string, iconSize int) (string, error) {
 	}
 	defer in.Close()
 
-	srcImage, _, err := image.Decode(in)
+	srcImage, _, err := SafeDecodeReader(in, MaxImageFileBytes)
 	if err != nil {
 		return "", fmt.Errorf("failed to decode source image: %w", err)
 	}
@@ -263,8 +262,7 @@ func (c *CoverClient) DownloadCover(req CoverDownloadRequest) (*CoverDownloadRes
 	}
 	defer file.Close()
 
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
+	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
 		return &CoverDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write cover file: %v", err),
@@ -345,8 +343,7 @@ func (c *CoverClient) DownloadHeader(req HeaderDownloadRequest) (*HeaderDownload
 	}
 	defer file.Close()
 
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
+	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
 		return &HeaderDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write header file: %v", err),
@@ -442,8 +439,7 @@ func (c *CoverClient) DownloadGalleryImage(req GalleryImageDownloadRequest) (*Ga
 	}
 	defer file.Close()
 
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
+	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
 		return &GalleryImageDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write gallery image file: %v", err),
@@ -538,8 +534,7 @@ func (c *CoverClient) DownloadAvatar(req AvatarDownloadRequest) (*AvatarDownload
 	}
 	defer file.Close()
 
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
+	if _, err = LimitedCopy(file, resp.Body, MaxImageDownloadBytes); err != nil {
 		return &AvatarDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write avatar file: %v", err),

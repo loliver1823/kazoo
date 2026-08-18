@@ -6,7 +6,7 @@ plays them, and can download whatever you're missing in FLAC from Tidal, Qobuz
 or Amazon Music, tagged and filed to match the rest of your collection.
 
 Built with Go, [Wails](https://wails.io) and React. Runs on Windows, macOS and
-Linux, with a beta Android build.
+Linux.
 
 ## Features
 
@@ -77,7 +77,6 @@ Grab the latest build from [Releases](../../releases):
 | macOS | `Kazoo.dmg` |
 | Linux x64 | `Kazoo.AppImage` |
 | Linux ARM64 | `Kazoo-ARM.AppImage` |
-| Android (beta) | `Kazoo.apk` (arm64, sideload) |
 
 Desktop builds check for updates at launch and can update themselves in place.
 There's also a "Check now" button in Settings.
@@ -114,20 +113,6 @@ browser on the machine:
 ```bash
 kazoo serve 127.0.0.1:8899
 ```
-
-### Android
-
-The backend is pure Go, so it cross-compiles to a native Android binary that a
-small WebView shell runs on-device:
-
-```powershell
-wails build                       # produces frontend/dist
-.\scripts\build-android.ps1       # cross-compiles the server + assembles the APK
-# -> android-app/app/build/outputs/apk/debug/app-debug.apk (arm64)
-```
-
-Requires JDK 17+, the Android SDK and Gradle 8.5+. Downloads go to the app's
-scoped storage (`Android/data/wtf.kazoo/files/Music`).
 
 ## File layout
 

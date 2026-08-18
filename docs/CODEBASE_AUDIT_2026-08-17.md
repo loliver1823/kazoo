@@ -32,7 +32,7 @@ The review covered:
 - Update, FFmpeg installation, cover, metadata, analysis, and conversion paths.
 - SQLite schema, scanning, watching, playlist snapshots, and deletion paths.
 - React/TypeScript settings, playback, preview, download, playlist, and queue UI.
-- Android wrapper lifecycle, build configuration, signing, and versioning.
+- Android wrapper lifecycle, build configuration, signing, and versioning (Android subsequently discontinued and removed).
 - CI workflows, dependency state, linting, builds, tests, and vulnerability scans.
 - Repository documentation and stated behavioral invariants.
 
@@ -53,7 +53,7 @@ unreviewed runtime behavior is defect-free.
 | `pnpm run lint` | Failed | 375 findings including generated bindings; `frontend/src` alone has 145 errors and one warning. |
 | `pnpm audit --prod` | Failed policy | Five advisories: three high, one moderate, and one low. |
 | `govulncheck ./...` | Failed policy | Eleven reachable vulnerabilities. |
-| Android release build | Not run | Release keystore/tooling was not available and CI currently builds a debug APK. |
+| Android release build | N/A | Android support discontinued and removed. |
 
 The worktree was clean before documentation was added.
 
@@ -148,36 +148,21 @@ Acceptance criteria:
 - A valid artifact is verified before an atomic replacement.
 - Tests cover all rejection paths and interrupted staging.
 
-### AUD-003: Android artifacts are not safely upgradeable
+### AUD-003: Android artifacts are not safely upgradeable — OUT OF SCOPE
 
-Evidence:
+Status: out of scope. Android support was discontinued and completely removed
+from the codebase, CI pipeline, and release artifacts. The `android-app/`
+directory, `android_run.go`, `scripts/build-android.ps1`, the `build-android`
+CI job, and all APK release references have been deleted. The original finding
+remains documented below for audit traceability but does not require
+remediation.
 
-- `.github/workflows/build.yml:449` runs `gradle :app:assembleDebug`.
-- `android-app/app/build.gradle.kts:14-15` fixes `versionCode` at `1` and reports
-  version `1.2.0` while the desktop application reports `1.2.12`.
-- The workflow edits `versionName` but does not derive a monotonic `versionCode`.
+Original evidence:
 
-Impact:
-
-- Hosted runners can generate different debug signing keys, preventing users
-  from installing a later APK over an earlier one.
-- A constant version code prevents dependable upgrade ordering.
-- Product versions disagree across platforms.
-
-Required remediation:
-
-1. Configure a stable, secret-backed release keystore.
-2. Build `assembleRelease`, never publish `app-debug.apk`.
-3. Derive a monotonic Android version code from the release version or CI build.
-4. Use one authoritative version source for desktop and Android.
-5. Verify the output signing certificate and upgrade compatibility in CI.
-
-Acceptance criteria:
-
-- The new release APK installs over the previous release without uninstalling
-  or losing application data.
-- The APK is release-signed with the expected certificate.
-- Version code increases and all displayed version names match.
+- `.github/workflows/build.yml` ran `gradle :app:assembleDebug`.
+- `android-app/app/build.gradle.kts` fixed `versionCode` at `1` and reported
+  version `1.2.0` while the desktop application reported `1.2.12`.
+- The workflow edited `versionName` but did not derive a monotonic `versionCode`.
 
 ### AUD-004: reachable dependency vulnerabilities
 
@@ -383,17 +368,17 @@ The server lacks read-header, read, write, and idle timeouts; request bodies are
 uncapped; WebSocket reads have no limit. Address these alongside AUD-001 and add
 slow-client and oversized-input tests.
 
-### AUD-022: Android server ownership is tied to one activity instance
+### AUD-022: Android server ownership is tied to one activity instance — OUT OF SCOPE
 
-After activity recreation, a new activity can observe the server as available
-without owning the `Process` object. Final destruction can leave the child
-orphaned. Move ownership to an application-scoped service, expose startup failure
-instead of loading a dead URL, and define explicit shutdown behavior.
+Status: out of scope. Android support was discontinued and the `android-app/`
+shell, `android_run.go`, and all Android build/release infrastructure have been
+removed. The original finding is retained for audit traceability.
 
-### AUD-023: Android external URL handling accepts arbitrary schemes
+### AUD-023: Android external URL handling accepts arbitrary schemes — OUT OF SCOPE
 
-Restrict external intents to explicitly allowed HTTP/HTTPS URLs and safely reject
-unknown or malformed schemes.
+Status: out of scope. Android support was discontinued and the `android-app/`
+shell containing `MainActivity.kt` has been removed. The original finding is
+retained for audit traceability.
 
 ### AUD-024: timeout wrappers do not cancel underlying work
 
@@ -443,8 +428,7 @@ platform-specific graceful close behavior that the UI represents accurately.
 
 The workflow runs `go test ./backend/...`, omitting root tests such as
 `source_order_test.go`. It does not enforce frontend lint, frontend unit tests,
-vet, vulnerability policy, persistence/migration tests, or Android upgrade
-verification.
+vet, vulnerability policy, or persistence/migration tests.
 
 Required baseline:
 
@@ -455,14 +439,12 @@ Required baseline:
 - frontend unit and component tests
 - production frontend and Wails builds
 - `govulncheck` and package-manager audit policy
-- Android release build, signature verification, and upgrade installation test
 
 ### AUD-032: build inputs are not reproducibly pinned
 
 The workflow installs Wails with `@latest`, while the Go module declares a
 specific Wails dependency. Pin the CLI to a compatible version. Pin GitHub Actions
-to reviewed commit SHAs, use a committed Gradle wrapper and checksum validation,
-and correct the pnpm configuration warning.
+to reviewed commit SHAs and correct the pnpm configuration warning.
 
 ### AUD-033: frontend quality gate is currently unusable
 
@@ -487,7 +469,7 @@ and should follow P0/P1 remediation.
 1. AUD-001: secure or temporarily disable serve mode.
 2. AUD-002: authenticate updater and FFmpeg artifacts.
 3. AUD-004: remove reachable dependency vulnerabilities.
-4. AUD-003: repair Android signing and versioning.
+4. ~~AUD-003: repair Android signing and versioning.~~ Out of scope (Android removed).
 5. AUD-007, AUD-008, AUD-009, AUD-014, AUD-015: repair persistence and data integrity.
 6. AUD-005, AUD-006, AUD-011, AUD-012, AUD-013: restore documented product invariants.
 7. AUD-010, AUD-016, AUD-017, AUD-018: repair runtime correctness and resource use.
@@ -510,9 +492,8 @@ A release candidate is not acceptable until:
   restart.
 - Repeated Previous, rapid previews, directory rename/delete, settings write
   failure, and legacy filename migration have deterministic tests.
-- Go tests, vet, race tests, frontend lint/tests/build, vulnerability scans, and
-  Android release verification pass in CI.
-- A real Android upgrade installs over the previous release.
-- Representative real-window desktop and Android smoke tests pass; a successful
-  build alone is not acceptance evidence.
+- Go tests, vet, race tests, frontend lint/tests/build, and vulnerability scans
+  pass in CI.
+- Representative real-window desktop smoke tests pass; a successful build alone
+  is not acceptance evidence.
 

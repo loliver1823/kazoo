@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
-	"image"
 	"image/jpeg"
 	"io"
 	"net/http"
@@ -81,10 +80,12 @@ func loadImageBytes(source string) ([]byte, error) {
 
 // toEmbeddable returns image bytes suitable for embedding (JPEG/PNG kept as-is;
 // anything else — e.g. webp — is decoded and re-encoded to JPEG) + a mime type.
+// All paths validate dimensions via SafeDecodeConfig/SafeDecode to prevent
+// decompression bombs (AUD-004/AUD-019).
 func toEmbeddable(data []byte) ([]byte, string, error) {
-	_, format, err := image.DecodeConfig(bytes.NewReader(data))
+	_, format, err := SafeDecodeConfig(data)
 	if err != nil {
-		return nil, "", fmt.Errorf("not a readable image: %w", err)
+		return nil, "", err
 	}
 	switch format {
 	case "jpeg":
@@ -92,7 +93,7 @@ func toEmbeddable(data []byte) ([]byte, string, error) {
 	case "png":
 		return data, "image/png", nil
 	default:
-		img, _, err := image.Decode(bytes.NewReader(data))
+		img, _, err := SafeDecode(data)
 		if err != nil {
 			return nil, "", err
 		}
@@ -105,16 +106,17 @@ func toEmbeddable(data []byte) ([]byte, string, error) {
 }
 
 // GetImageInfo loads an image (path or URL) and returns its resolution, format,
-// and a data URL for preview.
+// and a data URL for preview. Dimensions are validated to reject oversized
+// or decompression-bomb images (AUD-004/AUD-019).
 func GetImageInfo(source string) (ImageInfo, error) {
 	var info ImageInfo
 	data, err := loadImageBytes(source)
 	if err != nil {
 		return info, err
 	}
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	cfg, format, err := SafeDecodeConfig(data)
 	if err != nil {
-		return info, fmt.Errorf("not a readable image: %w", err)
+		return info, err
 	}
 	mime := "image/" + format
 	info = ImageInfo{

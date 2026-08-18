@@ -167,7 +167,7 @@ func SanitizePersistedConfigSettings() error {
 }
 
 func GetDefaultMusicPath() string {
-	// The Android shell points this at app-scoped external storage.
+	// Environment override for the default music directory.
 	if p := strings.TrimSpace(os.Getenv("KAZOO_DEFAULT_MUSIC_DIR")); p != "" {
 		return p
 	}
