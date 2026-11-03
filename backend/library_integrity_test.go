@@ -226,6 +226,44 @@ func TestRemoveLibraryFolderWildcardAndSiblingPaths(t *testing.T) {
 	assertForeignKeysConsistent(t)
 }
 
+// Nested registrations (normally pruned, but possible in old databases):
+// removing the inner root touches only its tracks; removing the outer root
+// takes the inner registration with it instead of leaving an empty root.
+func TestRemoveLibraryFolderNestedRoots(t *testing.T) {
+	openTestLibrary(t)
+	base := t.TempDir()
+	outer := filepath.Join(base, "Music")
+	inner := filepath.Join(outer, "Downloads")
+	sibling := filepath.Join(base, "Music Downloads")
+	for _, root := range []string{outer, inner} {
+		mustExec(t, libDB, "INSERT INTO library_folders(path, added_at) VALUES(?, 0)", root)
+	}
+	pl := newPlaylist(t)
+	outerTrack := insertTrackRow(t, filepath.Join(outer, "a.flac"), pl)
+	innerTrack := insertTrackRow(t, filepath.Join(inner, "b.flac"), pl)
+	siblingTrack := insertTrackRow(t, filepath.Join(sibling, "c.flac"), pl)
+
+	if n, err := RemoveLibraryFolder(inner); err != nil || n != 1 {
+		t.Fatalf("RemoveLibraryFolder(inner) = %d, %v; want 1", n, err)
+	}
+	assertNoDependents(t, innerTrack)
+	assertAllDependents(t, outerTrack)
+	assertAllDependents(t, siblingTrack)
+
+	innerTrack = insertTrackRow(t, filepath.Join(inner, "b2.flac"), pl)
+	mustExec(t, libDB, "INSERT INTO library_folders(path, added_at) VALUES(?, 0)", inner)
+	if n, err := RemoveLibraryFolder(outer); err != nil || n != 2 {
+		t.Fatalf("RemoveLibraryFolder(outer) = %d, %v; want 2", n, err)
+	}
+	assertNoDependents(t, outerTrack)
+	assertNoDependents(t, innerTrack)
+	assertAllDependents(t, siblingTrack)
+	if c := mustCount(t, libDB, "SELECT COUNT(*) FROM library_folders"); c != 0 {
+		t.Errorf("library_folders still has %d rows (the nested registration lingered)", c)
+	}
+	assertForeignKeysConsistent(t)
+}
+
 func TestRemoveLibraryFolderRejectsUnregisteredPath(t *testing.T) {
 	openTestLibrary(t)
 	base := t.TempDir()

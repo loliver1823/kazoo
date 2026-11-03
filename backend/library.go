@@ -2326,13 +2326,20 @@ func RemoveLibraryFolder(path string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// The folder itself, plus any redundant registration nested inside it
+	// (its tracks are removed with the folder's, so it must not linger as
+	// an empty root).
 	var registered []string
+	found := false
 	for _, f := range folders {
 		if samePath(f, path) {
+			found = true
+		}
+		if pathWithin(path, f) {
 			registered = append(registered, f)
 		}
 	}
-	if len(registered) == 0 {
+	if !found {
 		return 0, fmt.Errorf("not a library folder: %s", path)
 	}
 	tx, err := libDB.Begin()
