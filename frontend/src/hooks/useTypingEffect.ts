@@ -3,11 +3,21 @@ export function useTypingEffect(texts: string[], typingSpeed: number = 50, delet
     const [displayedText, setDisplayedText] = useState('');
     const [isDeleting, setIsDeleting] = useState(false);
     const [textIndex, setTextIndex] = useState(0);
-    useEffect(() => {
+    // A new text list restarts the animation (reset during render). Keyed by
+    // content so a caller passing a fresh but equal array cannot loop.
+    const textsKey = JSON.stringify(texts);
+    const [shownKey, setShownKey] = useState(textsKey);
+    if (shownKey !== textsKey) {
+        setShownKey(textsKey);
         setDisplayedText("");
         setIsDeleting(false);
         setTextIndex(0);
-    }, [texts]);
+    }
+    // Fully deleted: move on to typing the next text (during render).
+    if (isDeleting && displayedText === '' && shownKey === textsKey) {
+        setIsDeleting(false);
+        setTextIndex((prev) => (prev + 1) % texts.length);
+    }
     useEffect(() => {
         const currentText = texts[textIndex % texts.length];
         let timer: ReturnType<typeof setTimeout>;
@@ -24,10 +34,6 @@ export function useTypingEffect(texts: string[], typingSpeed: number = 50, delet
         if (!isDeleting && displayedText === currentText) {
             clearTimeout(timer);
             timer = setTimeout(() => setIsDeleting(true), pauseDuration);
-        }
-        else if (isDeleting && displayedText === '') {
-            setIsDeleting(false);
-            setTextIndex((prev) => (prev + 1) % texts.length);
         }
         return () => clearTimeout(timer);
     }, [displayedText, isDeleting, textIndex, texts, typingSpeed, deletingSpeed, pauseDuration]);

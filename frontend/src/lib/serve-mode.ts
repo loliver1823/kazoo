@@ -86,11 +86,15 @@ export function useServeCapabilities(): ServeCapabilities {
 
 export function isServeMode(): boolean {
     try {
-        return (window as any).__kazoo_serve_mode === true;
+        return window.__kazoo_serve_mode === true;
     } catch {
         return false;
     }
 }
+
+// The serve-mode shim adds GetServeCapabilities to window.go.main.App. It is
+// not a bound App method, so there is no generated wailsjs binding for it.
+type ServeShimWindow = { go: { main: { App: { GetServeCapabilities: () => Promise<unknown> } } } };
 
 /**
  * Provider component that owns the capability fetch lifecycle.
@@ -109,7 +113,7 @@ export function ServeCapabilitiesProvider({ children }: { children: ReactNode })
         if (!isServeMode()) return;
         (async () => {
             try {
-                const caps = await (window as any)["go"]["main"]["App"]["GetServeCapabilities"]();
+                const caps = await (window as unknown as ServeShimWindow).go.main.App.GetServeCapabilities();
                 setServeCaps(parseCapabilities(caps));
             } catch {
                 // Fetch failed — stay locked down (fail-closed).

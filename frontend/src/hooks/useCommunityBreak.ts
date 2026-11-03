@@ -15,6 +15,16 @@ export interface BreakInfo {
     known: boolean;
 }
 
+// The Go CommunityBreakStatus (app.go). Its generated model is missing from
+// wailsjs/go/models.ts, so the binding's value type is unchecked.
+interface CommunityBreakStatus {
+    enabled?: boolean;
+    is_break?: boolean;
+    remaining_minutes?: number;
+    available?: boolean;
+    error?: string;
+}
+
 const POLL_MS = 120_000;
 /** Below this, an imminent break is worth warning about before a big queue. */
 export const BREAK_SOON_MINUTES = 20;
@@ -27,20 +37,20 @@ export function useCommunityBreak(): BreakInfo {
         let cancelled = false;
         const poll = async () => {
             try {
-                const statuses = await GetCommunityBreakStatuses();
-                const entries = Object.values(statuses || {}).filter((s: any) => s?.available && s?.enabled);
+                const statuses: Record<string, CommunityBreakStatus | null | undefined> | null = await GetCommunityBreakStatuses();
+                const entries = Object.values(statuses || {}).filter((s): s is CommunityBreakStatus => !!(s?.available && s?.enabled));
                 if (cancelled || entries.length === 0) {
                     if (!cancelled) setInfo({ onBreak: false, minutes: 0, known: false });
                     return;
                 }
                 // The sources share one schedule, but if they ever diverge,
                 // report the state that actually blocks downloading.
-                const active = entries.filter((s: any) => s.is_break);
+                const active = entries.filter((s) => s.is_break);
                 if (active.length > 0) {
-                    const worst = Math.max(...active.map((s: any) => s.remaining_minutes || 0));
+                    const worst = Math.max(...active.map((s) => s.remaining_minutes || 0));
                     setInfo({ onBreak: true, minutes: worst, known: true });
                 } else {
-                    const soonest = Math.min(...entries.map((s: any) => s.remaining_minutes || 0));
+                    const soonest = Math.min(...entries.map((s) => s.remaining_minutes || 0));
                     setInfo({ onBreak: false, minutes: soonest, known: true });
                 }
             } catch {
