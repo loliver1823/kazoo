@@ -1050,25 +1050,30 @@ type DownloadRequest struct {
 	ServiceURL           string `json:"service_url,omitempty"`
 	Duration             int    `json:"duration,omitempty"`
 	ItemID               string `json:"item_id,omitempty"`
-	SpotifyTrackNumber   int    `json:"spotify_track_number,omitempty"`
-	SpotifyDiscNumber    int    `json:"spotify_disc_number,omitempty"`
-	SpotifyTotalTracks   int    `json:"spotify_total_tracks,omitempty"`
-	SpotifyTotalDiscs    int    `json:"spotify_total_discs,omitempty"`
-	ISRC                 string `json:"isrc,omitempty"`
-	Copyright            string `json:"copyright,omitempty"`
-	Publisher            string `json:"publisher,omitempty"`
-	Composer             string `json:"composer,omitempty"`
-	PlaylistName         string `json:"playlist_name,omitempty"`
-	PlaylistOwner        string `json:"playlist_owner,omitempty"`
-	AllowFallback        bool   `json:"allow_fallback"`
-	UseFirstArtistOnly   bool   `json:"use_first_artist_only,omitempty"`
-	UseSingleGenre       bool   `json:"use_single_genre,omitempty"`
-	EmbedGenre           bool   `json:"embed_genre,omitempty"`
-	Separator            string `json:"separator,omitempty"`
-	SaveCover            bool   `json:"save_cover,omitempty"`
-	Artists              string `json:"artists,omitempty"`
-	Category             string `json:"category,omitempty"`
-	UPC                  string `json:"upc,omitempty"`
+	// QueueAttempt marks one attempt of the queue runner's source walk. A
+	// failed attempt is returned, not recorded: the runner tries the next
+	// source and sets the final status itself, so an item never shows
+	// "failed" while another source is still being tried.
+	QueueAttempt       bool   `json:"-"`
+	SpotifyTrackNumber int    `json:"spotify_track_number,omitempty"`
+	SpotifyDiscNumber  int    `json:"spotify_disc_number,omitempty"`
+	SpotifyTotalTracks int    `json:"spotify_total_tracks,omitempty"`
+	SpotifyTotalDiscs  int    `json:"spotify_total_discs,omitempty"`
+	ISRC               string `json:"isrc,omitempty"`
+	Copyright          string `json:"copyright,omitempty"`
+	Publisher          string `json:"publisher,omitempty"`
+	Composer           string `json:"composer,omitempty"`
+	PlaylistName       string `json:"playlist_name,omitempty"`
+	PlaylistOwner      string `json:"playlist_owner,omitempty"`
+	AllowFallback      bool   `json:"allow_fallback"`
+	UseFirstArtistOnly bool   `json:"use_first_artist_only,omitempty"`
+	UseSingleGenre     bool   `json:"use_single_genre,omitempty"`
+	EmbedGenre         bool   `json:"embed_genre,omitempty"`
+	Separator          string `json:"separator,omitempty"`
+	SaveCover          bool   `json:"save_cover,omitempty"`
+	Artists            string `json:"artists,omitempty"`
+	Category           string `json:"category,omitempty"`
+	UPC                string `json:"upc,omitempty"`
 }
 
 type DownloadResponse struct {
@@ -1462,7 +1467,9 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 			return cancelled()
 		}
 
-		backend.FailDownloadItem(itemID, fmt.Sprintf("Download failed: %v", err))
+		if !req.QueueAttempt {
+			backend.FailDownloadItem(itemID, fmt.Sprintf("Download failed: %v", err))
+		}
 
 		if filename != "" && !strings.HasPrefix(filename, "EXISTS:") {
 
@@ -1507,7 +1514,9 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		if validationErr != nil {
 			cleanupInvalidDownloadArtifacts(filename)
 			errorMessage := validationErr.Error()
-			backend.FailDownloadItem(itemID, errorMessage)
+			if !req.QueueAttempt {
+				backend.FailDownloadItem(itemID, errorMessage)
+			}
 			return DownloadResponse{
 				Success: false,
 				Error:   errorMessage,

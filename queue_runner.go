@@ -632,6 +632,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		req := baseReq
 		req.Service = svc
 		req.ServiceURL = serviceURL
+		req.QueueAttempt = true // the runner sets the final status
 		resp, err := a.DownloadTrack(req)
 		if err != nil && resp.Error == "" {
 			resp.Error = err.Error()
@@ -745,7 +746,8 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	order := buildSourceOrder(preferred, rs.autoOrder)
 
 	lastErr := ""
-	badgeErr := "" // why the badge's source could not deliver (AUD-006)
+	badgeErr := ""        // why the badge's source could not deliver (AUD-006)
+	var attempts []string // "source: reason" for each failed source, in order
 	tried := 0
 	var lastResp DownloadResponse
 	for _, svc := range order {
@@ -793,6 +795,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		if strings.EqualFold(svc, preferred) {
 			badgeErr = firstLine(lastErr)
 		}
+		attempts = append(attempts, svc+": "+firstLine(lastErr))
 		if isCooldownError(lastErr) {
 			// Park it and let the runner loop wait the break out.
 			ensureCooldownClock(lastErr)
@@ -803,6 +806,11 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	if tried == 0 {
 		lastResp = DownloadResponse{Success: false}
 		lastErr = "No matching sources found"
+	}
+	if len(attempts) > 1 {
+		// Every source's reason, not just the last one: "tidal: preview
+		// download" says more than the final "amazon: 404" alone.
+		lastErr = strings.Join(attempts, " · ")
 	}
 	finish(lastResp, lastErr, tried)
 }

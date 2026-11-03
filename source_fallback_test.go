@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -68,4 +69,39 @@ func TestRunnerRecordsPinnedSourceDelivery(t *testing.T) {
 		}
 	}
 	t.Fatal("item missing from queue")
+}
+
+// A failed attempt inside the runner's source walk must not paint the item
+// "failed" while other sources are still to be tried; a standalone
+// DownloadTrack call still records its own failure.
+func TestQueueAttemptFailureLeavesStatusToTheRunner(t *testing.T) {
+	a, music := downloadHarness(t, map[string]any{})
+	a.sourceDownloader = func(_ context.Context, _ *DownloadRequest, _, _ string, _ <-chan string) (string, string, string, error) {
+		return "", "", "", errors.New("qobuz community API returned status 404")
+	}
+	status := func(id string) string {
+		for _, it := range backend.GetDownloadQueue().Queue {
+			if it.ID == id {
+				return string(it.Status)
+			}
+		}
+		return ""
+	}
+
+	backend.AddToQueueEx(backend.DownloadItem{ID: "walk", TrackName: "Song", ArtistName: "Artist", Service: "qobuz", ISRC: "QZTEST000001"})
+	resp, _ := a.DownloadTrack(DownloadRequest{Service: "qobuz", ItemID: "walk", TrackName: "Song", ArtistName: "Artist",
+		ISRC: "QZTEST000001", OutputDir: music, FilenameFormat: "{title}", QueueAttempt: true})
+	if resp.Success {
+		t.Fatal("stand-in failure reported success")
+	}
+	if s := status("walk"); s == string(backend.StatusFailed) {
+		t.Fatalf("queue attempt marked the item failed mid-walk")
+	}
+
+	backend.AddToQueueEx(backend.DownloadItem{ID: "solo", TrackName: "Song", ArtistName: "Artist", Service: "qobuz", ISRC: "QZTEST000002"})
+	_, _ = a.DownloadTrack(DownloadRequest{Service: "qobuz", ItemID: "solo", TrackName: "Song", ArtistName: "Artist",
+		ISRC: "QZTEST000002", OutputDir: music, FilenameFormat: "{title}"})
+	if s := status("solo"); s != string(backend.StatusFailed) {
+		t.Fatalf("standalone failure recorded as %q, want failed", s)
+	}
 }
