@@ -202,7 +202,6 @@ func TestStatusLinesDoNotLeakSecret(t *testing.T) {
 func TestOriginFromDifferentPortRejected(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	// The server's bound authority is 127.0.0.1:8899. An origin from a
@@ -226,7 +225,6 @@ func TestOriginFromDifferentPortRejected(t *testing.T) {
 func TestOriginWithHTTPSRejected(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	req, _ := http.NewRequest("POST", ts.URL+"/api/GetAppVersion", strings.NewReader("[]"))
@@ -247,7 +245,6 @@ func TestOriginWithHTTPSRejected(t *testing.T) {
 
 func TestOriginExactMatchAccepted(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -274,7 +271,6 @@ func TestOriginExactMatchAccepted(t *testing.T) {
 func TestUnauthenticatedRequestReturns401(t *testing.T) {
 	_, ts := productionServer(t)
 
-
 	resp, _ := http.Get(ts.URL + "/")
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
@@ -284,7 +280,6 @@ func TestUnauthenticatedRequestReturns401(t *testing.T) {
 
 func TestBootstrapSetsCookieAndRedirects(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	// Don't follow redirects — we want to inspect the 303.
 	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -315,7 +310,6 @@ func TestBootstrapSetsCookieAndRedirects(t *testing.T) {
 func TestBootstrapIsOneTimeOnly(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 
@@ -333,7 +327,6 @@ func TestBootstrapIsOneTimeOnly(t *testing.T) {
 
 func TestWrongSecretRejected(t *testing.T) {
 	_, ts := productionServer(t)
-
 
 	resp, _ := http.Get(ts.URL + "/auth?secret=wrong")
 	resp.Body.Close()
@@ -357,7 +350,6 @@ func TestShimJSContainsNoSecrets(t *testing.T) {
 
 func TestWebSocketCrossOriginRejected(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 	_ = client
@@ -388,7 +380,6 @@ func TestWebSocketCrossOriginRejected(t *testing.T) {
 func TestMediaRoutesRequireCookie(t *testing.T) {
 	_, ts := productionServer(t)
 
-
 	for _, path := range []string{"/media/1", "/cover?path=foo", "/artistart?name=foo"} {
 		resp, _ := http.Get(ts.URL + path)
 		resp.Body.Close()
@@ -404,7 +395,6 @@ func TestMediaRoutesRequireCookie(t *testing.T) {
 
 func TestBlocklistedMethodsReturn404(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -438,7 +428,6 @@ func TestBlocklistedMethodsReturn404(t *testing.T) {
 func TestDisabledFeaturesReturnError(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	disabled := []string{"CheckForUpdate", "ApplyUpdate", "DownloadFFmpeg"}
@@ -462,7 +451,6 @@ func TestDisabledFeaturesReturnError(t *testing.T) {
 func TestWrongArityReturns400(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	// GetStreamingURLs expects 2 args.
@@ -475,7 +463,6 @@ func TestWrongArityReturns400(t *testing.T) {
 
 func TestExtraArgsReturn400(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -493,7 +480,6 @@ func TestExtraArgsReturn400(t *testing.T) {
 func TestClearHistoryRejectsExtraArgs(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	for _, method := range []string{"ClearDownloadHistory", "ClearFetchHistory"} {
@@ -508,7 +494,6 @@ func TestClearHistoryRejectsExtraArgs(t *testing.T) {
 func TestSelectFolderRejectsExtraArgs(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	for _, method := range []string{"SelectFolder", "SelectFile"} {
@@ -522,7 +507,6 @@ func TestSelectFolderRejectsExtraArgs(t *testing.T) {
 
 func TestContentTypeParsedStrictly(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -547,7 +531,6 @@ func TestContentTypeParsedStrictly(t *testing.T) {
 func TestGetMethodReturns405(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	resp, _ := client.Get(ts.URL + "/api/GetAppVersion")
@@ -559,7 +542,6 @@ func TestGetMethodReturns405(t *testing.T) {
 
 func TestUnknownFieldsRejected(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -609,7 +591,6 @@ func TestPanicDoesNotCrashServer(t *testing.T) {
 func TestAllowlistedMethodWorks(t *testing.T) {
 	result, ts := productionServer(t)
 
-
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	resp, err := client.Post(ts.URL+"/api/GetAppVersion", "application/json", strings.NewReader("[]"))
@@ -628,7 +609,6 @@ func TestAllowlistedMethodWorks(t *testing.T) {
 
 func TestOversizedBodyRejected(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
@@ -725,7 +705,6 @@ func TestIsLoopbackHost(t *testing.T) {
 
 func TestServeCapabilitiesEndpointExists(t *testing.T) {
 	result, ts := productionServer(t)
-
 
 	client := bootstrap(t, ts, result.LaunchSecret)
 
