@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kazoo/backend"
@@ -58,29 +59,162 @@ func generateSecret() string {
 // ---------------------------------------------------------------------------
 // Event hub (WebSocket broadcast to all connected frontends)
 // ---------------------------------------------------------------------------
+//
+// AUD-020: one slow or stalled browser must never delay delivery to the other
+// clients or block the goroutine that emits the event (download workers, the
+// library watcher, ...). Each connection owns a bounded outbound queue and a
+// single writer goroutine — the only goroutine that writes data frames to
+// that connection — which applies a write deadline to every frame.
+// Broadcasting snapshots the client set under the hub mutex, releases it,
+// and then enqueues without blocking. A client whose queue is full is a slow
+// consumer and is disconnected; the browser shim reconnects automatically.
 
-type eventHub struct {
-	mu    sync.Mutex
-	conns map[*websocket.Conn]bool
+const (
+	// wsSendQueueSize is how many frames may wait for one client before it
+	// is treated as a slow consumer and disconnected.
+	wsSendQueueSize = 256
+	// wsWriteWait bounds every individual frame write.
+	wsWriteWait = 5 * time.Second
+)
+
+// hubLimits holds the event hub's tunables. Production uses
+// defaultHubLimits; tests shrink them to exercise slow-client paths quickly.
+type hubLimits struct {
+	sendQueue int
+	writeWait time.Duration
 }
 
-var serveHub *eventHub
+func defaultHubLimits() hubLimits {
+	return hubLimits{
+		sendQueue: wsSendQueueSize,
+		writeWait: wsWriteWait,
+	}
+}
+
+type eventHub struct {
+	limits hubLimits
+
+	mu      sync.Mutex
+	clients map[*wsClient]struct{}
+}
+
+// wsClient is one connected event socket.
+type wsClient struct {
+	hub  *eventHub
+	conn *websocket.Conn
+	send chan []byte   // bounded outbound queue, drained only by writeLoop
+	done chan struct{} // closed exactly once, by close()
+	once sync.Once
+}
+
+func newEventHub(limits hubLimits) *eventHub {
+	return &eventHub{limits: limits, clients: map[*wsClient]struct{}{}}
+}
+
+// serveHub is the hub of the most recently built serve handler. It is read
+// by App.emit from arbitrary goroutines, so it is an atomic pointer.
+var serveHub atomic.Pointer[eventHub]
 
 func serveBroadcast(name string, data ...interface{}) {
-	if serveHub == nil {
+	hub := serveHub.Load()
+	if hub == nil {
 		return
 	}
 	payload, err := json.Marshal(map[string]interface{}{"name": name, "data": data})
 	if err != nil {
 		return
 	}
-	serveHub.mu.Lock()
-	defer serveHub.mu.Unlock()
-	for c := range serveHub.conns {
-		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if err := c.WriteMessage(websocket.TextMessage, payload); err != nil {
-			c.Close()
-			delete(serveHub.conns, c)
+	hub.broadcast(payload)
+}
+
+// broadcast enqueues payload for every client without blocking. The hub
+// mutex is held only while copying the client set, never during I/O.
+func (h *eventHub) broadcast(payload []byte) {
+	h.mu.Lock()
+	snapshot := make([]*wsClient, 0, len(h.clients))
+	for c := range h.clients {
+		snapshot = append(snapshot, c)
+	}
+	h.mu.Unlock()
+
+	for _, c := range snapshot {
+		select {
+		case c.send <- payload:
+		case <-c.done:
+			// Already disconnecting; nothing to deliver.
+		default:
+			backend.Dbgf("serve: disconnecting slow event client (queue of %d full)\n", cap(c.send))
+			c.close()
+		}
+	}
+}
+
+// register adds an upgraded connection to the hub and starts its writer and
+// reader goroutines.
+func (h *eventHub) register(conn *websocket.Conn) *wsClient {
+	c := &wsClient{
+		hub:  h,
+		conn: conn,
+		send: make(chan []byte, h.limits.sendQueue),
+		done: make(chan struct{}),
+	}
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	h.mu.Unlock()
+	go c.writeLoop()
+	go c.readLoop()
+	return c
+}
+
+func (h *eventHub) remove(c *wsClient) {
+	h.mu.Lock()
+	delete(h.clients, c)
+	h.mu.Unlock()
+}
+
+// clientCount reports the number of registered event sockets.
+func (h *eventHub) clientCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.clients)
+}
+
+// close disconnects the client. Safe to call from any goroutine, any number
+// of times. Closing the connection unblocks a writer stuck in a write and
+// the reader stuck in a read.
+func (c *wsClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		c.conn.Close()
+		c.hub.remove(c)
+	})
+}
+
+// writeLoop is the only goroutine that writes data frames to the
+// connection, so writes are serialized per connection without a shared lock.
+func (c *wsClient) writeLoop() {
+	defer c.close()
+	for {
+		select {
+		case msg := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(c.hub.limits.writeWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// readLoop discards inbound frames (the shim sends none) and detects
+// disconnects.
+func (c *wsClient) readLoop() {
+	defer c.close()
+	c.conn.SetReadLimit(4096)
+	for {
+		if _, _, err := c.conn.ReadMessage(); err != nil {
+			return
 		}
 	}
 }
@@ -1748,7 +1882,7 @@ func (a *App) serveAPI(allowlist map[string]apiHandler, cfg serveConfig) http.Ha
 // WebSocket events handler
 // ---------------------------------------------------------------------------
 
-func (a *App) serveEvents(cfg serveConfig) http.HandlerFunc {
+func (a *App) serveEvents(cfg serveConfig, hub *eventHub) http.HandlerFunc {
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
 			return validateOrigin(r, cfg.boundAuthority)
@@ -1760,21 +1894,7 @@ func (a *App) serveEvents(cfg serveConfig) http.HandlerFunc {
 		if err != nil {
 			return
 		}
-		conn.SetReadLimit(4096)
-		serveHub.mu.Lock()
-		serveHub.conns[conn] = true
-		serveHub.mu.Unlock()
-		go func() {
-			for {
-				if _, _, err := conn.ReadMessage(); err != nil {
-					serveHub.mu.Lock()
-					delete(serveHub.conns, conn)
-					serveHub.mu.Unlock()
-					conn.Close()
-					return
-				}
-			}
-		}()
+		hub.register(conn)
 	}
 }
 
@@ -1788,15 +1908,24 @@ type serveResult struct {
 	Handler      http.Handler
 	LaunchSecret string
 	Authority    string
+	hub          *eventHub
 }
 
 // buildServeHandler constructs the complete serve-mode HTTP handler with all
 // authentication, routing, and security middleware. Both StartServe and
 // integration tests use this — there is no test-only reimplementation.
 func (a *App) buildServeHandler(authority string) (*serveResult, error) {
+	return a.buildServeHandlerWithLimits(authority, defaultHubLimits())
+}
+
+// buildServeHandlerWithLimits is buildServeHandler with explicit event-hub
+// limits. Production always passes defaultHubLimits(); tests shrink the
+// limits so slow-client behavior can be exercised in milliseconds.
+func (a *App) buildServeHandlerWithLimits(authority string, limits hubLimits) (*serveResult, error) {
 	sessionToken := generateSecret()
 	launchSecret := generateSecret()
-	serveHub = &eventHub{conns: map[*websocket.Conn]bool{}}
+	hub := newEventHub(limits)
+	serveHub.Store(hub)
 
 	// Capture the current library folders, download path, and default music
 	// path as the immutable set of trusted roots for serve mode. Each handler
@@ -1825,7 +1954,7 @@ func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 	// Inner mux: all routes behind authentication.
 	inner := http.NewServeMux()
 	inner.HandleFunc("/api/", a.serveAPI(allowlist, cfg))
-	inner.HandleFunc("/events", a.serveEvents(cfg))
+	inner.HandleFunc("/events", a.serveEvents(cfg, hub))
 	inner.HandleFunc("/wails-shim.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1904,6 +2033,7 @@ func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 		Handler:      outer,
 		LaunchSecret: launchSecret,
 		Authority:    authority,
+		hub:          hub,
 	}, nil
 }
 
