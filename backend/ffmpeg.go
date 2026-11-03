@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ulikunitz/xz"
@@ -779,6 +778,11 @@ type ConvertAudioResult struct {
 }
 
 func ConvertAudio(req ConvertAudioRequest) ([]ConvertAudioResult, error) {
+	// AUD-027: validate every field before touching the filesystem or ffmpeg.
+	if err := validateConvertRequest(req); err != nil {
+		return nil, err
+	}
+
 	ffmpegPath, err := GetFFmpegPath()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ffmpeg path: %w", err)
@@ -793,191 +797,170 @@ func ConvertAudio(req ConvertAudioRequest) ([]ConvertAudioResult, error) {
 		return nil, fmt.Errorf("ffmpeg is not installed")
 	}
 
-	results := make([]ConvertAudioResult, len(req.InputFiles))
-	var wg sync.WaitGroup
-	var mu sync.Mutex
+	plan := planAudioBatch(req.InputFiles, convertInputExts, func(clean string) (string, error) {
+		return convertOutputPath(clean, req.OutputFormat)
+	})
 
-	for i, inputFile := range req.InputFiles {
-		wg.Add(1)
-		go func(idx int, inputFile string) {
-			defer wg.Done()
+	results := make([]ConvertAudioResult, len(plan))
+	runBounded(len(plan), audioBatchWorkers(len(plan)), func(i int) {
+		results[i] = convertOne(ffmpegPath, req, req.InputFiles[i], plan[i])
+	})
+	return results, nil
+}
 
-			result := ConvertAudioResult{
-				InputFile: inputFile,
-			}
+// convertOutputPath is where a validated input's converted copy goes: a
+// subfolder named after the (validated) output format inside the input's
+// own directory.
+func convertOutputPath(cleanInput, outputFormat string) (string, error) {
+	inputExt := strings.ToLower(filepath.Ext(cleanInput))
+	outputExt := "." + strings.ToLower(outputFormat)
+	if inputExt == outputExt {
+		return "", fmt.Errorf("Input and output formats are the same")
+	}
+	baseName := strings.TrimSuffix(filepath.Base(cleanInput), inputExt)
+	outputDir := filepath.Join(filepath.Dir(cleanInput), strings.ToUpper(outputFormat))
+	return norm.NFC.String(filepath.Join(outputDir, baseName+outputExt)), nil
+}
 
-			inputExt := strings.ToLower(filepath.Ext(inputFile))
-			baseName := strings.TrimSuffix(filepath.Base(inputFile), inputExt)
-			inputDir := filepath.Dir(inputFile)
+// convertOne runs ffmpeg for one validated batch item.
+func convertOne(ffmpegPath string, req ConvertAudioRequest, original string, item audioBatchItem) ConvertAudioResult {
+	result := ConvertAudioResult{InputFile: original}
+	if item.err != nil {
+		result.Error = item.err.Error()
+		return result
+	}
+	inputFile, outputFile := item.input, item.output
 
-			outputFormatUpper := strings.ToUpper(req.OutputFormat)
-			outputDir := filepath.Join(inputDir, outputFormatUpper)
+	if err := os.MkdirAll(filepath.Dir(outputFile), 0755); err != nil {
+		result.Error = fmt.Sprintf("failed to create output directory: %v", err)
+		return result
+	}
+	result.OutputFile = outputFile
 
-			if err := os.MkdirAll(outputDir, 0755); err != nil {
-				result.Error = fmt.Sprintf("failed to create output directory: %v", err)
-				result.Success = false
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			outputExt := "." + strings.ToLower(req.OutputFormat)
-			outputFile := filepath.Join(outputDir, baseName+outputExt)
-			outputFile = norm.NFC.String(outputFile)
-
-			if inputExt == outputExt {
-				result.Error = "Input and output formats are the same"
-				result.Success = false
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			result.OutputFile = outputFile
-
-			var coverArtPath string
-			var lyrics string
-			var inputMetadata Metadata
-
-			inputMetadata, err = ExtractFullMetadataFromFile(inputFile)
-			if err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to extract metadata from %s: %v\n", inputFile, err)
-			}
-
-			inputFile = norm.NFC.String(inputFile)
-			coverArtPath, err = ExtractCoverArt(inputFile)
-			if err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to extract cover art from %s: %v\n", inputFile, err)
-			}
-			lyrics, err = ExtractLyrics(inputFile)
-			if err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to extract lyrics from %s: %v\n", inputFile, err)
-			} else if lyrics != "" {
-				Dbgf("[FFmpeg] Lyrics extracted from %s: %d characters\n", inputFile, len(lyrics))
-			} else {
-				Dbgf("[FFmpeg] No lyrics found in %s\n", inputFile)
-			}
-
-			inputMetadata.Lyrics = lyrics
-
-			args := []string{
-				"-i", inputFile,
-				"-y",
-			}
-
-			switch req.OutputFormat {
-			case "mp3":
-				args = append(args,
-					"-codec:a", "libmp3lame",
-					"-b:a", req.Bitrate,
-					"-map", "0:a",
-					"-id3v2_version", "3",
-				)
-			case "m4a":
-
-				codec := req.Codec
-				if codec == "" {
-					codec = "aac"
-				}
-
-				if codec == "alac" {
-
-					args = append(args,
-						"-codec:a", "alac",
-						"-map", "0:a",
-					)
-				} else {
-
-					args = append(args,
-						"-codec:a", "aac",
-						"-b:a", req.Bitrate,
-						"-map", "0:a",
-					)
-				}
-			case "wav", "aiff":
-				sampleFmt, rawBits := pcmSampleFormatForInput(inputFile)
-				pcmCodec := "pcm_s16le"
-				if req.OutputFormat == "aiff" {
-					pcmCodec = "pcm_s16be"
-				}
-				if sampleFmt == "s32" {
-					if req.OutputFormat == "aiff" {
-						pcmCodec = "pcm_s24be"
-					} else {
-						pcmCodec = "pcm_s24le"
-					}
-				}
-				args = append(args,
-					"-codec:a", pcmCodec,
-					"-map", "0:a",
-				)
-				if rawBits > 0 {
-					args = append(args, "-bits_per_raw_sample", strconv.Itoa(rawBits))
-				}
-			case "opus":
-				bitrate := req.Bitrate
-				if bitrate == "" {
-					bitrate = "192k"
-				}
-				args = append(args,
-					"-codec:a", "libopus",
-					"-b:a", bitrate,
-					"-map", "0:a",
-				)
-			}
-
-			args = append(args, outputFile)
-
-			Dbgf("[FFmpeg] Converting: %s -> %s\n", inputFile, outputFile)
-
-			cmd := exec.Command(ffmpegPath, args...)
-
-			setHideWindow(cmd)
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				result.Error = fmt.Sprintf("conversion failed: %s - %s", err.Error(), string(output))
-				result.Success = false
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-
-				if coverArtPath != "" {
-					os.Remove(coverArtPath)
-				}
-				return
-			}
-
-			if err := EmbedMetadataToConvertedFile(outputFile, inputMetadata, coverArtPath); err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to embed metadata: %v\n", err)
-			} else {
-				Dbgf("[FFmpeg] Metadata embedded successfully\n")
-			}
-
-			if lyrics != "" {
-				if err := EmbedLyricsOnlyUniversal(outputFile, lyrics); err != nil {
-					Dbgf("[FFmpeg] Warning: Failed to embed lyrics: %v\n", err)
-				} else {
-					Dbgf("[FFmpeg] Lyrics embedded successfully\n")
-				}
-			}
-
-			if coverArtPath != "" {
-				os.Remove(coverArtPath)
-			}
-
-			result.Success = true
-			Dbgf("[FFmpeg] Successfully converted: %s\n", outputFile)
-
-			mu.Lock()
-			results[idx] = result
-			mu.Unlock()
-		}(i, inputFile)
+	inputMetadata, err := ExtractFullMetadataFromFile(inputFile)
+	if err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to extract metadata from %s: %v\n", inputFile, err)
 	}
 
-	wg.Wait()
-	return results, nil
+	inputFile = norm.NFC.String(inputFile)
+	coverArtPath, err := ExtractCoverArt(inputFile)
+	if err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to extract cover art from %s: %v\n", inputFile, err)
+	}
+	lyrics, err := ExtractLyrics(inputFile)
+	if err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to extract lyrics from %s: %v\n", inputFile, err)
+	} else if lyrics != "" {
+		Dbgf("[FFmpeg] Lyrics extracted from %s: %d characters\n", inputFile, len(lyrics))
+	} else {
+		Dbgf("[FFmpeg] No lyrics found in %s\n", inputFile)
+	}
+
+	inputMetadata.Lyrics = lyrics
+
+	args := []string{
+		"-i", inputFile,
+		"-y",
+	}
+
+	switch req.OutputFormat {
+	case "mp3":
+		args = append(args,
+			"-codec:a", "libmp3lame",
+			"-b:a", req.Bitrate,
+			"-map", "0:a",
+			"-id3v2_version", "3",
+		)
+	case "m4a":
+
+		codec := req.Codec
+		if codec == "" {
+			codec = "aac"
+		}
+
+		if codec == "alac" {
+
+			args = append(args,
+				"-codec:a", "alac",
+				"-map", "0:a",
+			)
+		} else {
+
+			args = append(args,
+				"-codec:a", "aac",
+				"-b:a", req.Bitrate,
+				"-map", "0:a",
+			)
+		}
+	case "wav", "aiff":
+		sampleFmt, rawBits := pcmSampleFormatForInput(inputFile)
+		pcmCodec := "pcm_s16le"
+		if req.OutputFormat == "aiff" {
+			pcmCodec = "pcm_s16be"
+		}
+		if sampleFmt == "s32" {
+			if req.OutputFormat == "aiff" {
+				pcmCodec = "pcm_s24be"
+			} else {
+				pcmCodec = "pcm_s24le"
+			}
+		}
+		args = append(args,
+			"-codec:a", pcmCodec,
+			"-map", "0:a",
+		)
+		if rawBits > 0 {
+			args = append(args, "-bits_per_raw_sample", strconv.Itoa(rawBits))
+		}
+	case "opus":
+		bitrate := req.Bitrate
+		if bitrate == "" {
+			bitrate = "192k"
+		}
+		args = append(args,
+			"-codec:a", "libopus",
+			"-b:a", bitrate,
+			"-map", "0:a",
+		)
+	}
+
+	args = append(args, outputFile)
+
+	Dbgf("[FFmpeg] Converting: %s -> %s\n", inputFile, outputFile)
+
+	cmd := exec.Command(ffmpegPath, args...)
+
+	setHideWindow(cmd)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		result.Error = fmt.Sprintf("conversion failed: %s - %s", err.Error(), string(output))
+		if coverArtPath != "" {
+			os.Remove(coverArtPath)
+		}
+		return result
+	}
+
+	if err := EmbedMetadataToConvertedFile(outputFile, inputMetadata, coverArtPath); err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to embed metadata: %v\n", err)
+	} else {
+		Dbgf("[FFmpeg] Metadata embedded successfully\n")
+	}
+
+	if lyrics != "" {
+		if err := EmbedLyricsOnlyUniversal(outputFile, lyrics); err != nil {
+			Dbgf("[FFmpeg] Warning: Failed to embed lyrics: %v\n", err)
+		} else {
+			Dbgf("[FFmpeg] Lyrics embedded successfully\n")
+		}
+	}
+
+	if coverArtPath != "" {
+		os.Remove(coverArtPath)
+	}
+
+	result.Success = true
+	Dbgf("[FFmpeg] Successfully converted: %s\n", outputFile)
+	return result
 }
 
 func pcmSampleFormatForInput(inputFile string) (sampleFmt string, rawBits int) {

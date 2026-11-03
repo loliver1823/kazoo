@@ -1119,6 +1119,10 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
+			// AUD-027: each path costs an ffprobe process; cap the batch.
+			if len(a0) > backend.MaxAudioBatchInputs {
+				return nil, &argError{fmt.Sprintf("too many paths (%d); the maximum is %d", len(a0), backend.MaxAudioBatchInputs)}
+			}
 			for _, p := range a0 {
 				if err := validatePath(p); err != nil {
 					return nil, err
