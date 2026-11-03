@@ -22,7 +22,7 @@ import {
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
     AuditLibraryGenres, RepairLibraryGenres,
 } from "../../wailsjs/go/main/App";
-import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
+import { openSpotifyPlaylistView, takePendingLibraryRoute } from "@/lib/page-links";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
 import { fetchSpotifyMetadata } from "@/lib/api";
 import { backend } from "../../wailsjs/go/models";
@@ -198,18 +198,6 @@ const SECTION_ORDER = ["Albums", "EPs", "Singles", "Compilations", "Live", "Soun
 // — the component unmounts, so the current view is cached at module level.
 let savedNav: { stack: Route[]; activeRootId: string; search: string } | null = null;
 
-// Other pages (e.g. the synced-playlist context menu) land on a library view:
-// stash the route, then tell App to switch to the Library page.
-let pendingLibraryRoute: Route | null = null;
-export function openLibraryArtist(name: string) {
-    pendingLibraryRoute = { kind: "artist", name };
-    window.dispatchEvent(new CustomEvent("kazoo:open-library"));
-}
-export function openLibraryAlbum(album: backend.LibraryAlbum) {
-    pendingLibraryRoute = { kind: "album", album };
-    window.dispatchEvent(new CustomEvent("kazoo:open-library"));
-}
-
 export function LibraryPage() {
     const serveCaps = useServeCapabilities();
     const [stack, setStack] = useState<Route[]>(() => savedNav?.stack ?? [orderedPillList()[0].root]);
@@ -339,9 +327,8 @@ export function LibraryPage() {
     // library was already mounted when it was pushed).
     useEffect(() => {
         const consume = () => {
-            if (pendingLibraryRoute) {
-                const r = pendingLibraryRoute;
-                pendingLibraryRoute = null;
+            const r: Route | null = takePendingLibraryRoute();
+            if (r) {
                 setStack((s) => [...s, r]);
             }
         };

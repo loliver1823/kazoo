@@ -7,7 +7,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { SearchSpotify, SearchSpotifyByType, SearchSpotifyProfiles, GetUserPlaylists, SearchQobuzTracks } from "../../wailsjs/go/main/App";
 import { BrowserOpenURL } from "../../wailsjs/runtime/runtime";
 import { useDownload } from "@/hooks/useDownload";
-import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
+import { openSpotifyPlaylistView } from "@/lib/page-links";
 import { backend } from "../../wailsjs/go/models";
 import { cn } from "@/lib/utils";
 import { useHideClean, excludeCleanVariants } from "@/lib/clean";
