@@ -289,12 +289,19 @@ export function useDownload() {
         setDownloadProgress(0);
         setDownloadRemainingCount(withIds.length);
         batchRef.current = { folderName, total: withIds.length };
+        // The backend returns the existing item's ID for a track that is
+        // already queued (the same track can be listed on several releases),
+        // so distinct IDs are the real count.
+        const queuedIDs = new Set<string>();
+        let failed = 0;
         try {
             for (let i = 0; i < withIds.length; i++) {
                 try {
                     const itemID = await enqueue(trackMetaToEnqueue(withIds[i], i + 1, true));
                     trackedRef.current.set(itemID, withIds[i].spotify_id || "");
+                    queuedIDs.add(itemID);
                 } catch (err) {
+                    failed++;
                     logger.error(`failed to queue ${withIds[i].name}: ${err}`);
                 }
             }
@@ -302,7 +309,13 @@ export function useDownload() {
             setIsEnqueuing(false);
         }
         ensurePolling();
-        toast.info(`${withIds.length} track${withIds.length === 1 ? "" : "s"} added to the queue`);
+        const added = queuedIDs.size;
+        const duplicates = withIds.length - added - failed;
+        const extra = [
+            duplicates > 0 ? `${duplicates} already queued` : "",
+            failed > 0 ? `${failed} could not be queued` : "",
+        ].filter(Boolean).join(", ");
+        toast.info(`${added} track${added === 1 ? "" : "s"} added to the queue${extra ? ` (${extra})` : ""}`);
     };
 
     const handleDownloadAll = async (tracks: TrackMetadata[], folderName?: string, _isAlbum?: boolean) => {
