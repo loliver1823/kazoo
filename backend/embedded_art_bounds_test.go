@@ -181,3 +181,98 @@ func TestEmbedFolderCover_NeverReplacesOversizedEmbeddedArt(t *testing.T) {
 		t.Fatal("EmbedFolderCover modified a file that already carries (oversized) art")
 	}
 }
+
+// ExtractCoverArt (used by format conversion) must not hand art that the
+// bounded reader refused to the unbounded in-process fallback parsers.
+func TestExtractCoverArt_OversizedEmbeddedArtIsNotRetriedByFallbacks(t *testing.T) {
+	p := mp3WithOversizedArt(t, t.TempDir())
+	out, err := ExtractCoverArt(p)
+	if !errors.Is(err, taglib.ErrImageTooLarge) {
+		t.Fatalf("err = %v, want taglib.ErrImageTooLarge (no fallback attempt)", err)
+	}
+	if out != "" {
+		os.Remove(out)
+		t.Fatalf("extracted %q despite the refusal", out)
+	}
+}
+
+func TestExtractCoverArt_WritesValidatedFormatExtension(t *testing.T) {
+	png := makePNG(30, 20)
+	p := audioFixture(t, t.TempDir(), "eg.mp3")
+	if err := embedCoverMp3Bytes(p, png, "image/jpeg"); err != nil { // tag MIME lies
+		t.Fatal(err)
+	}
+	out, err := ExtractCoverArt(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(out)
+	if filepath.Ext(out) != ".png" {
+		t.Fatalf("extracted to %q, want a .png file", out)
+	}
+	if got, _ := os.ReadFile(out); !bytes.Equal(got, png) {
+		t.Fatal("extracted bytes differ from the embedded PNG")
+	}
+}
+
+func TestExtractCoverFromMp3_FallbackValidatesAndBounds(t *testing.T) {
+	dir := t.TempDir()
+
+	good := audioFixture(t, dir, "eg.mp3")
+	if err := embedCoverMp3Bytes(good, makeGIF(9, 9), "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := extractCoverFromMp3(good)
+	if err != nil || filepath.Ext(out) != ".gif" {
+		t.Fatalf("valid GIF: out %q, err %v", out, err)
+	}
+	os.Remove(out)
+
+	truncated := filepath.Join(dir, "truncated.mp3")
+	if err := os.WriteFile(truncated, mustRead(t, good), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	full := makeJPEG(200, 200)
+	if err := embedCoverMp3Bytes(truncated, full[:len(full)/2], "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := extractCoverFromMp3(truncated); err == nil {
+		os.Remove(out)
+		t.Fatal("fallback wrote a truncated JPEG")
+	}
+
+	if out, err := extractCoverFromMp3(mp3WithOversizedArt(t, t.TempDir())); err == nil {
+		os.Remove(out)
+		t.Fatal("fallback extracted art larger than MaxImageFileBytes")
+	}
+}
+
+// The FLAC fallback reads metadata blocks only. normal.flac has no audio
+// frames, which made the old flac.ParseFile path panic.
+func TestExtractCoverFromM4AOrFlac_ReadsFLACMetadataOnly(t *testing.T) {
+	p := audioFixture(t, t.TempDir(), "normal.flac")
+	png := makePNG(12, 12)
+	if err := taglib.WriteImageOptions(p, png, 0, "Front Cover", "", "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := extractCoverFromM4AOrFlac(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(out)
+	if filepath.Ext(out) != ".png" {
+		t.Fatalf("extracted to %q, want .png", out)
+	}
+	if got, _ := os.ReadFile(out); !bytes.Equal(got, png) {
+		t.Fatal("extracted bytes differ from the embedded PNG")
+	}
+}
+
+func mustRead(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

@@ -1,8 +1,8 @@
 package backend
 
 import (
+	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	pathfilepath "path/filepath"
@@ -254,6 +254,10 @@ func shouldRetryM4ARewriteWithMP4(output string) bool {
 		strings.Contains(lower, "could not write header")
 }
 
+// errNoEmbeddedArt means the reader found no picture (as opposed to refusing
+// or failing to read one).
+var errNoEmbeddedArt = errors.New("no cover art found")
+
 func extractCoverArtWithTagLib(filePath string) (string, error) {
 	// Bounded before any copy into Go memory (AUD-004/AUD-019); an
 	// oversized picture comes back as taglib.ErrImageTooLarge.
@@ -262,21 +266,31 @@ func extractCoverArtWithTagLib(filePath string) (string, error) {
 		return "", err
 	}
 	if len(imgData) == 0 {
-		return "", fmt.Errorf("no cover art found")
+		return "", errNoEmbeddedArt
 	}
-	// Validate the image is complete and within dimension limits.
-	if _, _, verr := ValidateImageBytes(imgData); verr != nil {
-		return "", fmt.Errorf("embedded cover art invalid: %w", verr)
-	}
+	return writeValidatedTempCover(imgData)
+}
 
-	ext := imageExtensionFromBytes(imgData)
-	tmpFile, err := os.CreateTemp("", "cover-*"+ext)
+// writeValidatedTempCover checks extracted cover bytes against
+// MaxImageFileBytes, fully validates them, and writes them to a new temp
+// file whose extension is the validated format's. Nothing is written for
+// invalid data.
+func writeValidatedTempCover(data []byte) (string, error) {
+	if int64(len(data)) > MaxImageFileBytes {
+		return "", fmt.Errorf("embedded cover art exceeds %d byte limit", MaxImageFileBytes)
+	}
+	_, format, err := ValidateImageBytes(data)
+	if err != nil {
+		return "", fmt.Errorf("embedded cover art invalid: %w", err)
+	}
+	tmpFile, err := os.CreateTemp("", "cover-*"+ImageFormatExt(format))
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file: %w", err)
 	}
 	defer tmpFile.Close()
 
-	if _, err := tmpFile.Write(imgData); err != nil {
+	if _, err := tmpFile.Write(data); err != nil {
+		tmpFile.Close()
 		os.Remove(tmpFile.Name())
 		return "", fmt.Errorf("failed to write cover art: %w", err)
 	}
@@ -299,19 +313,6 @@ func extractLyricsWithTagLib(filePath string) (string, error) {
 	}
 
 	return "", nil
-}
-
-func imageExtensionFromBytes(data []byte) string {
-	switch http.DetectContentType(data) {
-	case "image/png":
-		return ".png"
-	case "image/gif":
-		return ".gif"
-	case "image/webp":
-		return ".webp"
-	default:
-		return ".jpg"
-	}
 }
 
 func extractFullMetadataWithTagLib(filePath string) (Metadata, error) {

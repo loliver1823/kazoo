@@ -2,7 +2,9 @@ package backend
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	pathfilepath "path/filepath"
@@ -127,6 +129,13 @@ func ExtractCoverArt(filePath string) (string, error) {
 	if coverPath, err = extractCoverArtWithTagLib(filePath); err == nil && coverPath != "" {
 		return coverPath, nil
 	}
+	if !errors.Is(err, errNoEmbeddedArt) {
+		// The bounded TagLib reader refused or failed: the picture is over
+		// MaxImageFileBytes or invalid, or the file's metadata exceeded the
+		// WASM memory cap. Do not hand the same file to the in-process
+		// fallbacks below to try again (AUD-004/AUD-019).
+		return "", err
+	}
 
 	switch ext {
 	case ".mp3":
@@ -186,44 +195,50 @@ func extractCoverWithFFmpeg(filePath string) (string, error) {
 	return tmpPath, nil
 }
 
+// maxFallbackTagBytes bounds how much of a file the in-process fallback
+// parsers below may read: room for one MaxImageFileBytes picture plus 1 MiB
+// of other metadata.
+const maxFallbackTagBytes = MaxImageFileBytes + 1<<20
+
 func extractCoverFromMp3(filePath string) (string, error) {
-	tag, err := id3v2.Open(filePath, id3v2.Options{Parse: true})
+	f, err := os.Open(filePath)
 	if err != nil {
 		return "", fmt.Errorf("failed to open MP3 file: %w", err)
 	}
-	defer tag.Close()
+	defer f.Close()
+	// Parse at most maxFallbackTagBytes of the file, so the parser's
+	// allocations are bounded whatever the ID3 header claims.
+	tag, err := id3v2.ParseReader(io.LimitReader(f, maxFallbackTagBytes), id3v2.Options{Parse: true})
+	if err != nil {
+		return "", fmt.Errorf("failed to parse MP3 tag: %w", err)
+	}
 
 	pictures := tag.GetFrames(tag.CommonID("Attached picture"))
 	if len(pictures) == 0 {
-		return "", fmt.Errorf("no cover art found")
+		return "", errNoEmbeddedArt
 	}
 
 	pic, ok := pictures[0].(id3v2.PictureFrame)
 	if !ok {
 		return "", fmt.Errorf("invalid picture frame")
 	}
-
-	tmpFile, err := os.CreateTemp("", "cover-*.jpg")
-	if err != nil {
-		return "", fmt.Errorf("failed to create temp file: %w", err)
-	}
-	defer tmpFile.Close()
-
-	if _, err := tmpFile.Write(pic.Picture); err != nil {
-		os.Remove(tmpFile.Name())
-		return "", fmt.Errorf("failed to write cover art: %w", err)
-	}
-
-	return tmpFile.Name(), nil
+	return writeValidatedTempCover(pic.Picture)
 }
 
 func extractCoverFromM4AOrFlac(filePath string) (string, error) {
 	ext := strings.ToLower(pathfilepath.Ext(filePath))
 
 	if ext == ".flac" {
-		f, err := flac.ParseFile(filePath)
+		fh, err := os.Open(filePath)
 		if err != nil {
-			return "", fmt.Errorf("failed to parse FLAC file: %w", err)
+			return "", fmt.Errorf("failed to open FLAC file: %w", err)
+		}
+		defer fh.Close()
+		// Metadata blocks only (not the audio frames that flac.ParseFile
+		// reads into memory), and at most maxFallbackTagBytes of them.
+		f, err := flac.ParseMetadata(io.LimitReader(fh, maxFallbackTagBytes))
+		if err != nil {
+			return "", fmt.Errorf("failed to parse FLAC metadata: %w", err)
 		}
 
 		for _, block := range f.Meta {
@@ -232,22 +247,10 @@ func extractCoverFromM4AOrFlac(filePath string) (string, error) {
 				if err != nil {
 					continue
 				}
-
-				tmpFile, err := os.CreateTemp("", "cover-*.jpg")
-				if err != nil {
-					return "", fmt.Errorf("failed to create temp file: %w", err)
-				}
-				defer tmpFile.Close()
-
-				if _, err := tmpFile.Write(pic.ImageData); err != nil {
-					os.Remove(tmpFile.Name())
-					return "", fmt.Errorf("failed to write cover art: %w", err)
-				}
-
-				return tmpFile.Name(), nil
+				return writeValidatedTempCover(pic.ImageData)
 			}
 		}
-		return "", fmt.Errorf("no cover art found")
+		return "", errNoEmbeddedArt
 	}
 
 	return "", nil
