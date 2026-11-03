@@ -862,7 +862,7 @@ func (a *App) MatchSpotifyPlaylist(url string) (backend.PlaylistMatchResult, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
-	data, err := backend.GetFilteredSpotifyData(ctx, url, false, time.Second, ", ", nil)
+	data, err := backend.GetFilteredSpotifyData(ctx, url, false, time.Second, backend.ArtistFieldSeparator, nil)
 	if err != nil {
 		return result, err
 	}
@@ -876,19 +876,7 @@ func (a *App) MatchSpotifyPlaylist(url string) (backend.PlaylistMatchResult, err
 	}
 	refs := make([]backend.SpotifyTrackRef, 0, len(payload.TrackList))
 	for _, t := range payload.TrackList {
-		var artists []string
-		for _, a := range strings.Split(t.Artists, ",") {
-			if a = strings.TrimSpace(a); a != "" {
-				artists = append(artists, a)
-			}
-		}
-		refs = append(refs, backend.SpotifyTrackRef{
-			SpotifyID:   t.SpotifyID,
-			Name:        t.Name,
-			ArtistNames: artists,
-			Album:       t.AlbumName,
-			DurationMs:  int64(t.DurationMS),
-		})
+		refs = append(refs, backend.SpotifyTrackRefFromPlaylistTrack(t))
 	}
 	matches, err := backend.MatchPlaylistTracks(refs)
 	if err != nil {
@@ -1107,7 +1095,9 @@ func (a *App) GetSpotifyMetadata(req SpotifyMetadataRequest) (string, error) {
 	settings, err := a.LoadSettings()
 	separator := req.Separator
 	if separator == "" {
-		separator = ", "
+		// Same fallback as downloads and the frontend default: these strings
+		// are split again downstream, and only ";" splits an artist field.
+		separator = backend.ArtistFieldSeparator
 		if err == nil && settings != nil {
 			if sep, ok := settings["separator"].(string); ok {
 				if sep == "semicolon" {

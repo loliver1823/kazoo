@@ -33,7 +33,7 @@ import { useServeCapabilities } from "@/lib/serve-mode";
 import { ArtEditGate } from "@/components/ArtEditGate";
 import { getSettings, saveSettings } from "@/lib/settings";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { plural } from "@/lib/utils";
+import { getFirstArtist, plural } from "@/lib/utils";
 
 type Album = backend.LibraryAlbum;
 type Artist = backend.LibraryArtist;
@@ -469,7 +469,7 @@ export function LibraryPage() {
     const primaryArtist = (t: Track) =>
         (t.artists || []).find((a) => a.role === "primary")?.name
         || (t.artists || [])[0]?.name
-        || (t.artist || "").split(",")[0].trim();
+        || getFirstArtist(t.artist || "");
 
     const handleTrackAction = (action: string, t: Track, arg?: number) => {
         switch (action) {

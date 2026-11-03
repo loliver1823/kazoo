@@ -65,14 +65,14 @@ func buildTagMap(filePath string, metadata Metadata) map[string][]string {
 
 	addTag(taglib.Title, metadata.Title)
 
-	addTagValues(taglib.Artist, SplitArtistCredits(metadata.Artist, separator))
+	addTagValues(taglib.Artist, SplitArtistCredits(metadata.Artist))
 	if _, ok := tags[taglib.Artist]; !ok {
 		addTag(taglib.Artist, metadata.Artist)
 	}
 
 	addTag(taglib.Album, metadata.Album)
 
-	addTagValues(taglib.AlbumArtist, SplitArtistCredits(metadata.AlbumArtist, separator))
+	addTagValues(taglib.AlbumArtist, SplitArtistCredits(metadata.AlbumArtist))
 	if _, ok := tags[taglib.AlbumArtist]; !ok {
 		addTag(taglib.AlbumArtist, metadata.AlbumArtist)
 	}
@@ -113,7 +113,7 @@ func buildTagMap(filePath string, metadata Metadata) map[string][]string {
 		addTag("PUBLISHER", metadata.Publisher)
 	}
 
-	addTagValues(taglib.Composer, SplitArtistCredits(metadata.Composer, separator))
+	addTagValues(taglib.Composer, SplitArtistCredits(metadata.Composer))
 	if _, ok := tags[taglib.Composer]; !ok {
 		addTag(taglib.Composer, metadata.Composer)
 	}

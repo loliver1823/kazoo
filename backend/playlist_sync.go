@@ -51,7 +51,7 @@ func extractPlaylistID(url string) string {
 func fetchPlaylistRefs(url string) (name, owner, cover string, refs []SpotifyTrackRef, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
-	data, err := GetFilteredSpotifyData(ctx, url, false, time.Second, ", ", nil)
+	data, err := GetFilteredSpotifyData(ctx, url, false, time.Second, ArtistFieldSeparator, nil)
 	if err != nil {
 		return "", "", "", nil, err
 	}
@@ -66,25 +66,27 @@ func fetchPlaylistRefs(url string) (name, owner, cover string, refs []SpotifyTra
 	}
 	refs = make([]SpotifyTrackRef, 0, len(payload.TrackList))
 	for _, t := range payload.TrackList {
-		var artists []string
-		for _, a := range strings.Split(t.Artists, ",") {
-			if a = strings.TrimSpace(a); a != "" {
-				artists = append(artists, a)
-			}
-		}
-		refs = append(refs, SpotifyTrackRef{
-			SpotifyID:   t.SpotifyID,
-			Name:        t.Name,
-			ArtistNames: artists,
-			Album:       t.AlbumName,
-			DurationMs:  int64(t.DurationMS),
-			AlbumID:     t.AlbumID,
-			ArtistID:    t.ArtistID,
-		})
+		refs = append(refs, SpotifyTrackRefFromPlaylistTrack(t))
 	}
 	// formatPlaylistData maps the playlist title into Owner.Name and the owner
 	// into Owner.DisplayName.
 	return payload.PlaylistInfo.Owner.Name, payload.PlaylistInfo.Owner.DisplayName, payload.PlaylistInfo.Cover, refs, nil
+}
+
+// SpotifyTrackRefFromPlaylistTrack turns one fetched playlist row into a
+// match ref. The row was fetched with ArtistFieldSeparator, so splitting it
+// with SplitArtistField recovers exactly the credited names: a comma inside
+// a name ("Chunk! No, Captain Chunk!") stays part of that name.
+func SpotifyTrackRefFromPlaylistTrack(t AlbumTrackMetadata) SpotifyTrackRef {
+	return SpotifyTrackRef{
+		SpotifyID:   t.SpotifyID,
+		Name:        t.Name,
+		ArtistNames: SplitArtistField(t.Artists),
+		Album:       t.AlbumName,
+		DurationMs:  int64(t.DurationMS),
+		AlbumID:     t.AlbumID,
+		ArtistID:    t.ArtistID,
+	}
 }
 
 // SyncSpotifyPlaylist fetches a playlist and adds it to Playlist Sync.

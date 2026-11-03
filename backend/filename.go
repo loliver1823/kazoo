@@ -221,17 +221,15 @@ func SanitizeFilename(name string) string {
 	return sanitized
 }
 
+// GetFirstArtist returns the primary (first) credited artist of a
+// serialized artist field, for "use first artist only" and for folders.
+// Only ";" separates artists (SplitArtistField): "Chunk! No, Captain Chunk!",
+// "Simon & Garfunkel" and "AC/DC" are each one artist and come back whole.
 func GetFirstArtist(artistString string) string {
-	if artistString == "" {
-		return ""
+	if parts := SplitArtistField(artistString); len(parts) > 0 {
+		return parts[0]
 	}
-	delimiters := []string{", ", " & ", " feat. ", " ft. ", " featuring "}
-	for _, d := range delimiters {
-		if idx := strings.Index(strings.ToLower(artistString), d); idx != -1 {
-			return strings.TrimSpace(artistString[:idx])
-		}
-	}
-	return artistString
+	return strings.TrimSpace(artistString)
 }
 
 func NormalizePath(folderPath string) string {
