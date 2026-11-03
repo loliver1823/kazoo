@@ -22,6 +22,7 @@ package main
 //     and configured roots are accepted.
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -34,10 +35,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"kazoo/backend"
@@ -116,7 +120,8 @@ type eventHub struct {
 
 	mu       sync.Mutex
 	clients  map[*wsClient]struct{}
-	reserved int // slots claimed by handshakes in progress
+	reserved int  // slots claimed by handshakes in progress
+	closed   bool // set by closeAll at shutdown; no new clients
 }
 
 // wsClient is one connected event socket.
@@ -176,7 +181,7 @@ func (h *eventHub) broadcast(payload []byte) {
 func (h *eventHub) reserve() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.clients)+h.reserved >= h.limits.maxClients {
+	if h.closed || len(h.clients)+h.reserved >= h.limits.maxClients {
 		return false
 	}
 	h.reserved++
@@ -200,6 +205,15 @@ func (h *eventHub) register(conn *websocket.Conn) *wsClient {
 	}
 	h.mu.Lock()
 	h.reserved--
+	if h.closed {
+		// The server began shutting down during this handshake.
+		h.mu.Unlock()
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseGoingAway, "server stopped"),
+			time.Now().Add(time.Second))
+		conn.Close()
+		return nil
+	}
 	h.clients[c] = struct{}{}
 	h.mu.Unlock()
 	go c.writeLoop()
@@ -211,6 +225,27 @@ func (h *eventHub) remove(c *wsClient) {
 	h.mu.Lock()
 	delete(h.clients, c)
 	h.mu.Unlock()
+}
+
+// closeAll is called when serve mode shuts down (net/http's Shutdown does
+// not track hijacked connections). It refuses new clients and sends every
+// connected one a "going away" close frame, which tells the browser shim
+// the server stopped on purpose, then disconnects it.
+func (h *eventHub) closeAll() {
+	h.mu.Lock()
+	h.closed = true
+	snapshot := make([]*wsClient, 0, len(h.clients))
+	for c := range h.clients {
+		snapshot = append(snapshot, c)
+	}
+	h.mu.Unlock()
+
+	msg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "server stopped")
+	deadline := time.Now().Add(time.Second) // one shared bound for all clients
+	for _, c := range snapshot {
+		_ = c.conn.WriteControl(websocket.CloseMessage, msg, deadline)
+		c.close()
+	}
 }
 
 // clientCount reports the number of registered event sockets.
@@ -2142,6 +2177,10 @@ func (a *App) StartServe(addr string) error {
 	}
 
 	server := newServeHTTPServer(authority, result.Handler)
+	ln, err := net.Listen("tcp", authority)
+	if err != nil {
+		return err
+	}
 
 	backend.Dbgf("serve mode listening on %s\n", addr)
 	// The launch secret appears on exactly one structured line; the serving
@@ -2150,7 +2189,51 @@ func (a *App) StartServe(addr string) error {
 		fmt.Println(line)
 	}
 
-	return server.ListenAndServe()
+	// AUD-030: serve mode is stopped by its operator, never by a browser.
+	// Ctrl+C (os.Interrupt) and SIGTERM — which Windows also delivers when
+	// the console window is closed or the session ends — shut down
+	// gracefully.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServe(ctx, server, ln, result.hub, a.shutdown)
+}
+
+// serveShutdownTimeout bounds how long in-flight requests may run once
+// serve mode is stopping. Windows allows about 5 s after a console close.
+const serveShutdownTimeout = 4 * time.Second
+
+// runServe serves on ln until ctx is cancelled, then shuts down gracefully:
+// it stops accepting connections, tells every event socket the server is
+// going away (the browser shows that the server stopped), waits up to
+// serveShutdownTimeout for in-flight requests, and finally runs onShutdown
+// (app.shutdown, which closes the databases — the serve-mode counterpart of
+// Wails' OnShutdown). A clean shutdown returns nil.
+func runServe(ctx context.Context, srv *http.Server, ln net.Listener, hub *eventHub, onShutdown func(context.Context)) error {
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+
+	select {
+	case err := <-serveErr:
+		return err // the listener failed; nothing was shut down
+	case <-ctx.Done():
+	}
+
+	backend.Dbgf("serve mode: shutting down\n")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), serveShutdownTimeout)
+	defer cancel()
+	hub.closeAll()
+	err := srv.Shutdown(shutdownCtx)
+	if err != nil {
+		// In-flight requests outlived the grace period; cut them off.
+		srv.Close()
+	}
+	if serr := <-serveErr; serr != nil && !errors.Is(serr, http.ErrServerClosed) && err == nil {
+		err = serr
+	}
+	if onShutdown != nil {
+		onShutdown(shutdownCtx)
+	}
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -2222,7 +2305,12 @@ const wailsShimJS = `(function () {
     WindowSetTitle: function () {},
     WindowFullscreen: function () {},
     WindowUnfullscreen: function () {},
-    Quit: function () {},
+    // Browser mode has no app window to close, and a browser must never
+    // control the server process (AUD-030). The UI hides window controls in
+    // this mode; a stray call only explains itself.
+    Quit: function () {
+      console.info('Kazoo: quitting is not available in browser mode. Close this tab; stop the server where it was started (Ctrl+C).');
+    },
     BrowserOpenURL: function (u) {
         var w = window.open(u, '_blank');
         if (!w) { window.location.href = u; }
@@ -2233,6 +2321,22 @@ const wailsShimJS = `(function () {
     LogPrint: function () {}, LogTrace: function () {}, LogDebug: function () {},
     LogInfo: function () {}, LogWarning: function () {}, LogError: function () {}, LogFatal: function () {},
   };
+
+  // The server closes event sockets with 1001 (going away) when its
+  // operator stops it. This tab's session cannot survive a restart (each
+  // launch issues a new link), so stop reconnecting and say so instead of
+  // failing silently.
+  function showServerStopped() {
+    if (document.getElementById('kazoo-server-stopped')) return;
+    var el = document.createElement('div');
+    el.id = 'kazoo-server-stopped';
+    el.setAttribute('role', 'alert');
+    el.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;' +
+      'justify-content:center;padding:16px;background:rgba(0,0,0,.88);color:#f5f5f5;' +
+      'font:14px/1.5 system-ui,sans-serif;text-align:center';
+    el.textContent = 'The Kazoo server has stopped. Start it again and open the new link it prints.';
+    (document.body || document.documentElement).appendChild(el);
+  }
 
   function connect() {
     var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
@@ -2245,7 +2349,10 @@ const wailsShimJS = `(function () {
         });
       } catch (err) { /* ignore malformed frames */ }
     };
-    ws.onclose = function () { setTimeout(connect, 1500); };
+    ws.onclose = function (e) {
+      if (e && e.code === 1001) { showServerStopped(); return; }
+      setTimeout(connect, 1500);
+    };
   }
   connect();
 })();

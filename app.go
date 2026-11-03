@@ -2309,9 +2309,18 @@ func checkSingleAPIStatus(apiType string, checkURL string) bool {
 	}
 }
 
+// Quit closes the desktop window through the Wails runtime, which then runs
+// OnShutdown (app.shutdown). AUD-030: it used to panic. It is deliberately
+// not on the serve-mode allowlist — a browser never controls the server
+// process; serve mode is stopped by its operator (Ctrl+C / SIGTERM), which
+// shuts down gracefully (runServe). Outside a live Wails window (serve mode,
+// or before startup) runtime.Quit would log.Fatal, so it is a logged no-op.
 func (a *App) Quit() {
-
-	panic("quit")
+	if a.serveMode || a.ctx == nil {
+		backend.Dbgf("Quit ignored: no desktop window to close\n")
+		return
+	}
+	runtime.Quit(a.ctx)
 }
 
 func (a *App) GetDownloadHistory() ([]backend.HistoryItem, error) {
