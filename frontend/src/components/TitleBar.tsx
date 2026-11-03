@@ -41,7 +41,9 @@ export function TitleBar() {
     const initialSettings = getSettings();
     const [previewVolume, setPreviewVolume] = useState(initialSettings.previewVolume ?? 100);
     const [currentIPInfo, setCurrentIPInfo] = useState<CurrentIPInfo | null>(null);
-    const [isLoadingCurrentIPInfo, setIsLoadingCurrentIPInfo] = useState(false);
+    // The only visible (non-silent) load is the one the mount effect starts,
+    // so the title bar starts out in the loading state.
+    const [isLoadingCurrentIPInfo, setIsLoadingCurrentIPInfo] = useState(true);
     const [currentIPInfoError, setCurrentIPInfoError] = useState("");
     const [showIPAddress, setShowIPAddress] = useState(false);
     const currentIPInfoRef = useRef<CurrentIPInfo | null>(null);
@@ -62,10 +64,6 @@ export function TitleBar() {
         silent?: boolean;
     }) => {
         const silent = options?.silent ?? false;
-        if (!silent) {
-            setIsLoadingCurrentIPInfo(true);
-            setCurrentIPInfoError("");
-        }
         try {
             const info = await fetchCurrentIPInfo();
             setCurrentIPInfo(info);
@@ -84,6 +82,9 @@ export function TitleBar() {
         }
     };
     useEffect(() => {
+        // loadCurrentIPInfo sets state only after its await; the rule treats
+        // every setState reachable from an effect as synchronous.
+        // eslint-disable-next-line react-hooks/set-state-in-effect
         void loadCurrentIPInfo();
     }, []);
     useEffect(() => {

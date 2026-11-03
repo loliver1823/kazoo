@@ -321,7 +321,7 @@ export function ArtistInfo({ artistInfo, albumList, trackList, onBrowseQobuz, se
                         failCount++;
                     }
                 }
-                catch (error) {
+                catch {
                     failCount++;
                 }
             }
