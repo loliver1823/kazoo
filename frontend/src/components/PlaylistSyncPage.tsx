@@ -44,6 +44,9 @@ export function PlaylistSyncPage() {
         try { setPlaylists(await ListSyncedPlaylists() || []); }
         catch { /* library not ready yet */ }
     };
+    // loadList sets state only after its await; the rule treats every setState
+    // reachable from an effect as synchronous.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     useEffect(() => { loadList(); }, []);
 
     const openDetail = async (id: number) => {
