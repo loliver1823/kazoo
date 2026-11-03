@@ -38,7 +38,7 @@ export function PlaylistSyncPage() {
     const [fromExternal, setFromExternal] = useState(false);
     const [loadingDetail, setLoadingDetail] = useState(false);
     const [resyncing, setResyncing] = useState(false);
-    const { handleDownloadTrack, handleDownloadSelected, isDownloading, downloadingTrack } = useDownload();
+    const { handleDownloadPlaylistTrack, handleDownloadSelected, isDownloading, downloadingTrack } = useDownload();
 
     const loadList = async () => {
         try { setPlaylists(await ListSyncedPlaylists() || []); }
@@ -146,10 +146,12 @@ export function PlaylistSyncPage() {
     } as unknown as TrackMetadata);
 
     const downloadOne = (m: Match) => {
+        if (!detail) return;
         // Clicking while something downloads enqueues it (shared chain).
-        handleDownloadTrack(
-            m.ref.spotifyId, m.ref.name, joinArtistField(m.ref.artistNames || []), m.ref.album,
-            m.ref.spotifyId, detail?.playlist.name, m.ref.durationMs,
+        // Playlist context (AUD-005) with ";"-joined artists (AUD-011).
+        handleDownloadPlaylistTrack(
+            { name: detail.playlist.name, owner: detail.playlist.owner },
+            { id: m.ref.spotifyId, name: m.ref.name, artists: joinArtistField(m.ref.artistNames || []), album: m.ref.album, durationMs: m.ref.durationMs },
         );
     };
 
@@ -196,6 +198,7 @@ export function PlaylistSyncPage() {
             missing.map(refToTrackMeta),
             detail.playlist.name,
             false,
+            { name: detail.playlist.name, owner: detail.playlist.owner },
         );
     };
 

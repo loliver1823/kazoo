@@ -53,6 +53,10 @@ type SpotifyTrackIdentifiers struct {
 }
 
 func GetSpotifyTrackIdentifiersDirect(spotifyTrackID string) (SpotifyTrackIdentifiers, error) {
+	return getSpotifyTrackIdentifiers(&http.Client{Timeout: 30 * time.Second}, spotifyTrackID)
+}
+
+func getSpotifyTrackIdentifiers(httpClient *http.Client, spotifyTrackID string) (SpotifyTrackIdentifiers, error) {
 	normalizedTrackID, err := extractSpotifyTrackID(spotifyTrackID)
 	if err != nil {
 		return SpotifyTrackIdentifiers{}, err
@@ -67,8 +71,6 @@ func GetSpotifyTrackIdentifiersDirect(spotifyTrackID string) (SpotifyTrackIdenti
 		Dbgf("Found ISRC in cache: %s\n", cachedISRC)
 		identifiers.ISRC = cachedISRC
 	}
-
-	httpClient := &http.Client{Timeout: 30 * time.Second}
 
 	payload, metadataErr := fetchSpotifyTrackRawData(httpClient, normalizedTrackID)
 	if metadataErr == nil {
@@ -94,7 +96,7 @@ func GetSpotifyTrackIdentifiersDirect(spotifyTrackID string) (SpotifyTrackIdenti
 }
 
 func (s *SongLinkClient) lookupSpotifyISRC(spotifyTrackID string) (string, error) {
-	identifiers, err := GetSpotifyTrackIdentifiersDirect(spotifyTrackID)
+	identifiers, err := getSpotifyTrackIdentifiers(s.httpClient(30*time.Second), spotifyTrackID)
 	if err != nil {
 		return "", err
 	}

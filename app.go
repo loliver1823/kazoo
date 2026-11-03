@@ -29,6 +29,19 @@ type App struct {
 	// serveMode: running headless behind the HTTP bridge (browser) instead
 	// of a Wails window — no native dialogs, events go via WebSocket.
 	serveMode bool
+
+	// Test seams for DownloadTrack; nil in production. sourceDownloader
+	// replaces the network sources, stageHook observes post-transfer stages.
+	sourceDownloader sourceDownloadFunc
+	stageHook        func(itemID, stage string)
+}
+
+// downloadStage reports that DownloadTrack reached a post-transfer stage
+// ("transferred", "validated", "finalizing") for item itemID.
+func (a *App) downloadStage(itemID, stage string) {
+	if a.stageHook != nil {
+		a.stageHook(itemID, stage)
+	}
 }
 
 // emit sends a frontend event through whichever bridge is live: the Wails
@@ -114,7 +127,10 @@ func (a *App) GetCommunityBreakStatuses() map[string]CommunityBreakStatus {
 	return results
 }
 
-const checkOperationTimeout = 10 * time.Second
+// checkOperationTimeout bounds the status and availability checks. A
+// variable so tests can exercise the timeout path quickly.
+var checkOperationTimeout = 10 * time.Second
+
 const kazooNextStatusURL = "https://gist.githubusercontent.com/afkarxyz/6e57cd362cbd67f889e3a91a76254a5e/raw"
 const kazooCurrentStatusURL = "https://gist.githubusercontent.com/afkarxyz/7e392bc94ec2faaf74ef7d80025636eb/raw"
 const kazooStatusPayloadMaxBytes = 128 * 1024
@@ -143,18 +159,35 @@ type timedResult[T any] struct {
 	err   error
 }
 
-func runWithTimeout[T any](timeout time.Duration, fn func() (T, error)) (T, error) {
+// timeoutUnwindGrace is how long a timed-out runWithTimeout waits for its
+// cancelled work to unwind before returning anyway.
+var timeoutUnwindGrace = 2 * time.Second
+
+// runWithTimeout runs fn with a context that is cancelled at the deadline.
+// fn must pass ctx to its HTTP requests and subprocesses: on timeout the
+// work is cancelled, not abandoned, and the call returns once it has
+// unwound (bounded by timeoutUnwindGrace), so repeated timeouts cannot pile
+// up goroutines, connections or processes.
+func runWithTimeout[T any](timeout time.Duration, fn func(ctx context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	resultCh := make(chan timedResult[T], 1)
 
 	go func() {
-		value, err := fn()
+		value, err := fn(ctx)
 		resultCh <- timedResult[T]{value: value, err: err}
 	}()
 
 	select {
 	case result := <-resultCh:
 		return result.value, result.err
-	case <-time.After(timeout):
+	case <-ctx.Done():
+		grace := time.NewTimer(timeoutUnwindGrace)
+		defer grace.Stop()
+		select {
+		case <-resultCh:
+		case <-grace.C:
+		}
 		var zero T
 		return zero, fmt.Errorf("operation timed out after %s", timeout)
 	}
@@ -347,7 +380,9 @@ func (a *App) startup(ctx context.Context) {
 	// The download queue survives restarts; mid-download items come back as
 	// queued. The backend runner then picks them up automatically — downloads
 	// no longer depend on the frontend staying open on any particular page.
-	backend.LoadDownloadQueue()
+	if err := backend.LoadDownloadQueue(); err != nil {
+		backend.Dbgf("Failed to restore download queue: %v\n", err)
+	}
 	go a.runDownloadQueue()
 	// Real-time library watching: OS file events → targeted scans → UI event.
 	if err := backend.StartLibraryWatcher(func(ch backend.WatchChange) {
@@ -364,6 +399,10 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	// Persist the final queue state; background saves are asynchronous.
+	if err := backend.FlushDownloadQueue(); err != nil {
+		backend.Dbgf("Failed to save download queue on exit: %v\n", err)
+	}
 	backend.CloseHistoryDB()
 	backend.CloseISRCCacheDB()
 }
@@ -1200,15 +1239,12 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		req.AudioFormat = "24"
 	}
 
+	// OutputDir is final: folder precedence (playlist folder, template) is
+	// decided once, by the caller (resolveItemOutputDir for the queue).
+	// PlaylistName/PlaylistOwner only fill the {playlist}/{creator} tokens.
 	if req.OutputDir == "" {
 		req.OutputDir = "."
 	} else {
-
-		if req.PlaylistName != "" {
-			sanitizedPlaylist := backend.SanitizeFilename(req.PlaylistName)
-			req.OutputDir = filepath.Join(req.OutputDir, sanitizedPlaylist)
-		}
-
 		req.OutputDir = backend.SanitizeFolderPath(req.OutputDir)
 	}
 
@@ -1230,26 +1266,26 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 	}
 
 	itemID := req.ItemID
-	if itemID == "" {
+	createRow := itemID == ""
+	if createRow {
 
 		if req.SpotifyID != "" {
 			itemID = fmt.Sprintf("%s-%d", req.SpotifyID, time.Now().UnixNano())
 		} else {
 			itemID = fmt.Sprintf("%s-%s-%d", req.TrackName, req.ArtistName, time.Now().UnixNano())
 		}
-
-		backend.AddToQueue(itemID, req.TrackName, req.ArtistName, req.AlbumName, req.SpotifyID)
 	}
 
-	backend.SetDownloading(true)
-	backend.StartDownloadItem(itemID)
-	defer backend.SetDownloading(false)
-
-	_, finishDownloadScope := backend.BeginDownloadCancellationScope()
-	defer finishDownloadScope()
-
-	if err := backend.CheckDownloadCancelled(); err != nil {
-		backend.SkipDownloadItem(itemID, "")
+	// Register this flow before its row can be seen or removed. Removing the
+	// row cancels itemCtx and waits for endItem, which runs last — after any
+	// output this call produced has been committed or discarded.
+	itemCtx, endItem := backend.BeginItemDownload(itemID)
+	defer endItem()
+	if createRow {
+		backend.AddToQueue(itemID, req.TrackName, req.ArtistName, req.AlbumName, req.SpotifyID)
+	}
+	cancelled := func() (DownloadResponse, error) {
+		backend.SkipDownloadItemWithNote(itemID, "", "Cancelled")
 		return DownloadResponse{
 			Success:   false,
 			Message:   "Download cancelled",
@@ -1258,6 +1294,14 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 			Cancelled: true,
 		}, nil
 	}
+	// A row removed before this flow registered is not downloaded at all.
+	if itemCtx.Err() != nil || !backend.QueueItemExists(itemID) {
+		return cancelled()
+	}
+
+	backend.SetDownloading(true)
+	backend.StartDownloadItem(itemID)
+	defer backend.SetDownloading(false)
 
 	spotifyURL := ""
 	if req.SpotifyID != "" {
@@ -1282,7 +1326,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 	}
 
 	if req.SpotifyID != "" && (req.Copyright == "" || req.Publisher == "" || req.Composer == "" || req.SpotifyTotalDiscs == 0 || req.ReleaseDate == "" || req.SpotifyTotalTracks == 0 || req.SpotifyTrackNumber == 0) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(itemCtx, 10*time.Second)
 		defer cancel()
 
 		trackURL := fmt.Sprintf("https://open.spotify.com/track/%s", req.SpotifyID)
@@ -1378,7 +1422,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 
 		if req.Service == "qobuz" {
 			go func() {
-				client := backend.NewSongLinkClient()
+				client := backend.NewSongLinkClientContext(itemCtx)
 				isrc, err := client.GetISRCDirect(req.SpotifyID)
 				if err != nil {
 					backend.Dbgf("Warning: failed to resolve ISRC for Qobuz: %v\n", err)
@@ -1394,45 +1438,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 	}
 
 	switch req.Service {
-	case "amazon":
-
-		downloader := backend.NewAmazonDownloader()
-		if req.ServiceURL != "" {
-			filename, err = downloader.DownloadByURL(req.ServiceURL, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.PlaylistName, req.PlaylistOwner, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.CoverURL, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.EmbedMaxQualityCover, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
-		} else {
-			filename, err = downloader.DownloadBySpotifyID(req.SpotifyID, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.PlaylistName, req.PlaylistOwner, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.CoverURL, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.EmbedMaxQualityCover, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
-		}
-		sourceURL = downloader.SourceURL
-
-	case "tidal":
-		downloader := backend.NewTidalDownloader(req.TidalAPIURL)
-		if req.ServiceURL != "" {
-			filename, err = downloader.DownloadByURL(req.ServiceURL, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.UseAlbumTrackNumber, req.CoverURL, req.EmbedMaxQualityCover, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.AllowFallback, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
-		} else {
-			filename, err = downloader.Download(req.SpotifyID, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.UseAlbumTrackNumber, req.CoverURL, req.EmbedMaxQualityCover, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.AllowFallback, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
-		}
-		sourceURL = downloader.SourceURL
-
-	case "qobuz":
-
-		isrc := strings.TrimSpace(req.ISRC)
-		if isrc == "" {
-			backend.Dbgln("Waiting for ISRC (Qobuz dependency)...")
-			isrc = <-isrcChan
-		}
-		downloader := backend.NewQobuzDownloader()
-		if strings.HasPrefix(strings.TrimRight(strings.TrimSpace(req.QobuzAPIURL), "/"), "https://") {
-			downloader.SetCustomAPIURL(req.QobuzAPIURL)
-		}
-		downloader.ExpectedDurationSec = req.Duration
-		quality := req.AudioFormat
-		if quality == "" {
-			quality = "6"
-		}
-		filename, err = downloader.DownloadTrackWithISRC(isrc, req.OutputDir, quality, req.FilenameFormat, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.UseAlbumTrackNumber, req.CoverURL, req.EmbedMaxQualityCover, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, spotifyURL, req.AllowFallback, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
-		sourceURL = downloader.SourceURL
-		sourceLabel = downloader.SourceLabel
-
+	case "amazon", "tidal", "qobuz":
 	default:
 		return DownloadResponse{
 			Success: false,
@@ -1440,21 +1446,20 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		}, fmt.Errorf("unknown service: %s", req.Service)
 	}
 
+	fromSource := a.downloadFromSource
+	if a.sourceDownloader != nil {
+		fromSource = a.sourceDownloader
+	}
+	filename, sourceURL, sourceLabel, err = fromSource(itemCtx, &req, metadataSeparator, spotifyURL, isrcChan)
+
 	if err != nil {
-		if backend.IsDownloadCancelledError(err) {
+		// Any failure once the item is cancelled is the cancellation, even
+		// when a source wrapped it beyond recognition.
+		if backend.IsDownloadCancelledError(err) || itemCtx.Err() != nil {
 			if filename != "" && !strings.HasPrefix(filename, "EXISTS:") {
-				if _, statErr := os.Stat(filename); statErr == nil {
-					os.Remove(filename)
-				}
+				cleanupInvalidDownloadArtifacts(filename)
 			}
-			backend.SkipDownloadItem(itemID, "")
-			return DownloadResponse{
-				Success:   false,
-				Message:   "Download cancelled",
-				Error:     "Download cancelled",
-				ItemID:    itemID,
-				Cancelled: true,
-			}, nil
+			return cancelled()
 		}
 
 		backend.FailDownloadItem(itemID, fmt.Sprintf("Download failed: %v", err))
@@ -1482,18 +1487,19 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		filename = strings.TrimPrefix(filename, "EXISTS:")
 	}
 
-	if !alreadyExists {
-		if err := backend.CheckDownloadCancelled(); err != nil {
-			cleanupInvalidDownloadArtifacts(filename)
-			backend.SkipDownloadItem(itemID, "")
-			return DownloadResponse{
-				Success:   false,
-				Message:   "Download cancelled",
-				Error:     "Download cancelled",
-				ItemID:    itemID,
-				Cancelled: true,
-			}, nil
+	// From here a file exists. Until CommitItemDownload succeeds, a
+	// cancelled item discards what this call produced (never a file that
+	// was already there) and reports the cancellation instead.
+	var createdCover string
+	discard := func() (DownloadResponse, error) {
+		if !alreadyExists {
+			cleanupInvalidDownloadArtifacts(filename, createdCover)
 		}
+		return cancelled()
+	}
+	a.downloadStage(itemID, "transferred")
+	if itemCtx.Err() != nil {
+		return discard()
 	}
 
 	if !alreadyExists {
@@ -1513,9 +1519,18 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		}
 	}
 
+	a.downloadStage(itemID, "validated")
+	if itemCtx.Err() != nil {
+		return discard()
+	}
+
 	if !alreadyExists && req.SpotifyID != "" && req.EmbedLyrics && (strings.HasSuffix(filename, ".flac") || strings.HasSuffix(filename, ".mp3") || strings.HasSuffix(filename, ".m4a")) {
 		backend.Dbgf("\nWaiting for lyrics fetch to complete...\n")
-		lyrics := <-lyricsChan
+		var lyrics string
+		select {
+		case lyrics = <-lyricsChan:
+		case <-itemCtx.Done():
+		}
 		if lyrics != "" {
 			backend.Dbgf("\n--- Full LRC Content ---\n")
 			backend.Dbgln(lyrics)
@@ -1539,19 +1554,31 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		}
 	}
 
+	if itemCtx.Err() != nil {
+		return discard()
+	}
+
 	message := "Download completed successfully"
 	if alreadyExists {
+		if !backend.CommitItemDownload(itemID) {
+			return cancelled()
+		}
 		message = "File already exists"
 		backend.SkipDownloadItem(itemID, filename)
 	} else {
 		if req.SaveCover && req.CoverURL != "" {
 			coverStem := strings.TrimSuffix(filename, filepath.Ext(filename))
 			coverPath := coverStem + ".jpg"
+			_, coverStatErr := os.Stat(coverPath)
+			coverExisted := coverStatErr == nil
 			coverClient := backend.NewCoverClient()
 			if coverErr := coverClient.DownloadCoverToPath(req.CoverURL, coverPath, req.EmbedMaxQualityCover); coverErr != nil {
 				backend.Dbgf("Warning: failed to save cover art: %v\n", coverErr)
 			} else {
 				backend.Dbgf("Cover art saved: %s\n", coverPath)
+				if !coverExisted {
+					createdCover = coverPath
+				}
 			}
 		}
 
@@ -1562,6 +1589,11 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 			} else {
 				backend.Dbgf("macOS FLAC file icon set: %s\n", filename)
 			}
+		}
+
+		a.downloadStage(itemID, "finalizing")
+		if !backend.CommitItemDownload(itemID) {
+			return discard()
 		}
 
 		if fileInfo, statErr := os.Stat(filename); statErr == nil {
@@ -1636,6 +1668,65 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 	}, nil
 }
 
+// sourceDownloadFunc runs one source's transfer, transcode and tagging
+// and returns the produced file ("EXISTS:"-prefixed when the source found
+// it already present).
+type sourceDownloadFunc func(ctx context.Context, req *DownloadRequest, metadataSeparator, spotifyURL string, isrcChan <-chan string) (filename, sourceURL, sourceLabel string, err error)
+
+// downloadFromSource is the production sourceDownloadFunc. Its network
+// transfers and FFmpeg runs are bound to the executing item's context
+// (see backend/download_cancel.go); ctx covers the waits made here.
+func (a *App) downloadFromSource(ctx context.Context, req *DownloadRequest, metadataSeparator, spotifyURL string, isrcChan <-chan string) (filename, sourceURL, sourceLabel string, err error) {
+	switch req.Service {
+	case "amazon":
+
+		downloader := backend.NewAmazonDownloader()
+		if req.ServiceURL != "" {
+			filename, err = downloader.DownloadByURL(req.ServiceURL, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.PlaylistName, req.PlaylistOwner, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.CoverURL, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.EmbedMaxQualityCover, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
+		} else {
+			filename, err = downloader.DownloadBySpotifyID(req.SpotifyID, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.PlaylistName, req.PlaylistOwner, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.CoverURL, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.EmbedMaxQualityCover, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
+		}
+		sourceURL = downloader.SourceURL
+
+	case "tidal":
+		downloader := backend.NewTidalDownloader(req.TidalAPIURL)
+		if req.ServiceURL != "" {
+			filename, err = downloader.DownloadByURL(req.ServiceURL, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.UseAlbumTrackNumber, req.CoverURL, req.EmbedMaxQualityCover, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.AllowFallback, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
+		} else {
+			filename, err = downloader.Download(req.SpotifyID, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.UseAlbumTrackNumber, req.CoverURL, req.EmbedMaxQualityCover, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.AllowFallback, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
+		}
+		sourceURL = downloader.SourceURL
+
+	case "qobuz":
+
+		isrc := strings.TrimSpace(req.ISRC)
+		if isrc == "" {
+			backend.Dbgln("Waiting for ISRC (Qobuz dependency)...")
+			select {
+			case isrc = <-isrcChan:
+			case <-ctx.Done():
+				return "", "", "", backend.ErrDownloadCancelled
+			}
+		}
+		downloader := backend.NewQobuzDownloader()
+		if strings.HasPrefix(strings.TrimRight(strings.TrimSpace(req.QobuzAPIURL), "/"), "https://") {
+			downloader.SetCustomAPIURL(req.QobuzAPIURL)
+		}
+		downloader.ExpectedDurationSec = req.Duration
+		quality := req.AudioFormat
+		if quality == "" {
+			quality = "6"
+		}
+		filename, err = downloader.DownloadTrackWithISRC(isrc, req.OutputDir, quality, req.FilenameFormat, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.UseAlbumTrackNumber, req.CoverURL, req.EmbedMaxQualityCover, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, spotifyURL, req.AllowFallback, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
+		sourceURL = downloader.SourceURL
+		sourceLabel = downloader.SourceLabel
+
+	default:
+		err = fmt.Errorf("unknown service: %s", req.Service)
+	}
+	return filename, sourceURL, sourceLabel, err
+}
+
 func (a *App) OpenFolder(path string) error {
 	if path == "" {
 		return fmt.Errorf("path is required")
@@ -1691,12 +1782,16 @@ func (a *App) GetDownloadQueueCounts() map[string]int {
 	return map[string]int{"queued": queued, "downloading": downloading}
 }
 
-func (a *App) ClearCompletedDownloads() {
-	backend.ClearDownloadQueue()
+// ClearCompletedDownloads drops finished rows. A failure to save the change
+// is returned, never reported as success.
+func (a *App) ClearCompletedDownloads() error {
+	return backend.ClearDownloadQueue()
 }
 
-func (a *App) ClearAllDownloads() {
-	backend.ClearAllDownloads()
+// ClearAllDownloads resets the queue. A failure to save the change is
+// returned, never reported as success.
+func (a *App) ClearAllDownloads() error {
+	return backend.ClearAllDownloads()
 }
 
 func (a *App) AddToDownloadQueue(spotifyID, trackName, artistName, albumName string) string {
@@ -1712,13 +1807,13 @@ func (a *App) SetQueuePaused(paused bool) {
 }
 
 // RemoveDownloadItems deletes queue rows by id.
-func (a *App) RemoveDownloadItems(ids []string) {
-	backend.RemoveDownloadItems(ids)
+func (a *App) RemoveDownloadItems(ids []string) error {
+	return backend.RemoveDownloadItems(ids)
 }
 
 // RequeueDownloadItems puts failed/skipped rows back to queued.
-func (a *App) RequeueDownloadItems(ids []string) {
-	backend.RequeueDownloadItems(ids)
+func (a *App) RequeueDownloadItems(ids []string) error {
+	return backend.RequeueDownloadItems(ids)
 }
 
 // GetQueueItemStatus returns a queue item's status ("" if removed).
@@ -1810,20 +1905,20 @@ func (a *App) ExportFailedDownloads() (string, error) {
 }
 
 func (a *App) CheckAPIStatus(apiType string, apiURL string) bool {
-	isOnline, err := runWithTimeout(checkOperationTimeout, func() (bool, error) {
+	isOnline, err := runWithTimeout(checkOperationTimeout, func(ctx context.Context) (bool, error) {
 		switch apiType {
 		case "tidal":
-			return checkGroupedAPIStatus("tidal", buildTidalStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "tidal", buildTidalStatusCheckURLs(apiURL)), nil
 		case "qobuz", "qbz":
-			return checkGroupedAPIStatus("qobuz", buildQobuzStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "qobuz", buildQobuzStatusCheckURLs(apiURL)), nil
 		case "amazon":
-			return checkGroupedAPIStatus("amazon", buildAmazonStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "amazon", buildAmazonStatusCheckURLs(apiURL)), nil
 		case "lrclib":
-			return checkGroupedAPIStatus("lrclib", buildLRCLIBStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "lrclib", buildLRCLIBStatusCheckURLs(apiURL)), nil
 		case "musicbrainz":
-			return checkGroupedAPIStatus("musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL)), nil
 		default:
-			return checkGroupedAPIStatus(apiType, []string{strings.TrimSpace(apiURL)}), nil
+			return checkGroupedAPIStatus(ctx, apiType, []string{strings.TrimSpace(apiURL)}), nil
 		}
 	})
 	if err != nil {
@@ -1842,20 +1937,20 @@ func (a *App) CheckAPIStatus(apiType string, apiURL string) bool {
 }
 
 func (a *App) CheckAPIStatusReport(apiType string, apiURL string) APIStatusReport {
-	report, err := runWithTimeout(checkOperationTimeout, func() (APIStatusReport, error) {
+	report, err := runWithTimeout(checkOperationTimeout, func(ctx context.Context) (APIStatusReport, error) {
 		switch apiType {
 		case "tidal":
-			return buildGroupedAPIStatusReport("tidal", buildTidalStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "tidal", buildTidalStatusCheckURLs(apiURL), false), nil
 		case "qobuz", "qbz":
-			return buildGroupedAPIStatusReport("qobuz", buildQobuzStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "qobuz", buildQobuzStatusCheckURLs(apiURL), false), nil
 		case "amazon":
-			return buildGroupedAPIStatusReport("amazon", buildAmazonStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "amazon", buildAmazonStatusCheckURLs(apiURL), false), nil
 		case "lrclib":
-			return buildGroupedAPIStatusReport("lrclib", buildLRCLIBStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "lrclib", buildLRCLIBStatusCheckURLs(apiURL), false), nil
 		case "musicbrainz":
-			return buildGroupedAPIStatusReport("musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL), false), nil
 		default:
-			return buildGroupedAPIStatusReport(apiType, []string{strings.TrimSpace(apiURL)}, false), nil
+			return buildGroupedAPIStatusReport(ctx, apiType, []string{strings.TrimSpace(apiURL)}, false), nil
 		}
 	})
 	if err != nil {
@@ -1874,7 +1969,7 @@ func (a *App) CheckAPIStatusReport(apiType string, apiURL string) APIStatusRepor
 	return report
 }
 
-func fetchKazooStatusPayload(statusURL string) (map[string]string, error) {
+func fetchKazooStatusPayload(ctx context.Context, statusURL string) (map[string]string, error) {
 	parsedURL, err := url.Parse(statusURL)
 	if err != nil {
 		return nil, err
@@ -1883,7 +1978,7 @@ func fetchKazooStatusPayload(statusURL string) (map[string]string, error) {
 	query.Set("t", fmt.Sprintf("%d", time.Now().UnixMilli()))
 	parsedURL.RawQuery = query.Encode()
 
-	req, err := http.NewRequest(http.MethodGet, parsedURL.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1928,8 +2023,8 @@ func (a *App) FetchKazooStatusPayload(kind string) (map[string]string, error) {
 		return nil, fmt.Errorf("unknown Kazoo status payload: %s", kind)
 	}
 
-	return runWithTimeout(checkOperationTimeout, func() (map[string]string, error) {
-		return fetchKazooStatusPayload(statusURL)
+	return runWithTimeout(checkOperationTimeout, func(ctx context.Context) (map[string]string, error) {
+		return fetchKazooStatusPayload(ctx, statusURL)
 	})
 }
 func (a *App) CheckCustomTidalAPI(apiURL string) bool {
@@ -2110,7 +2205,9 @@ func buildMusicBrainzStatusCheckURLs(apiURL string) []string {
 	return []string{fmt.Sprintf("%s/ws/2/recording?query=%s&fmt=json&limit=1", baseURL, url.QueryEscape(`recording:"Hello" AND artist:"Adele"`))}
 }
 
-func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
+// checkGroupedAPIStatus reports whether any target is online. The first
+// online answer cancels the remaining probes.
+func checkGroupedAPIStatus(ctx context.Context, apiType string, checkURLs []string) bool {
 	filtered := make([]string, 0, len(checkURLs))
 	for _, rawURL := range checkURLs {
 		url := strings.TrimSpace(rawURL)
@@ -2124,6 +2221,8 @@ func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
 		return false
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	results := make(chan bool, len(filtered))
 	var wg sync.WaitGroup
 
@@ -2131,7 +2230,7 @@ func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
 		wg.Add(1)
 		go func(target string) {
 			defer wg.Done()
-			results <- checkSingleAPIStatus(apiType, target)
+			results <- checkSingleAPIStatus(ctx, apiType, target)
 		}(checkURL)
 	}
 
@@ -2149,7 +2248,7 @@ func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
 	return false
 }
 
-func buildGroupedAPIStatusReport(apiType string, checkURLs []string, requireAll bool) APIStatusReport {
+func buildGroupedAPIStatusReport(ctx context.Context, apiType string, checkURLs []string, requireAll bool) APIStatusReport {
 	filtered := make([]string, 0, len(checkURLs))
 	for _, rawURL := range checkURLs {
 		target := strings.TrimSpace(rawURL)
@@ -2176,7 +2275,7 @@ func buildGroupedAPIStatusReport(apiType string, checkURLs []string, requireAll 
 		wg.Add(1)
 		go func(idx int, rawTarget string) {
 			defer wg.Done()
-			report.Details[idx] = checkSingleAPIStatusDetailed(apiType, rawTarget)
+			report.Details[idx] = checkSingleAPIStatusDetailed(ctx, apiType, rawTarget)
 		}(index, target)
 	}
 	wg.Wait()
@@ -2219,7 +2318,7 @@ func describeAPIStatusTarget(apiType string, checkURL string) string {
 	return strings.ToUpper(trimmedType)
 }
 
-func checkSingleAPIStatusDetailed(apiType string, checkURL string) APIStatusTargetResult {
+func checkSingleAPIStatusDetailed(ctx context.Context, apiType string, checkURL string) APIStatusTargetResult {
 	result := APIStatusTargetResult{
 		Target: strings.TrimSpace(checkURL),
 		Label:  describeAPIStatusTarget(apiType, checkURL),
@@ -2233,6 +2332,7 @@ func checkSingleAPIStatusDetailed(apiType string, checkURL string) APIStatusTarg
 		result.Message = fmt.Sprintf("failed to create request: %v", err)
 		return result
 	}
+	req = req.WithContext(ctx)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -2271,12 +2371,13 @@ func checkSingleAPIStatusDetailed(apiType string, checkURL string) APIStatusTarg
 	}
 }
 
-func checkSingleAPIStatus(apiType string, checkURL string) bool {
+func checkSingleAPIStatus(ctx context.Context, apiType string, checkURL string) bool {
 	client := &http.Client{Timeout: 4 * time.Second}
 	req, err := backend.NewRequestWithDefaultHeaders(http.MethodGet, checkURL, nil)
 	if err != nil {
 		return false
 	}
+	req = req.WithContext(ctx)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -2635,8 +2736,8 @@ func (a *App) CheckTrackAvailability(spotifyTrackID string) (string, error) {
 		return "", fmt.Errorf("spotify track ID is required")
 	}
 
-	return runWithTimeout(checkOperationTimeout, func() (string, error) {
-		client := backend.NewSongLinkClient()
+	return runWithTimeout(checkOperationTimeout, func(ctx context.Context) (string, error) {
+		client := backend.NewSongLinkClientContext(ctx)
 		availability, err := client.CheckTrackAvailability(spotifyTrackID)
 		if err != nil {
 			return "", err
@@ -2930,6 +3031,10 @@ type CheckFileExistenceRequest struct {
 	IncludeTrackNumber  bool   `json:"include_track_number,omitempty"`
 	AudioFormat         string `json:"audio_format,omitempty"`
 	RelativePath        string `json:"relative_path,omitempty"`
+	// Playlist context for the {playlist}/{creator} filename tokens, so the
+	// check looks for the same name the download would write.
+	PlaylistName  string `json:"playlist_name,omitempty"`
+	PlaylistOwner string `json:"playlist_owner,omitempty"`
 }
 
 type CheckFileExistenceResult struct {
@@ -3056,7 +3161,7 @@ func (a *App) CheckFilesExistence(outputDir string, rootDir string, tracks []Che
 					artistsForTokens = t.ArtistName
 				}
 				filenameFormat = backend.ApplyExtraFilenameTokens(filenameFormat, artistsForTokens, t.TotalTracks, t.TotalDiscs)
-				filenameFormat = backend.ApplyFilenameContextTokens(filenameFormat, t.Category, "", "", t.UPC)
+				filenameFormat = backend.ApplyFilenameContextTokens(filenameFormat, t.Category, t.PlaylistName, t.PlaylistOwner, t.UPC)
 			}
 			isrc := strings.TrimSpace(t.ISRC)
 			shouldResolveISRC := existingFileCheckMode == "isrc" || strings.Contains(filenameFormat, "{isrc}")
@@ -3084,8 +3189,8 @@ func (a *App) CheckFilesExistence(outputDir string, rootDir string, tracks []Che
 				t.AlbumArtist,
 				t.ReleaseDate,
 				filenameFormat,
-				"",
-				"",
+				t.PlaylistName,
+				t.PlaylistOwner,
 				t.IncludeTrackNumber,
 				trackNumber,
 				t.DiscNumber,

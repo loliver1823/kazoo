@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -149,7 +148,7 @@ func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality s
 		os.Remove(encryptedPath)
 	}()
 
-	dlReq, err := NewRequestWithDefaultHeaders(http.MethodGet, streamURL, nil)
+	dlReq, err := newDownloadRequest(streamURL)
 	if err != nil {
 		return "", err
 	}
@@ -213,9 +212,15 @@ func amazonRemuxWithFFmpeg(inputPath, outputPath, targetExt string) error {
 	}
 
 	runFFmpeg := func(args ...string) (string, error) {
-		cmd := exec.Command(ffmpegPath, args...)
+		cmd := DownloadCommand(ffmpegPath, args...)
 		setHideWindow(cmd)
 		output, err := cmd.CombinedOutput()
+		if err != nil {
+			if cancelErr := CheckDownloadCancelled(); cancelErr != nil {
+				os.Remove(outputPath) // killed mid-remux: drop the partial output
+				return string(output), cancelErr
+			}
+		}
 		return string(output), err
 	}
 
@@ -226,9 +231,14 @@ func amazonRemuxWithFFmpeg(inputPath, outputPath, targetExt string) error {
 	args = append(args, outputPath)
 
 	if output, err := runFFmpeg(args...); err != nil {
+		if IsDownloadCancelledError(err) {
+			return err
+		}
 		if targetExt == ".flac" {
 			if output2, err2 := runFFmpeg("-y", "-i", inputPath, "-map", "0:a:0", "-vn", "-c:a", "flac", outputPath); err2 == nil {
 				return nil
+			} else if IsDownloadCancelledError(err2) {
+				return err2
 			} else {
 				output = output2
 				err = err2

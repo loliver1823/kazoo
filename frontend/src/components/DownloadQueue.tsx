@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { X, Download, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw } from "lucide-react";
+import { X, Download, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
@@ -44,26 +44,32 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         const interval = setInterval(fetchQueue, 400);
         return () => clearInterval(interval);
     }, []);
+    const refreshQueue = async () => {
+        try {
+            setQueueInfo(await GetDownloadQueue());
+        }
+        catch (error) {
+            console.error("Failed to get download queue:", error);
+        }
+    };
     const handleClearHistory = async () => {
         try {
             await ClearCompletedDownloads();
-            const info = await GetDownloadQueue();
-            setQueueInfo(info);
         }
         catch (error) {
-            console.error("Failed to clear history:", error);
+            toast.error(`Failed to clear history: ${error}`);
         }
+        await refreshQueue();
     };
     const handleReset = async () => {
         try {
             await ClearAllDownloads();
-            const info = await GetDownloadQueue();
-            setQueueInfo(info);
             toast.success("Download queue reset");
         }
         catch (error) {
-            console.error("Failed to reset queue:", error);
+            toast.error(`Failed to reset queue: ${error}`);
         }
+        await refreshQueue();
     };
     const handleExportFailed = async () => {
         try {
@@ -189,17 +195,26 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         try {
             await RequeueDownloadItems(retryable.map((i: any) => i.id));
             setSelected(new Set());
-            const info = await GetDownloadQueue();
-            setQueueInfo(info);
-        } finally { setRetrying(false); }
+        } catch (error) {
+            toast.error(`Failed to retry: ${error}`);
+        } finally {
+            setRetrying(false);
+            await refreshQueue();
+        }
     };
 
     const removeSelected = async () => {
         if (!selectedItems.length) return;
-        await RemoveDownloadItems(selectedItems.map((i: any) => i.id));
-        setSelected(new Set());
-        const info = await GetDownloadQueue();
-        setQueueInfo(info);
+        // An active download is cancelled and removed once it has stopped;
+        // the call returns when that has happened.
+        if (selectedItems.some((i) => i.status === "downloading")) toast.info("Stopping the download before removing it…");
+        try {
+            await RemoveDownloadItems(selectedItems.map((i: any) => i.id));
+            setSelected(new Set());
+        } catch (error) {
+            toast.error(`Failed to remove: ${error}`);
+        }
+        await refreshQueue();
     };
 
     const togglePause = async () => {
@@ -255,6 +270,13 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           </div>
         </div>
 
+
+        {queueInfo.persist_error && (
+          <div role="alert" className="flex items-start gap-2 mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-300">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5"/>
+            <span>Queue changes are not being saved — they will be lost on restart. {queueInfo.persist_error}</span>
+          </div>
+        )}
 
         {(queueInfo as any).paused && (
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-sm text-blue-600 dark:text-blue-300">
