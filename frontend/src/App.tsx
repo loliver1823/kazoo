@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useCallback, useLayoutEffect, useRef } from "react";
+﻿import { useState, useEffect, useCallback, useLayoutEffect, useRef, lazy, Suspense } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { ArrowUp } from "lucide-react";
@@ -19,15 +19,8 @@ import { PlaylistInfo } from "@/components/PlaylistInfo";
 import { ArtistInfo } from "@/components/ArtistInfo";
 import { DownloadQueue, QueuePage } from "@/components/DownloadQueue";
 import { CooldownBanner } from "@/components/CooldownBanner";
-import { AudioAnalysisPage } from "@/components/AudioAnalysisPage";
-import { AudioConverterPage } from "@/components/AudioConverterPage";
-import { AudioResamplerPage } from "@/components/AudioResamplerPage";
-import { FileManagerPage } from "@/components/FileManagerPage";
-import { LibraryPage } from "@/components/LibraryPage";
-import { PlaylistSyncPage } from "@/components/PlaylistSyncPage";
-import { LyricsManagerPage } from "@/components/LyricsManagerPage";
-import { SettingsPage } from "@/components/SettingsPage";
-import { DebugLoggerPage } from "@/components/DebugLoggerPage";
+import { PageErrorBoundary } from "@/components/PageErrorBoundary";
+import { Spinner } from "@/components/ui/spinner";
 import { PlayerBar } from "@/components/PlayerBar";
 import { usePlayer, toggle, hasCurrentTrack } from "@/lib/player";
 import { useDownload } from "@/hooks/useDownload";
@@ -39,6 +32,22 @@ import { ensureApiStatusCheckStarted } from "@/lib/api-status";
 import { useDownloadQueueDialog } from "@/hooks/useDownloadQueueDialog";
 import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 import { buildPlaylistFolderName } from "@/lib/playlist";
+// Sidebar pages are split into their own chunks and fetched on first visit
+// (AUD-034); the search/download view and app chrome stay in the main chunk.
+const LibraryPage = lazy(() => import("@/components/LibraryPage").then((m) => ({ default: m.LibraryPage })));
+const PlaylistSyncPage = lazy(() => import("@/components/PlaylistSyncPage").then((m) => ({ default: m.PlaylistSyncPage })));
+const SettingsPage = lazy(() => import("@/components/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const DebugLoggerPage = lazy(() => import("@/components/DebugLoggerPage").then((m) => ({ default: m.DebugLoggerPage })));
+const AudioAnalysisPage = lazy(() => import("@/components/AudioAnalysisPage").then((m) => ({ default: m.AudioAnalysisPage })));
+const AudioConverterPage = lazy(() => import("@/components/AudioConverterPage").then((m) => ({ default: m.AudioConverterPage })));
+const AudioResamplerPage = lazy(() => import("@/components/AudioResamplerPage").then((m) => ({ default: m.AudioResamplerPage })));
+const FileManagerPage = lazy(() => import("@/components/FileManagerPage").then((m) => ({ default: m.FileManagerPage })));
+const LyricsManagerPage = lazy(() => import("@/components/LyricsManagerPage").then((m) => ({ default: m.LyricsManagerPage })));
+function PageFallback() {
+    return (<div className="flex h-full min-h-48 items-center justify-center">
+            <Spinner className="h-6 w-6 text-muted-foreground"/>
+        </div>);
+}
 function AppContent() {
     const [currentPage, setCurrentPage] = useState<PageType>("library");
     const contentScrollRef = useRef<HTMLDivElement | null>(null);
@@ -527,15 +536,19 @@ function AppContent() {
 
 
             <div ref={contentScrollRef} className={`fixed top-10 right-0 left-14 overflow-x-hidden ${playerActive ? "bottom-[88px]" : "bottom-0"} ${currentPage === "library" ? "overflow-y-hidden" : "overflow-y-auto"}`}>
-                {currentPage === "library" ? (
-                    renderPage()
-                ) : (
-                    <div className="p-4 md:p-8">
-                        <div className="max-w-4xl mx-auto space-y-6">
-                            {renderPage()}
-                        </div>
-                    </div>
-                )}
+                <PageErrorBoundary resetKey={currentPage}>
+                    <Suspense fallback={<PageFallback />}>
+                        {currentPage === "library" ? (
+                            renderPage()
+                        ) : (
+                            <div className="p-4 md:p-8">
+                                <div className="max-w-4xl mx-auto space-y-6">
+                                    {renderPage()}
+                                </div>
+                            </div>
+                        )}
+                    </Suspense>
+                </PageErrorBoundary>
             </div>
 
             <PlayerBar />

@@ -2863,13 +2863,10 @@ func (a *App) ReadTextFile(filePath string) (string, error) {
 	return string(content), nil
 }
 
+// ReadFileAsBase64 feeds the frontend audio analyzer (its only caller); the
+// read is size-capped in backend/analysis.go (AUD-017).
 func (a *App) ReadFileAsBase64(filePath string) (string, error) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", err
-	}
-
-	return base64.StdEncoding.EncodeToString(content), nil
+	return backend.ReadFileForAnalysisBase64(filePath)
 }
 
 func (a *App) DecodeAudioForAnalysis(filePath string) (*backend.AnalysisDecodeResponse, error) {

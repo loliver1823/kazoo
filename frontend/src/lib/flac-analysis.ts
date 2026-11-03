@@ -9,6 +9,79 @@ const DEFAULT_PARAMS: SpectrumParams = {
 };
 const MAX_SPECTRUM_FRAMES = 2200;
 const METRICS_CHUNK_SIZE = 262144;
+// Analysis resource bounds (AUD-017). The whole file is held in memory and
+// WebAudio decodes every channel to Float32 before anything is measured, so
+// inputs are refused before they are read or decoded when they would exceed
+// these. MAX_ANALYSIS_FILE_BYTES and MAX_ANALYSIS_PCM_BYTES mirror
+// MaxAnalysisFileBytes / MaxAnalysisPCMBytes in backend/analysis.go.
+export const MAX_ANALYSIS_FILE_BYTES = 256 * 1024 * 1024;
+// Decoded samples summed over channels (1 GiB as Float32): stereo is about
+// 50 min at 44.1 kHz, 23 min at 96 kHz, 11.6 min at 192 kHz.
+export const MAX_ANALYSIS_DECODED_SAMPLES = 2 ** 28;
+// Mono s16le PCM returned by the FFmpeg fallback.
+export const MAX_ANALYSIS_PCM_BYTES = 256 * 1024 * 1024;
+export class AnalysisLimitError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "AnalysisLimitError";
+    }
+}
+// The browser decoder rejected the audio. Carries the metadata parsed before
+// decoding because decodeAudioData detaches (consumes) the input buffer.
+export class AudioDecodeError extends Error {
+    readonly metadata: ParsedAudioMetadata;
+    constructor(message: string, metadata: ParsedAudioMetadata, options?: { cause?: unknown }) {
+        super(message, options);
+        this.name = "AudioDecodeError";
+        this.metadata = metadata;
+    }
+}
+function formatMiB(bytes: number): string {
+    return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}
+export function assertAnalysisByteLimit(bytes: number, limit: number, what: string): void {
+    if (bytes > limit) {
+        throw new AnalysisLimitError(`${what} is too large to analyze (${formatMiB(bytes)}; limit ${formatMiB(limit)})`);
+    }
+}
+export function assertDecodedSampleBudget(samples: number, limit = MAX_ANALYSIS_DECODED_SAMPLES): void {
+    if (samples > limit) {
+        const millions = (n: number) => Math.round(n / 1e6);
+        throw new AnalysisLimitError(`Audio is too long to analyze (${millions(samples)}M samples across channels; limit ${millions(limit)}M, about 50 min of 44.1 kHz stereo)`);
+    }
+}
+// Samples (frames x channels) the browser decoder will produce, from the
+// container headers; 0 when the headers do not say.
+export function estimateDecodedSamples(metadata: ParsedAudioMetadata): number {
+    const frames = metadata.totalSamples > 0
+        ? metadata.totalSamples
+        : (metadata.duration > 0 && metadata.sampleRate > 0 ? Math.ceil(metadata.duration * metadata.sampleRate) : 0);
+    return frames * Math.max(1, metadata.channels);
+}
+// Decodes base64 in chunks, yielding to the UI. The output size is known up
+// front, so an oversized payload is refused before anything is allocated.
+export async function base64ToArrayBuffer(base64: string, shouldCancel?: AnalysisCancelCheck, maxBytes = Number.POSITIVE_INFINITY): Promise<ArrayBuffer> {
+    const comma = base64.indexOf(",");
+    const clean = comma >= 0 ? base64.slice(comma + 1) : base64;
+    const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+    const outputLength = Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+    assertAnalysisByteLimit(outputLength, maxBytes, "Audio data");
+    const bytes = new Uint8Array(outputLength);
+    const chunkSize = 4 * 16384;
+    let writeOffset = 0;
+    for (let offset = 0; offset < clean.length; offset += chunkSize) {
+        throwIfCancelled(shouldCancel);
+        const chunk = clean.slice(offset, Math.min(clean.length, offset + chunkSize));
+        const binary = atob(chunk);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[writeOffset++] = binary.charCodeAt(i);
+        }
+        if ((offset / chunkSize) % 4 === 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+    }
+    return bytes.buffer;
+}
 const AAC_SAMPLE_RATES = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000,
     22050, 16000, 12000, 11025, 8000, 7350,
@@ -642,6 +715,7 @@ function createAnalysisAudioContext(sampleRate: number): AudioContext {
 }
 export async function analyzeAudioFile(file: File, params: SpectrumParams = DEFAULT_PARAMS, onProgress?: AnalysisProgressCallback, shouldCancel?: AnalysisCancelCheck): Promise<FrontendAnalysisPayload> {
     throwIfCancelled(shouldCancel);
+    assertAnalysisByteLimit(file.size, MAX_ANALYSIS_FILE_BYTES, "File");
     reportProgress(onProgress, "read", 2, "Reading file...");
     const arrayBuffer = await file.arrayBuffer();
     throwIfCancelled(shouldCancel);
@@ -657,14 +731,29 @@ export async function analyzeAudioFile(file: File, params: SpectrumParams = DEFA
 }
 export async function analyzeAudioArrayBuffer(input: AudioArrayBufferInput, params: SpectrumParams = DEFAULT_PARAMS, onProgress?: AnalysisProgressCallback, shouldCancel?: AnalysisCancelCheck): Promise<FrontendAnalysisPayload> {
     throwIfCancelled(shouldCancel);
+    assertAnalysisByteLimit(input.arrayBuffer.byteLength, MAX_ANALYSIS_FILE_BYTES, "File");
     reportProgress(onProgress, "parse", 5, "Parsing audio metadata...");
     const metadata = parseAudioMetadataFromInput(input);
+    // Refuse before decoding when the headers already say it is too long.
+    assertDecodedSampleBudget(estimateDecodedSamples(metadata));
     throwIfCancelled(shouldCancel);
     reportProgress(onProgress, "decode", 15, "Decoding audio stream...");
     const audioContext = createAnalysisAudioContext(metadata.sampleRate);
     try {
-        const audioBuffer = await audioContext.decodeAudioData(input.arrayBuffer.slice(0));
+        let audioBuffer: AudioBuffer;
+        try {
+            // Hand the buffer over instead of copying it: decodeAudioData
+            // detaches it, and callers only need the metadata afterwards.
+            audioBuffer = await audioContext.decodeAudioData(input.arrayBuffer);
+        }
+        catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new AudioDecodeError(`Browser could not decode audio: ${reason}`, metadata, { cause: error });
+        }
         throwIfCancelled(shouldCancel);
+        // Headers can omit or understate the length: check what was decoded
+        // before measuring and retaining it.
+        assertDecodedSampleBudget(audioBuffer.length * audioBuffer.numberOfChannels);
         reportProgress(onProgress, "decode", 35, "Audio decoded");
         const samples = audioBuffer.getChannelData(0);
         return analyzeDecodedSamples(input, metadata, samples, params, onProgress, shouldCancel, audioBuffer.duration);

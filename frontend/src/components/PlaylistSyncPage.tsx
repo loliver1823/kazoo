@@ -15,21 +15,12 @@ import { useDownload } from "@/hooks/useDownload";
 import type { TrackMetadata } from "@/types/api";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "@/components/ui/context-menu";
 import { FindLibraryArtistName, FindLibraryAlbum } from "../../wailsjs/go/main/App";
-import { openLibraryArtist, openLibraryAlbum } from "@/components/LibraryPage";
+import { openLibraryArtist, openLibraryAlbum, takePendingPlaylistUrl } from "@/lib/page-links";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
 
 type Synced = backend.SyncedPlaylist;
 type Detail = backend.SyncedPlaylistDetail;
 type Match = backend.MatchedTrack;
-
-// Other views (search results, profile playlists, On Spotify cards) land here:
-// stash the playlist URL, then tell App to switch to the Playlist Sync page.
-// Opening is metadata-style — retrieved and cached, NOT added to the sync list.
-let pendingOpenUrl: string | null = null;
-export function openSpotifyPlaylistView(url: string) {
-    pendingOpenUrl = url;
-    window.dispatchEvent(new CustomEvent("kazoo:open-playlist-sync"));
-}
 
 function fmtDuration(ms: number): string {
     const s = Math.round(ms / 1000);
@@ -66,9 +57,8 @@ export function PlaylistSyncPage() {
     // were already mounted when it was pushed).
     useEffect(() => {
         const consume = () => {
-            if (pendingOpenUrl != null) {
-                const u = pendingOpenUrl;
-                pendingOpenUrl = null;
+            const u = takePendingPlaylistUrl();
+            if (u != null) {
                 setFromExternal(true);
                 setDetail(null);
                 setLoadingDetail(true);

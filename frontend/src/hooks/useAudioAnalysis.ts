@@ -2,7 +2,8 @@ import { useState, useCallback, useRef, useEffect, type MutableRefObject } from 
 import type { AnalysisResult } from "@/types/api";
 import { logger } from "@/lib/logger";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { analyzeAudioArrayBuffer, analyzeAudioFile, analyzeDecodedSamples, analyzeSpectrumFromSamples, parseAudioMetadataFromInput, pcm16MonoArrayBufferToFloat32Samples, type AnalysisProgress, type FrontendAnalysisPayload, type ParsedAudioMetadata, } from "@/lib/flac-analysis";
+import { analyzeAudioArrayBuffer, analyzeAudioFile, analyzeDecodedSamples, analyzeSpectrumFromSamples, AudioDecodeError, base64ToArrayBuffer, MAX_ANALYSIS_FILE_BYTES, MAX_ANALYSIS_PCM_BYTES, pcm16MonoArrayBufferToFloat32Samples, type AnalysisProgress, type FrontendAnalysisPayload, type ParsedAudioMetadata, } from "@/lib/flac-analysis";
+import { AnalysisSampleCache, SESSION_SAMPLE_CACHE_BYTES } from "@/lib/analysis-sample-cache";
 import { loadAudioAnalysisPreferences } from "@/lib/audio-analysis-preferences";
 type WindowFunction = "hann" | "hamming" | "blackman" | "rectangular";
 function toWindowFunction(value: string): WindowFunction {
@@ -20,37 +21,13 @@ function fileNameFromPath(filePath: string): string {
     const parts = filePath.split(/[/\\]/);
     return parts[parts.length - 1] || filePath;
 }
-function nextUiTick(): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, 0));
-}
-async function base64ToArrayBuffer(base64: string, shouldCancel?: () => boolean): Promise<ArrayBuffer> {
-    const clean = base64.includes(",") ? base64.split(",")[1] : base64;
-    const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
-    const outputLength = Math.floor((clean.length * 3) / 4) - padding;
-    const bytes = new Uint8Array(outputLength);
-    const chunkSize = 4 * 16384;
-    let writeOffset = 0;
-    for (let offset = 0; offset < clean.length; offset += chunkSize) {
-        if (shouldCancel?.()) {
-            throw new Error("Analysis cancelled");
-        }
-        const chunk = clean.slice(offset, Math.min(clean.length, offset + chunkSize));
-        const binary = atob(chunk);
-        for (let i = 0; i < binary.length; i++) {
-            bytes[writeOffset++] = binary.charCodeAt(i);
-        }
-        if ((offset / chunkSize) % 4 === 0) {
-            await nextUiTick();
-        }
-    }
-    return bytes.buffer;
-}
 let sessionResult: AnalysisResult | null = null;
 let sessionSelectedFilePath = "";
 let sessionError: string | null = null;
 let sessionSamples: Float32Array | null = null;
 let sessionCurrentAnalysisKey = "";
-const sessionSamplesByKey = new Map<string, Float32Array>();
+// Bounded LRU (AUD-017): a batch no longer keeps every file's samples.
+const sessionSamplesByKey = new AnalysisSampleCache(SESSION_SAMPLE_CACHE_BYTES);
 interface ProgressState {
     percent: number;
     message: string;
@@ -111,9 +88,6 @@ function toProgressState(progress: AnalysisProgress): ProgressState {
         percent: Math.round(Math.max(0, Math.min(100, progress.percent))),
         message: progress.message,
     };
-}
-function isDecodeFailure(error: unknown): boolean {
-    return error instanceof Error && /decode/i.test(error.message);
 }
 function mergeBackendDecodedMetadata(parsed: ParsedAudioMetadata, decoded: BackendAnalysisDecodeResponse): ParsedAudioMetadata {
     const sampleRate = decoded.sample_rate > 0 ? decoded.sample_rate : parsed.sampleRate;
@@ -300,7 +274,7 @@ export function useAudioAnalysis() {
                 percent: 10,
                 message: "File loaded",
             });
-            const arrayBuffer = await base64ToArrayBuffer(base64Data, () => token.cancelled);
+            const arrayBuffer = await base64ToArrayBuffer(base64Data, () => token.cancelled, MAX_ANALYSIS_FILE_BYTES);
             base64Data = "";
             if (token.cancelled) {
                 return {
@@ -338,7 +312,9 @@ export function useAudioAnalysis() {
                 payload = await analyzeAudioArrayBuffer(input, analysisParams, updateProgress, () => token.cancelled);
             }
             catch (err) {
-                if (!isDecodeFailure(err)) {
+                // Only a browser decode failure falls back to FFmpeg; size
+                // limits and parse errors are final.
+                if (!(err instanceof AudioDecodeError)) {
                     throw err;
                 }
                 const decodeAudioForAnalysis = (window as WailsWindow).go?.main?.App?.DecodeAudioForAnalysis;
@@ -362,11 +338,13 @@ export function useAudioAnalysis() {
                     percent: 24,
                     message: "Decoding audio with FFmpeg...",
                 });
-                const pcmBase64 = decoded.pcm_base64 || "";
+                let pcmBase64 = decoded.pcm_base64 || "";
+                decoded.pcm_base64 = "";
                 if (!pcmBase64) {
-                    throw new Error("FFmpeg analysis decode returned no PCM data");
+                    throw new Error("FFmpeg analysis decode returned no PCM data", { cause: err });
                 }
-                const pcmBuffer = await base64ToArrayBuffer(pcmBase64, () => token.cancelled);
+                let pcmBuffer: ArrayBuffer | null = await base64ToArrayBuffer(pcmBase64, () => token.cancelled, MAX_ANALYSIS_PCM_BYTES);
+                pcmBase64 = "";
                 if (token.cancelled) {
                     return {
                         result: null,
@@ -374,9 +352,11 @@ export function useAudioAnalysis() {
                         cancelled: true,
                     };
                 }
-                const parsedMetadata = parseAudioMetadataFromInput(input);
-                const mergedMetadata = mergeBackendDecodedMetadata(parsedMetadata, decoded);
+                // The browser decoder consumed the file buffer; reuse the
+                // metadata it parsed beforehand.
+                const mergedMetadata = mergeBackendDecodedMetadata(err.metadata, decoded);
                 const samples = pcm16MonoArrayBufferToFloat32Samples(pcmBuffer);
+                pcmBuffer = null;
                 payload = await analyzeDecodedSamples(input, mergedMetadata, samples, analysisParams, updateProgress, () => token.cancelled, mergedMetadata.duration);
             }
             if (token.cancelled) {
@@ -464,7 +444,13 @@ export function useAudioAnalysis() {
             : DEFAULT_PROGRESS_STATE);
     }, []);
     const reAnalyzeSpectrum = useCallback(async (fftSize: number, windowFunction: string) => {
-        if (!result || !samplesRef.current) {
+        if (!result) {
+            return null;
+        }
+        if (!samplesRef.current) {
+            toast.info("Re-run analysis to change spectrum settings", {
+                description: "Decoded audio for this file was released to keep memory use bounded.",
+            });
             return null;
         }
         const token = createToken(spectrumTokenRef);
