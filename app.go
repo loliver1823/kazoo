@@ -127,7 +127,10 @@ func (a *App) GetCommunityBreakStatuses() map[string]CommunityBreakStatus {
 	return results
 }
 
-const checkOperationTimeout = 10 * time.Second
+// checkOperationTimeout bounds the status and availability checks. A
+// variable so tests can exercise the timeout path quickly.
+var checkOperationTimeout = 10 * time.Second
+
 const kazooNextStatusURL = "https://gist.githubusercontent.com/afkarxyz/6e57cd362cbd67f889e3a91a76254a5e/raw"
 const kazooCurrentStatusURL = "https://gist.githubusercontent.com/afkarxyz/7e392bc94ec2faaf74ef7d80025636eb/raw"
 const kazooStatusPayloadMaxBytes = 128 * 1024
@@ -156,18 +159,35 @@ type timedResult[T any] struct {
 	err   error
 }
 
-func runWithTimeout[T any](timeout time.Duration, fn func() (T, error)) (T, error) {
+// timeoutUnwindGrace is how long a timed-out runWithTimeout waits for its
+// cancelled work to unwind before returning anyway.
+var timeoutUnwindGrace = 2 * time.Second
+
+// runWithTimeout runs fn with a context that is cancelled at the deadline.
+// fn must pass ctx to its HTTP requests and subprocesses: on timeout the
+// work is cancelled, not abandoned, and the call returns once it has
+// unwound (bounded by timeoutUnwindGrace), so repeated timeouts cannot pile
+// up goroutines, connections or processes.
+func runWithTimeout[T any](timeout time.Duration, fn func(ctx context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	resultCh := make(chan timedResult[T], 1)
 
 	go func() {
-		value, err := fn()
+		value, err := fn(ctx)
 		resultCh <- timedResult[T]{value: value, err: err}
 	}()
 
 	select {
 	case result := <-resultCh:
 		return result.value, result.err
-	case <-time.After(timeout):
+	case <-ctx.Done():
+		grace := time.NewTimer(timeoutUnwindGrace)
+		defer grace.Stop()
+		select {
+		case <-resultCh:
+		case <-grace.C:
+		}
 		var zero T
 		return zero, fmt.Errorf("operation timed out after %s", timeout)
 	}
@@ -1409,7 +1429,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 
 		if req.Service == "qobuz" {
 			go func() {
-				client := backend.NewSongLinkClient()
+				client := backend.NewSongLinkClientContext(itemCtx)
 				isrc, err := client.GetISRCDirect(req.SpotifyID)
 				if err != nil {
 					backend.Dbgf("Warning: failed to resolve ISRC for Qobuz: %v\n", err)
@@ -1892,20 +1912,20 @@ func (a *App) ExportFailedDownloads() (string, error) {
 }
 
 func (a *App) CheckAPIStatus(apiType string, apiURL string) bool {
-	isOnline, err := runWithTimeout(checkOperationTimeout, func() (bool, error) {
+	isOnline, err := runWithTimeout(checkOperationTimeout, func(ctx context.Context) (bool, error) {
 		switch apiType {
 		case "tidal":
-			return checkGroupedAPIStatus("tidal", buildTidalStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "tidal", buildTidalStatusCheckURLs(apiURL)), nil
 		case "qobuz", "qbz":
-			return checkGroupedAPIStatus("qobuz", buildQobuzStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "qobuz", buildQobuzStatusCheckURLs(apiURL)), nil
 		case "amazon":
-			return checkGroupedAPIStatus("amazon", buildAmazonStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "amazon", buildAmazonStatusCheckURLs(apiURL)), nil
 		case "lrclib":
-			return checkGroupedAPIStatus("lrclib", buildLRCLIBStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "lrclib", buildLRCLIBStatusCheckURLs(apiURL)), nil
 		case "musicbrainz":
-			return checkGroupedAPIStatus("musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL)), nil
+			return checkGroupedAPIStatus(ctx, "musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL)), nil
 		default:
-			return checkGroupedAPIStatus(apiType, []string{strings.TrimSpace(apiURL)}), nil
+			return checkGroupedAPIStatus(ctx, apiType, []string{strings.TrimSpace(apiURL)}), nil
 		}
 	})
 	if err != nil {
@@ -1924,20 +1944,20 @@ func (a *App) CheckAPIStatus(apiType string, apiURL string) bool {
 }
 
 func (a *App) CheckAPIStatusReport(apiType string, apiURL string) APIStatusReport {
-	report, err := runWithTimeout(checkOperationTimeout, func() (APIStatusReport, error) {
+	report, err := runWithTimeout(checkOperationTimeout, func(ctx context.Context) (APIStatusReport, error) {
 		switch apiType {
 		case "tidal":
-			return buildGroupedAPIStatusReport("tidal", buildTidalStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "tidal", buildTidalStatusCheckURLs(apiURL), false), nil
 		case "qobuz", "qbz":
-			return buildGroupedAPIStatusReport("qobuz", buildQobuzStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "qobuz", buildQobuzStatusCheckURLs(apiURL), false), nil
 		case "amazon":
-			return buildGroupedAPIStatusReport("amazon", buildAmazonStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "amazon", buildAmazonStatusCheckURLs(apiURL), false), nil
 		case "lrclib":
-			return buildGroupedAPIStatusReport("lrclib", buildLRCLIBStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "lrclib", buildLRCLIBStatusCheckURLs(apiURL), false), nil
 		case "musicbrainz":
-			return buildGroupedAPIStatusReport("musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL), false), nil
+			return buildGroupedAPIStatusReport(ctx, "musicbrainz", buildMusicBrainzStatusCheckURLs(apiURL), false), nil
 		default:
-			return buildGroupedAPIStatusReport(apiType, []string{strings.TrimSpace(apiURL)}, false), nil
+			return buildGroupedAPIStatusReport(ctx, apiType, []string{strings.TrimSpace(apiURL)}, false), nil
 		}
 	})
 	if err != nil {
@@ -1956,7 +1976,7 @@ func (a *App) CheckAPIStatusReport(apiType string, apiURL string) APIStatusRepor
 	return report
 }
 
-func fetchKazooStatusPayload(statusURL string) (map[string]string, error) {
+func fetchKazooStatusPayload(ctx context.Context, statusURL string) (map[string]string, error) {
 	parsedURL, err := url.Parse(statusURL)
 	if err != nil {
 		return nil, err
@@ -1965,7 +1985,7 @@ func fetchKazooStatusPayload(statusURL string) (map[string]string, error) {
 	query.Set("t", fmt.Sprintf("%d", time.Now().UnixMilli()))
 	parsedURL.RawQuery = query.Encode()
 
-	req, err := http.NewRequest(http.MethodGet, parsedURL.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2010,8 +2030,8 @@ func (a *App) FetchKazooStatusPayload(kind string) (map[string]string, error) {
 		return nil, fmt.Errorf("unknown Kazoo status payload: %s", kind)
 	}
 
-	return runWithTimeout(checkOperationTimeout, func() (map[string]string, error) {
-		return fetchKazooStatusPayload(statusURL)
+	return runWithTimeout(checkOperationTimeout, func(ctx context.Context) (map[string]string, error) {
+		return fetchKazooStatusPayload(ctx, statusURL)
 	})
 }
 func (a *App) CheckCustomTidalAPI(apiURL string) bool {
@@ -2192,7 +2212,9 @@ func buildMusicBrainzStatusCheckURLs(apiURL string) []string {
 	return []string{fmt.Sprintf("%s/ws/2/recording?query=%s&fmt=json&limit=1", baseURL, url.QueryEscape(`recording:"Hello" AND artist:"Adele"`))}
 }
 
-func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
+// checkGroupedAPIStatus reports whether any target is online. The first
+// online answer cancels the remaining probes.
+func checkGroupedAPIStatus(ctx context.Context, apiType string, checkURLs []string) bool {
 	filtered := make([]string, 0, len(checkURLs))
 	for _, rawURL := range checkURLs {
 		url := strings.TrimSpace(rawURL)
@@ -2206,6 +2228,8 @@ func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
 		return false
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	results := make(chan bool, len(filtered))
 	var wg sync.WaitGroup
 
@@ -2213,7 +2237,7 @@ func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
 		wg.Add(1)
 		go func(target string) {
 			defer wg.Done()
-			results <- checkSingleAPIStatus(apiType, target)
+			results <- checkSingleAPIStatus(ctx, apiType, target)
 		}(checkURL)
 	}
 
@@ -2231,7 +2255,7 @@ func checkGroupedAPIStatus(apiType string, checkURLs []string) bool {
 	return false
 }
 
-func buildGroupedAPIStatusReport(apiType string, checkURLs []string, requireAll bool) APIStatusReport {
+func buildGroupedAPIStatusReport(ctx context.Context, apiType string, checkURLs []string, requireAll bool) APIStatusReport {
 	filtered := make([]string, 0, len(checkURLs))
 	for _, rawURL := range checkURLs {
 		target := strings.TrimSpace(rawURL)
@@ -2258,7 +2282,7 @@ func buildGroupedAPIStatusReport(apiType string, checkURLs []string, requireAll 
 		wg.Add(1)
 		go func(idx int, rawTarget string) {
 			defer wg.Done()
-			report.Details[idx] = checkSingleAPIStatusDetailed(apiType, rawTarget)
+			report.Details[idx] = checkSingleAPIStatusDetailed(ctx, apiType, rawTarget)
 		}(index, target)
 	}
 	wg.Wait()
@@ -2301,7 +2325,7 @@ func describeAPIStatusTarget(apiType string, checkURL string) string {
 	return strings.ToUpper(trimmedType)
 }
 
-func checkSingleAPIStatusDetailed(apiType string, checkURL string) APIStatusTargetResult {
+func checkSingleAPIStatusDetailed(ctx context.Context, apiType string, checkURL string) APIStatusTargetResult {
 	result := APIStatusTargetResult{
 		Target: strings.TrimSpace(checkURL),
 		Label:  describeAPIStatusTarget(apiType, checkURL),
@@ -2315,6 +2339,7 @@ func checkSingleAPIStatusDetailed(apiType string, checkURL string) APIStatusTarg
 		result.Message = fmt.Sprintf("failed to create request: %v", err)
 		return result
 	}
+	req = req.WithContext(ctx)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -2353,12 +2378,13 @@ func checkSingleAPIStatusDetailed(apiType string, checkURL string) APIStatusTarg
 	}
 }
 
-func checkSingleAPIStatus(apiType string, checkURL string) bool {
+func checkSingleAPIStatus(ctx context.Context, apiType string, checkURL string) bool {
 	client := &http.Client{Timeout: 4 * time.Second}
 	req, err := backend.NewRequestWithDefaultHeaders(http.MethodGet, checkURL, nil)
 	if err != nil {
 		return false
 	}
+	req = req.WithContext(ctx)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -2708,8 +2734,8 @@ func (a *App) CheckTrackAvailability(spotifyTrackID string) (string, error) {
 		return "", fmt.Errorf("spotify track ID is required")
 	}
 
-	return runWithTimeout(checkOperationTimeout, func() (string, error) {
-		client := backend.NewSongLinkClient()
+	return runWithTimeout(checkOperationTimeout, func(ctx context.Context) (string, error) {
+		client := backend.NewSongLinkClientContext(ctx)
 		availability, err := client.CheckTrackAvailability(spotifyTrackID)
 		if err != nil {
 			return "", err

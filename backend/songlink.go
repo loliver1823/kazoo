@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,6 +23,9 @@ var (
 
 type SongLinkClient struct {
 	client *http.Client
+	// ctx, when set, bounds every request the client makes, including the
+	// helpers that use clients of their own (NewSongLinkClientContext).
+	ctx context.Context
 }
 
 type SongLinkURLs struct {
@@ -85,6 +89,21 @@ func NewSongLinkClient() *SongLinkClient {
 	}
 }
 
+// NewSongLinkClientContext is NewSongLinkClient bound to ctx: cancelling
+// ctx (or its deadline passing) stops every lookup the client makes.
+func NewSongLinkClientContext(ctx context.Context) *SongLinkClient {
+	return &SongLinkClient{client: NewContextHTTPClient(ctx, 30*time.Second), ctx: ctx}
+}
+
+// httpClient returns a client with the given timeout, bound to the
+// client's context when it has one.
+func (s *SongLinkClient) httpClient(timeout time.Duration) *http.Client {
+	if s.ctx != nil {
+		return NewContextHTTPClient(s.ctx, timeout)
+	}
+	return &http.Client{Timeout: timeout}
+}
+
 func (s *SongLinkClient) GetAllURLsFromSpotify(spotifyTrackID string, region string) (*SongLinkURLs, error) {
 	links, err := s.resolveSpotifyTrackLinks(spotifyTrackID, region)
 	if err != nil && (links == nil || (links.TidalURL == "" && links.AmazonURL == "")) {
@@ -130,7 +149,7 @@ func (s *SongLinkClient) CheckTrackAvailability(spotifyTrackID string) (*TrackAv
 	}
 
 	if isrc == "" && availability.DeezerURL != "" {
-		if resolvedISRC, deezerErr := getDeezerISRC(availability.DeezerURL); deezerErr == nil {
+		if resolvedISRC, deezerErr := getDeezerISRC(s.httpClient(10*time.Second), availability.DeezerURL); deezerErr == nil {
 			isrc = resolvedISRC
 		}
 	}
@@ -144,7 +163,7 @@ func (s *SongLinkClient) CheckTrackAvailability(spotifyTrackID string) (*TrackAv
 	}
 
 	if isrc != "" {
-		availability.Qobuz, availability.QobuzURL = checkQobuzAvailability(isrc)
+		availability.Qobuz, availability.QobuzURL = checkQobuzAvailability(s.httpClient(20*time.Second), isrc)
 	}
 
 	if availability.Tidal || availability.Amazon || availability.Deezer || availability.Qobuz {
@@ -210,7 +229,7 @@ func qobuzAlbumSlugURL(albumTitle string, albumID string) string {
 	return fmt.Sprintf("https://www.qobuz.com/album/%s/%s", slug, albumID)
 }
 
-func checkQobuzAvailability(isrc string) (bool, string) {
+func checkQobuzAvailability(client *http.Client, isrc string) (bool, string) {
 	var searchResp struct {
 		Tracks struct {
 			Total int                      `json:"total"`
@@ -218,7 +237,7 @@ func checkQobuzAvailability(isrc string) (bool, string) {
 		} `json:"tracks"`
 	}
 
-	if err := doQobuzSignedJSONRequest("track/search", url.Values{
+	if err := doQobuzSignedJSONRequestWithClient(client, "track/search", url.Values{
 		"query": {strings.TrimSpace(isrc)},
 		"limit": {"1"},
 	}, &searchResp); err != nil {
@@ -244,7 +263,7 @@ func checkQobuzAvailability(isrc string) (bool, string) {
 	return true, qobuzURL
 }
 
-func getDeezerISRC(deezerURL string) (string, error) {
+func getDeezerISRC(client *http.Client, deezerURL string) (string, error) {
 	trackID, err := extractDeezerTrackID(deezerURL)
 	if err != nil {
 		return "", err
@@ -252,7 +271,6 @@ func getDeezerISRC(deezerURL string) (string, error) {
 
 	apiURL := fmt.Sprintf("https://api.deezer.com/track/%s", trackID)
 
-	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Get(apiURL)
 	if err != nil {
 		return "", fmt.Errorf("failed to call Deezer API: %w", err)
@@ -287,7 +305,7 @@ func (s *SongLinkClient) GetISRC(spotifyID string) (string, error) {
 	}
 
 	if links != nil && links.DeezerURL != "" {
-		if isrc, deezerErr := getDeezerISRC(links.DeezerURL); deezerErr == nil {
+		if isrc, deezerErr := getDeezerISRC(s.httpClient(10*time.Second), links.DeezerURL); deezerErr == nil {
 			return isrc, nil
 		}
 	}

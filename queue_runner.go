@@ -680,7 +680,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 			return
 		}
 		urlsFetched = true
-		client := backend.NewSongLinkClient()
+		client := backend.NewSongLinkClientContext(ctx) // stops if the row is removed
 		if u, err := client.GetAllURLsFromSpotify(item.SpotifyID, ""); err == nil {
 			urls = u
 		}
