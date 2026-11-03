@@ -1,16 +1,15 @@
 package backend
 
-// Production-path image safety tests (AUD-004/AUD-019 Finding 6).
-// These prove that oversized, malformed, truncated, and dimension-bomb
-// images are rejected at every production entry point — not just at the
-// helper level.
+// Image-safety tests (AUD-004/AUD-019). Every test named after a function
+// calls that function and asserts on what it returns, writes, caches or
+// leaves on disk; helper-level tests are named after the helper they call
+// (ValidateImageBytes, SafeDecode, CheckImageConfig, ReadImageBytes...).
+// Production entry points are driven with httptest servers, temp dirs and
+// the TagLib audio fixtures; caches live under a per-test home dir.
 
 import (
 	"bytes"
-	"fmt"
 	"image"
-	"image/jpeg"
-	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -285,40 +284,65 @@ func TestToEmbeddable_RejectsDimensionBomb(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Thumbnail fallback path (ensureCoverThumb)
+// Thumbnail path (ensureCoverThumb), called directly
 // ---------------------------------------------------------------------------
 
-// TestEnsureCoverThumb_RejectsOversizedEmbedded proves that embedded art
-// exceeding MaxImageFileBytes causes ensureCoverThumb to return "" (no
-// thumbnail served).
-func TestEnsureCoverThumb_RejectsOversizedEmbedded(t *testing.T) {
-	// We can't easily inject taglib data, but we can verify the byte-size
-	// gate by testing the function's logic: if data exceeds the limit,
-	// the function returns "". We test the threshold check directly.
-	data := make([]byte, MaxImageFileBytes+1)
-	if int64(len(data)) <= MaxImageFileBytes {
-		t.Fatal("test setup: data should exceed limit")
+// TestEnsureCoverThumb_ValidEmbeddedArtIsScaledAndCached: valid embedded art
+// produces a JPEG thumbnail of the requested size in the cache, and a second
+// call is served from that file.
+func TestEnsureCoverThumb_ValidEmbeddedArtIsScaledAndCached(t *testing.T) {
+	home := hermeticHome(t)
+	p := audioFixture(t, t.TempDir(), "eg.mp3")
+	if err := embedCoverMp3Bytes(p, makePNG(600, 300), "image/png"); err != nil {
+		t.Fatal(err)
 	}
-	// The production code checks: if int64(len(data)) > MaxImageFileBytes { return "" }
-	// This is a contract test — the constant and the comparison are correct.
-	if int64(len(data)) > MaxImageFileBytes {
-		// This matches the production code path — oversized art is rejected.
-		return
+
+	thumb := ensureCoverThumb(p, 120)
+	if thumb == "" || !strings.HasPrefix(thumb, filepath.Join(home, ".spindle", "thumbs")) {
+		t.Fatalf("thumbnail %q, want a file in the hermetic cache", thumb)
 	}
-	t.Fatal("byte limit check would not reject oversized embedded art")
+	data, err := os.ReadFile(thumb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || format != "jpeg" || cfg.Width != 120 || cfg.Height != 60 {
+		t.Fatalf("thumbnail is %s %dx%d (err %v), want jpeg 120x60", format, cfg.Width, cfg.Height, err)
+	}
+	before := imageDecodes.Load()
+	if again := ensureCoverThumb(p, 120); again != thumb {
+		t.Fatalf("second call returned %q, want cached %q", again, thumb)
+	}
+	if imageDecodes.Load() != before {
+		t.Fatal("cached thumbnail was decoded again")
+	}
 }
 
-// TestEnsureCoverThumb_RejectsMalformedImage proves that if SafeDecode
-// fails, the thumbnail path returns "" and never persists or serves the
-// bad data.
-func TestEnsureCoverThumb_MalformedNotServed(t *testing.T) {
-	// SafeDecode with garbage data must fail.
-	_, _, err := SafeDecode([]byte("definitely not an image"))
-	if err == nil {
-		t.Fatal("SafeDecode should reject garbage data")
+// TestEnsureCoverThumb_InvalidArtNotServedOrCached: truncated embedded art
+// and a malformed folder cover produce no thumbnail and no cache file.
+func TestEnsureCoverThumb_InvalidArtNotServedOrCached(t *testing.T) {
+	home := hermeticHome(t)
+	dir := t.TempDir()
+	p := audioFixture(t, dir, "eg.mp3")
+	full := makeJPEG(300, 300)
+	if err := embedCoverMp3Bytes(p, full[:len(full)/2], "image/jpeg"); err != nil {
+		t.Fatal(err)
 	}
-	// In production code, SafeDecode failure → return "". Proved by the
-	// error return and the code path at player.go:255-259.
+	if err := os.WriteFile(filepath.Join(dir, "cover.jpg"), []byte("not an image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ensureCoverThumb(p, 320); got != "" {
+		t.Fatalf("served %q for invalid art", got)
+	}
+	if files := thumbFiles(t, home); len(files) != 0 {
+		t.Fatalf("cache files written for invalid art: %v", files)
+	}
+	for _, e := range dirEntries(t, filepath.Join(home, ".spindle", "thumbs")) {
+		if strings.HasSuffix(e, ".part") {
+			t.Fatalf("partial thumbnail left behind: %s", e)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -415,29 +439,94 @@ func TestLoadImageBytes_AcceptsValidHTTP(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// EmbedFolderCover (cover_embed.go production path)
+// EmbedFolderCover (cover_embed.go), called directly
 // ---------------------------------------------------------------------------
 
-// TestEmbedFolderCover_RejectsOversizedSidecar proves that EmbedFolderCover
-// rejects a sidecar file exceeding MaxImageFileBytes.
-func TestEmbedFolderCover_RejectsOversizedSidecar(t *testing.T) {
-	dir := t.TempDir()
-	coverPath := filepath.Join(dir, "cover.jpg")
-	// Create an oversized "cover" file.
-	f, err := os.Create(coverPath)
+// writeOversizedFile writes MaxImageFileBytes+1 zero bytes to path.
+func writeOversizedFile(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
 	if _, err := io.Copy(f, io.LimitReader(neverEndingReader{}, MaxImageFileBytes+1)); err != nil {
-		f.Close()
 		t.Fatal(err)
 	}
-	f.Close()
+}
 
-	// ReadLocalImageBytes should reject this before toEmbeddable is called.
-	_, err = ReadLocalImageBytes(coverPath, MaxImageFileBytes)
-	if err == nil {
-		t.Fatal("expected rejection for oversized sidecar cover")
+// TestEmbedFolderCover_RejectsOversizedOrMalformedSidecar: EmbedFolderCover
+// returns an error and leaves the audio file byte-for-byte unchanged.
+func TestEmbedFolderCover_RejectsOversizedOrMalformedSidecar(t *testing.T) {
+	for name, write := range map[string]func(t *testing.T, path string){
+		"oversized": writeOversizedFile,
+		"malformed": func(t *testing.T, path string) { os.WriteFile(path, []byte("not an image"), 0o644) },
+		"truncated": func(t *testing.T, path string) {
+			full := makeJPEG(200, 200)
+			os.WriteFile(path, full[:len(full)/2], 0o644)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := audioFixture(t, dir, "eg.mp3")
+			write(t, filepath.Join(dir, "cover.jpg"))
+			before := mustRead(t, p)
+
+			embedded, err := EmbedFolderCover(p)
+			if err == nil || embedded {
+				t.Fatalf("EmbedFolderCover = (%v, %v), want an error", embedded, err)
+			}
+			if !bytes.Equal(before, mustRead(t, p)) {
+				t.Fatal("audio file modified despite the rejected sidecar")
+			}
+		})
+	}
+}
+
+// TestEmbedFolderCover_EmbedsValidSidecar: a valid PNG sidecar is embedded
+// byte-for-byte into an MP3 without art, a WebP one is embedded as JPEG,
+// and the in-memory cover cache entry for the track is dropped.
+func TestEmbedFolderCover_EmbedsValidSidecar(t *testing.T) {
+	cases := []struct {
+		name, sidecar string
+		data          []byte
+		wantFormat    string
+	}{
+		{"png", "folder.png", makePNG(40, 40), "png"},
+		{"webp", "cover.webp", makeWebP(), "jpeg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := audioFixture(t, dir, "eg.mp3")
+			if err := os.WriteFile(filepath.Join(dir, tc.sidecar), tc.data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			coverMu.Lock()
+			coverCache[p] = "stale"
+			coverMu.Unlock()
+
+			embedded, err := EmbedFolderCover(p)
+			if err != nil || !embedded {
+				t.Fatalf("EmbedFolderCover = (%v, %v), want (true, nil)", embedded, err)
+			}
+			got, err := readEmbeddedImage(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, format, err := image.DecodeConfig(bytes.NewReader(got)); err != nil || format != tc.wantFormat {
+				t.Fatalf("embedded %q (err %v), want %s", format, err, tc.wantFormat)
+			}
+			if tc.wantFormat == "png" && !bytes.Equal(got, tc.data) {
+				t.Fatal("PNG sidecar was not embedded byte-for-byte")
+			}
+			coverMu.Lock()
+			_, stale := coverCache[p]
+			coverMu.Unlock()
+			if stale {
+				t.Fatal("cover cache entry survived the embed")
+			}
+		})
 	}
 }
 
@@ -446,11 +535,15 @@ func TestEmbedFolderCover_RejectsOversizedSidecar(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestToEmbeddable_FullDecodesJPEG proves that toEmbeddable fully decodes
-// JPEG (not just DecodeConfig) before accepting it.
+// JPEG (not just DecodeConfig) before accepting it: exactly one full decode
+// runs, and the bytes pass through unchanged.
 func TestToEmbeddable_FullDecodesJPEG(t *testing.T) {
-	// A valid JPEG passes.
 	valid := makeJPEG(100, 100)
+	before := imageDecodes.Load()
 	out, mime, err := toEmbeddable(valid, "")
+	if n := imageDecodes.Load() - before; n != 1 {
+		t.Fatalf("toEmbeddable ran %d full decodes, want 1", n)
+	}
 	if err != nil {
 		t.Fatalf("valid JPEG rejected: %v", err)
 	}
@@ -466,7 +559,11 @@ func TestToEmbeddable_FullDecodesJPEG(t *testing.T) {
 // PNG before accepting it.
 func TestToEmbeddable_FullDecodesPNG(t *testing.T) {
 	valid := makePNG(100, 100)
+	before := imageDecodes.Load()
 	out, mime, err := toEmbeddable(valid, "")
+	if n := imageDecodes.Load() - before; n != 1 {
+		t.Fatalf("toEmbeddable ran %d full decodes, want 1", n)
+	}
 	if err != nil {
 		t.Fatalf("valid PNG rejected: %v", err)
 	}
@@ -482,81 +579,107 @@ func TestToEmbeddable_FullDecodesPNG(t *testing.T) {
 // writeTagImage (tagging.go production path)
 // ---------------------------------------------------------------------------
 
-// TestWriteTagImage_BoundsLocalRead proves that writeTagImage uses
-// ReadLocalImageBytes (not os.ReadFile) and rejects oversized covers.
+// TestWriteTagImage_RejectsOversizedCover proves that writeTagImage reads the
+// cover through the bounded reader and rejects it before touching the audio
+// file.
 func TestWriteTagImage_RejectsOversizedCover(t *testing.T) {
 	dir := t.TempDir()
+	track := audioFixture(t, dir, "eg.mp3")
 	coverPath := filepath.Join(dir, "bigcover.jpg")
-	f, err := os.Create(coverPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(f, io.LimitReader(neverEndingReader{}, MaxImageFileBytes+1)); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
+	writeOversizedFile(t, coverPath)
+	before := mustRead(t, track)
 
-	// writeTagImage should fail at the ReadLocalImageBytes step.
-	err = writeTagImage(filepath.Join(dir, "dummy.flac"), coverPath)
-	if err == nil {
-		t.Fatal("expected error for oversized cover in writeTagImage")
+	err := writeTagImage(track, coverPath)
+	if err == nil || !strings.Contains(err.Error(), "byte limit") {
+		t.Fatalf("err = %v, want byte-limit rejection", err)
 	}
-	if !strings.Contains(err.Error(), "byte limit") {
-		t.Errorf("error should mention byte limit, got: %v", err)
+	if !bytes.Equal(before, mustRead(t, track)) {
+		t.Fatal("audio file modified despite the rejected cover")
 	}
 }
 
 // TestWriteTagImage_RejectsMalformedCover proves that writeTagImage rejects
-// a cover file that is not a valid image.
+// malformed and truncated covers and leaves the audio file unchanged.
 func TestWriteTagImage_RejectsMalformedCover(t *testing.T) {
-	dir := t.TempDir()
-	coverPath := filepath.Join(dir, "bad.jpg")
-	if err := os.WriteFile(coverPath, []byte("not an image"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	err := writeTagImage(filepath.Join(dir, "dummy.flac"), coverPath)
-	if err == nil {
-		t.Fatal("expected error for malformed cover in writeTagImage")
+	full := makeJPEG(200, 200)
+	for name, data := range map[string][]byte{"garbage": []byte("not an image"), "truncated": full[:len(full)/2]} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			track := audioFixture(t, dir, "eg.mp3")
+			coverPath := filepath.Join(dir, "bad.jpg")
+			if err := os.WriteFile(coverPath, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := mustRead(t, track)
+			if err := writeTagImage(track, coverPath); err == nil {
+				t.Fatal("expected an error")
+			}
+			if !bytes.Equal(before, mustRead(t, track)) {
+				t.Fatal("audio file modified despite the rejected cover")
+			}
+		})
 	}
 }
 
 // ---------------------------------------------------------------------------
-// GetEmbeddedCover (library.go production path)
+// GetEmbeddedCover (library.go), called directly
 // ---------------------------------------------------------------------------
 
-// TestGetEmbeddedCover_SidecarBoundedAndValidated proves that the sidecar
-// fallback path in GetEmbeddedCover uses ReadLocalImageBytes (bounded) and
-// ValidateImageBytes (full decode). We test this by placing an oversized
-// file at the expected sidecar name and verifying it returns "".
-func TestGetEmbeddedCover_OversizedSidecarReturnsEmpty(t *testing.T) {
-	dir := t.TempDir()
-	coverPath := filepath.Join(dir, "cover.jpg")
-	f, err := os.Create(coverPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(f, io.LimitReader(neverEndingReader{}, MaxImageFileBytes+1)); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
-
-	// ReadLocalImageBytes with the sidecar path should fail.
-	_, err = ReadLocalImageBytes(coverPath, MaxImageFileBytes)
-	if err == nil {
-		t.Fatal("expected rejection for oversized sidecar in GetEmbeddedCover path")
+// TestGetEmbeddedCover_InvalidSidecarReturnsEmpty: for a track without
+// embedded art, an oversized, malformed or header-only folder cover yields
+// "" (and that result is cached).
+func TestGetEmbeddedCover_InvalidSidecarReturnsEmpty(t *testing.T) {
+	for name, write := range map[string]func(t *testing.T, path string){
+		"oversized":   writeOversizedFile,
+		"malformed":   func(t *testing.T, path string) { os.WriteFile(path, []byte("not an image"), 0o644) },
+		"header-only": func(t *testing.T, path string) { os.WriteFile(path, makePNGHeader(64, 64), 0o644) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			track := audioFixture(t, dir, "eg.ogg")
+			write(t, filepath.Join(dir, "cover.jpg"))
+			got, err := GetEmbeddedCover(track)
+			if err != nil || got != "" {
+				t.Fatalf("GetEmbeddedCover = %.40q, %v; want \"\"", got, err)
+			}
+		})
 	}
 }
 
-// TestGetEmbeddedCover_MalformedSidecarReturnsEmpty proves that a sidecar
-// cover containing non-image data does not produce a data URL.
-func TestGetEmbeddedCover_MalformedSidecarValidated(t *testing.T) {
-	// ValidateImageBytes should reject non-image data.
-	_, _, err := ValidateImageBytes([]byte("not an image"))
-	if err == nil {
-		t.Fatal("ValidateImageBytes should reject non-image data")
+// TestGetEmbeddedCover_ServesValidArtAndCaches: valid embedded art is served
+// as a data URL of exactly those bytes; invalid embedded art falls back to a
+// valid folder cover; results are cached per path.
+func TestGetEmbeddedCover_ServesValidArtAndCaches(t *testing.T) {
+	dir := t.TempDir()
+	track := audioFixture(t, dir, "eg.mp3")
+	art := makeJPEG(48, 48)
+	if err := embedCoverMp3Bytes(track, art, "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetEmbeddedCover(track)
+	if err != nil || got != imageDataURL("jpeg", art) {
+		t.Fatalf("GetEmbeddedCover = %.40q (err %v), want the embedded JPEG", got, err)
+	}
+	// Cached: replacing the art does not change the answer for this path.
+	if err := embedCoverMp3Bytes(track, makePNG(8, 8), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := GetEmbeddedCover(track); again != got {
+		t.Fatal("second call was not served from the cache")
+	}
+
+	fallbackDir := t.TempDir()
+	broken := audioFixture(t, fallbackDir, "eg.mp3")
+	full := makeJPEG(200, 200)
+	if err := embedCoverMp3Bytes(broken, full[:len(full)/2], "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := makePNG(16, 16)
+	if err := os.WriteFile(filepath.Join(fallbackDir, "folder.png"), sidecar, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := GetEmbeddedCover(broken); err != nil || got != imageDataURL("png", sidecar) {
+		t.Fatalf("truncated embedded art: got %.40q (err %v), want the folder PNG", got, err)
 	}
 }
 
@@ -564,8 +687,9 @@ func TestGetEmbeddedCover_MalformedSidecarValidated(t *testing.T) {
 // Pixel-budget dimension bomb (Finding 5)
 // ---------------------------------------------------------------------------
 
-// TestPixelBudget_36MP proves that the pixel budget is 36 megapixels and
-// that images exceeding it are rejected.
+// TestPixelBudget_36MP proves that the pixel limit is 36 megapixels and that
+// images exceeding it are rejected by CheckImageConfig. (Decode memory is
+// bounded separately; see image_decode_budget_test.go.)
 func TestPixelBudget_36MP(t *testing.T) {
 	if MaxImagePixels != 36_000_000 {
 		t.Fatalf("MaxImagePixels = %d, want 36_000_000", MaxImagePixels)
@@ -733,10 +857,9 @@ func TestCoverClient_DownloadGalleryImage_Malformed(t *testing.T) {
 		t.Fatal("expected failure for malformed gallery image")
 	}
 
-	// Verify no file was persisted.
-	expected := filepath.Join(dir, "Test Artist", "Test Artist_Gallery_1.jpg")
-	if _, statErr := os.Stat(expected); statErr == nil {
-		t.Error("malformed gallery image was persisted")
+	// Verify nothing was persisted under any extension.
+	if names := dirEntries(t, filepath.Join(dir, "Test Artist")); len(names) != 0 {
+		t.Errorf("malformed gallery image left files: %v", names)
 	}
 }
 
@@ -792,9 +915,8 @@ func TestCoverClient_DownloadAvatar_Oversized(t *testing.T) {
 		t.Fatal("expected failure for oversized avatar")
 	}
 
-	expected := filepath.Join(dir, "Test Artist", "Test Artist_Avatar.jpg")
-	if _, statErr := os.Stat(expected); statErr == nil {
-		t.Error("oversized avatar was persisted")
+	if names := dirEntries(t, filepath.Join(dir, "Test Artist")); len(names) != 0 {
+		t.Errorf("oversized avatar left files: %v", names)
 	}
 }
 
@@ -834,13 +956,49 @@ func TestSafeDecode_RejectsTruncatedPNG(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// import guard: unused imports would cause compilation failure
+// DownloadCover / DownloadHeader, called directly
 // ---------------------------------------------------------------------------
 
-// These variables ensure the imports at the top of this file are used.
-var (
-	_ = fmt.Sprintf
-	_ = jpeg.Encode
-	_ = png.Encode
-	_ = image.Config{}
-)
+// TestCoverClient_DownloadCoverAndHeader_RejectHostileResponses: both
+// production download functions return an error, report failure, and leave
+// no file of any extension for oversized, dimension-bomb, pixel-bomb and
+// HTTP-error responses.
+func TestCoverClient_DownloadCoverAndHeader_RejectHostileResponses(t *testing.T) {
+	serve := func(contentType string, body []byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			w.Write(body)
+		}
+	}
+	cases := map[string]http.HandlerFunc{
+		"oversized":      serve("image/jpeg", make([]byte, MaxImageDownloadBytes+1)),
+		"dimension bomb": serve("image/png", makePNGHeader(20000, 20000)),
+		"pixel bomb":     serve("image/png", makePNGHeader(8000, 5000)),
+		"http 404":       http.NotFound,
+	}
+	for name, handler := range cases {
+		t.Run(name, func(t *testing.T) {
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			client := &CoverClient{httpClient: ts.Client()}
+
+			coverDir := t.TempDir()
+			cover, err := client.DownloadCover(CoverDownloadRequest{CoverURL: ts.URL, TrackName: "Song", ArtistName: "Band", OutputDir: coverDir})
+			if err == nil || cover.Success {
+				t.Fatalf("DownloadCover: resp=%+v err=%v; want failure", cover, err)
+			}
+			if names := dirEntries(t, coverDir); len(names) != 0 {
+				t.Fatalf("DownloadCover left files: %v", names)
+			}
+
+			headerDir := t.TempDir()
+			header, err := client.DownloadHeader(HeaderDownloadRequest{HeaderURL: ts.URL, ArtistName: "Band", OutputDir: headerDir})
+			if err == nil || header.Success {
+				t.Fatalf("DownloadHeader: resp=%+v err=%v; want failure", header, err)
+			}
+			if names := dirEntries(t, filepath.Join(headerDir, "Band")); len(names) != 0 {
+				t.Fatalf("DownloadHeader left files: %v", names)
+			}
+		})
+	}
+}
