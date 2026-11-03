@@ -3,7 +3,7 @@ package backend
 import (
 	"testing"
 
-	"go.senan.xyz/taglib"
+	"kazoo/backend/internal/taglib"
 )
 
 func rolesOf(artists []TrackArtist) map[string]string {

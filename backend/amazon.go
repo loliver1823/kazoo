@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -177,7 +176,7 @@ func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality s
 		os.Remove(encryptedPath)
 	}()
 
-	dlReq, err := NewRequestWithDefaultHeaders(http.MethodGet, streamURL, nil)
+	dlReq, err := newDownloadRequest(streamURL)
 	if err != nil {
 		return "", err
 	}
@@ -246,9 +245,15 @@ func amazonRemuxWithFFmpeg(inputPath, outputPath, targetExt string) error {
 	}
 
 	runFFmpeg := func(args ...string) (string, error) {
-		cmd := exec.Command(ffmpegPath, args...)
+		cmd := DownloadCommand(ffmpegPath, args...)
 		setHideWindow(cmd)
 		output, err := cmd.CombinedOutput()
+		if err != nil {
+			if cancelErr := CheckDownloadCancelled(); cancelErr != nil {
+				os.Remove(outputPath) // killed mid-remux: drop the partial output
+				return string(output), cancelErr
+			}
+		}
 		return string(output), err
 	}
 
@@ -259,9 +264,14 @@ func amazonRemuxWithFFmpeg(inputPath, outputPath, targetExt string) error {
 	args = append(args, outputPath)
 
 	if output, err := runFFmpeg(args...); err != nil {
+		if IsDownloadCancelledError(err) {
+			return err
+		}
 		if targetExt == ".flac" {
 			if output2, err2 := runFFmpeg("-y", "-i", inputPath, "-map", "0:a:0", "-vn", "-c:a", "flac", outputPath); err2 == nil {
 				return nil
+			} else if IsDownloadCancelledError(err2) {
+				return err2
 			} else {
 				output = output2
 				err = err2
@@ -458,12 +468,15 @@ func (a *AmazonDownloader) DownloadByURL(amazonURL, outputDir, quality, filename
 	coverPath := ""
 
 	if spotifyCoverURL != "" {
-		coverPath = filePath + ".cover.jpg"
+		// The saved extension follows the validated format (.cover.jpg,
+		// .cover.png, ...); use the returned path.
 		coverClient := NewCoverClient()
-		if err := coverClient.DownloadCoverToPath(spotifyCoverURL, coverPath, embedMaxQualityCover); err != nil {
+		saved, err := coverClient.DownloadCoverToPath(spotifyCoverURL, filePath+".cover.jpg", embedMaxQualityCover)
+		if err != nil {
 			Dbgf("Warning: Failed to download Spotify cover: %v\n", err)
 			coverPath = ""
 		} else {
+			coverPath = saved
 			defer os.Remove(coverPath)
 			Dbgln("Spotify cover downloaded")
 		}

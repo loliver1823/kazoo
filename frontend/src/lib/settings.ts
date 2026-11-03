@@ -333,7 +333,11 @@ type SettingsPayload = Partial<Settings> & {
     darkMode?: boolean;
     [key: string]: unknown;
 };
-const KNOWN_SETTINGS_KEYS = Object.keys(DEFAULT_SETTINGS) as Array<keyof Settings>;
+// filenameDiscPrefixMigrated is not in DEFAULT_SETTINGS (it is optional),
+// but it must survive normalization: dropping it re-ran the disc-prefix
+// migration on every save and load, rewriting a deliberately chosen
+// "{artist} - {title}" back to the default.
+const KNOWN_SETTINGS_KEYS = [...Object.keys(DEFAULT_SETTINGS), "filenameDiscPrefixMigrated"] as Array<keyof Settings>;
 function extractGoogleFontInputUrl(input: string): string {
     const trimmed = input.trim();
     const hrefMatch = trimmed.match(/\bhref=["']([^"']+)["']/i);
@@ -597,6 +601,23 @@ function normalizeExistingFileCheckMode(mode: unknown): ExistingFileCheckMode {
             return "filename";
     }
 }
+// The pre-template "filenameFormat" setting, mapped to the preset that names
+// files identically. trackNumber prefixed "NN. " to those names, which a
+// template only does through {track}, so it picks the track variant. An
+// unknown value is not guessed at: the current default applies. Mirrored
+// by applyLegacyFilenameFormat in backend/config.go (shared test cases in
+// backend/testdata/legacy_filename_migrations.json).
+const LEGACY_FILENAME_PRESETS: Record<string, { plain: FilenamePreset; numbered: FilenamePreset }> = {
+    "title-artist": { plain: "title-artist", numbered: "track-title-artist" },
+    "artist-title": { plain: "artist-title", numbered: "track-artist-title" },
+    "title": { plain: "title", numbered: "track-title" },
+};
+function legacyFilenamePreset(format: unknown, trackNumber: boolean): FilenamePreset | null {
+    if (typeof format !== "string" || !Object.hasOwn(LEGACY_FILENAME_PRESETS, format))
+        return null;
+    const presets = LEGACY_FILENAME_PRESETS[format];
+    return trackNumber ? presets.numbered : presets.plain;
+}
 function normalizeSettingsPayload(settings: SettingsPayload): SettingsPayload {
     const normalized: SettingsPayload = { ...settings };
     if ("darkMode" in normalized && !("themeMode" in normalized)) {
@@ -625,18 +646,10 @@ function normalizeSettingsPayload(settings: SettingsPayload): SettingsPayload {
         }
     }
     if (!("filenamePreset" in normalized) && "filenameFormat" in normalized) {
-        const format = normalized.filenameFormat;
-        if (format === "title-artist") {
-            normalized.filenamePreset = "artist-title";
-            normalized.filenameTemplate = "{artist} - {title}";
-        }
-        else if (format === "artist-title") {
-            normalized.filenamePreset = "artist-title";
-            normalized.filenameTemplate = "{artist} - {title}";
-        }
-        else {
-            normalized.filenamePreset = "title";
-            normalized.filenameTemplate = "{title}";
+        const preset = legacyFilenamePreset(normalized.filenameFormat, normalized.trackNumber === true);
+        if (preset) {
+            normalized.filenamePreset = preset;
+            normalized.filenameTemplate = FILENAME_PRESETS[preset].template;
         }
     }
     // The default filename gained a disc/track prefix. Anyone still on the
@@ -712,18 +725,32 @@ function normalizeSettingsPayload(settings: SettingsPayload): SettingsPayload {
     normalized.fontFamily = normalizeFontFamily(normalized.fontFamily, normalizedCustomFonts);
     return normalized;
 }
-function toNormalizedSettings(settings: SettingsPayload): Settings {
+export function toNormalizedSettings(settings: SettingsPayload): Settings {
     return {
         ...DEFAULT_SETTINGS,
         ...keepKnownSettings(normalizeSettingsPayload(settings)),
     } as Settings;
 }
+// Turns whatever a failed save rejected with (a Go error string over the
+// Wails bridge, an Error, ...) into a message for the UI.
+export function settingsErrorMessage(error: unknown): string {
+    if (error instanceof Error)
+        return error.message;
+    return String(error ?? "unknown error");
+}
 async function persistSettingsInternal(settings: Settings, notify = true): Promise<void> {
-    cachedSettings = settings;
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     const settingsForBackend = { ...settings } as Record<string, unknown>;
     delete settingsForBackend.customFonts;
+    // config.json first. The in-memory cache, the localStorage boot copy
+    // and settingsUpdated listeners only ever see settings the backend has
+    // actually written; a failed write rejects and leaves all three as they
+    // were, so nothing downstream acts on settings that were never saved.
     await SaveToBackend(settingsForBackend);
+    cachedSettings = settings;
+    try {
+        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    }
+    catch { /* boot cache only; config.json is authoritative */ }
     if (notify) {
         window.dispatchEvent(new CustomEvent("settingsUpdated", { detail: settings }));
     }
@@ -779,7 +806,14 @@ export async function loadSettings(): Promise<Settings> {
             // Mirror the authoritative copy so the cache can never drift.
             try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(cachedSettings)); } catch { /* ignore */ }
             if ("customFonts" in parsed) {
-                await persistSettingsInternal(cachedSettings, false);
+                // Moves fonts out of config.json. The settings themselves
+                // loaded fine; a failed rewrite only retries next launch.
+                try {
+                    await persistSettingsInternal(cachedSettings, false);
+                }
+                catch (error) {
+                    console.error("Failed to move custom fonts out of config.json:", error);
+                }
             }
             return cachedSettings;
         }
@@ -881,18 +915,24 @@ export function templateUsesAlbumTrackNumber(templates: {
 export async function getSettingsWithDefaults(): Promise<Settings> {
     const settings = await loadSettings();
     if (!settings.downloadPath) {
-        settings.downloadPath = await fetchDefaultPath();
-        await saveSettings(settings);
+        // A copy: loadSettings returns the cache itself, which must not
+        // change unless the save below succeeds.
+        await saveSettings({ ...settings, downloadPath: await fetchDefaultPath() });
+        return getSettings();
     }
     return settings;
 }
+// Persists settings. Rejects when the backend could not write them; the
+// cached settings are then unchanged, so callers keep their unsaved edits
+// and must report the failure (settingsErrorMessage) instead of success.
 export async function saveSettings(settings: Settings): Promise<void> {
+    const normalizedSettings = toNormalizedSettings(settings as SettingsPayload);
     try {
-        const normalizedSettings = toNormalizedSettings(settings as SettingsPayload);
         await persistSettingsInternal(normalizedSettings);
     }
     catch (error) {
         console.error("Failed to save settings:", error);
+        throw new Error(settingsErrorMessage(error), { cause: error });
     }
 }
 export async function updateSettings(partial: Partial<Settings>): Promise<Settings> {

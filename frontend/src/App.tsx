@@ -1,9 +1,9 @@
-﻿import { useState, useEffect, useCallback, useLayoutEffect, useRef } from "react";
+﻿import { useState, useEffect, useCallback, useLayoutEffect, useRef, lazy, Suspense } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { ArrowUp } from "lucide-react";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { getSettings, getSettingsWithDefaults, loadSettings, saveSettings, applyThemeMode, applyFont } from "@/lib/settings";
+import { getSettings, getSettingsWithDefaults, loadSettings, saveSettings, settingsErrorMessage, applyThemeMode, applyFont } from "@/lib/settings";
 import { applyTheme } from "@/lib/themes";
 import { OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
 import { EventsOn, EventsOff, Quit } from "../wailsjs/runtime/runtime";
@@ -19,15 +19,8 @@ import { PlaylistInfo } from "@/components/PlaylistInfo";
 import { ArtistInfo } from "@/components/ArtistInfo";
 import { DownloadQueue, QueuePage } from "@/components/DownloadQueue";
 import { CooldownBanner } from "@/components/CooldownBanner";
-import { AudioAnalysisPage } from "@/components/AudioAnalysisPage";
-import { AudioConverterPage } from "@/components/AudioConverterPage";
-import { AudioResamplerPage } from "@/components/AudioResamplerPage";
-import { FileManagerPage } from "@/components/FileManagerPage";
-import { LibraryPage } from "@/components/LibraryPage";
-import { PlaylistSyncPage } from "@/components/PlaylistSyncPage";
-import { LyricsManagerPage } from "@/components/LyricsManagerPage";
-import { SettingsPage } from "@/components/SettingsPage";
-import { DebugLoggerPage } from "@/components/DebugLoggerPage";
+import { PageErrorBoundary } from "@/components/PageErrorBoundary";
+import { Spinner } from "@/components/ui/spinner";
 import { PlayerBar } from "@/components/PlayerBar";
 import { usePlayer, toggle, hasCurrentTrack } from "@/lib/player";
 import { useDownload } from "@/hooks/useDownload";
@@ -39,6 +32,22 @@ import { ensureApiStatusCheckStarted } from "@/lib/api-status";
 import { useDownloadQueueDialog } from "@/hooks/useDownloadQueueDialog";
 import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 import { buildPlaylistFolderName } from "@/lib/playlist";
+// Sidebar pages are split into their own chunks and fetched on first visit
+// (AUD-034); the search/download view and app chrome stay in the main chunk.
+const LibraryPage = lazy(() => import("@/components/LibraryPage").then((m) => ({ default: m.LibraryPage })));
+const PlaylistSyncPage = lazy(() => import("@/components/PlaylistSyncPage").then((m) => ({ default: m.PlaylistSyncPage })));
+const SettingsPage = lazy(() => import("@/components/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const DebugLoggerPage = lazy(() => import("@/components/DebugLoggerPage").then((m) => ({ default: m.DebugLoggerPage })));
+const AudioAnalysisPage = lazy(() => import("@/components/AudioAnalysisPage").then((m) => ({ default: m.AudioAnalysisPage })));
+const AudioConverterPage = lazy(() => import("@/components/AudioConverterPage").then((m) => ({ default: m.AudioConverterPage })));
+const AudioResamplerPage = lazy(() => import("@/components/AudioResamplerPage").then((m) => ({ default: m.AudioResamplerPage })));
+const FileManagerPage = lazy(() => import("@/components/FileManagerPage").then((m) => ({ default: m.FileManagerPage })));
+const LyricsManagerPage = lazy(() => import("@/components/LyricsManagerPage").then((m) => ({ default: m.LyricsManagerPage })));
+function PageFallback() {
+    return (<div className="flex h-full min-h-48 items-center justify-center">
+            <Spinner className="h-6 w-6 text-muted-foreground"/>
+        </div>);
+}
 function AppContent() {
     const [currentPage, setCurrentPage] = useState<PageType>("library");
     const contentScrollRef = useRef<HTMLDivElement | null>(null);
@@ -155,8 +164,13 @@ function AppContent() {
             applyTheme(settings.theme);
             applyFont(settings.fontFamily, settings.customFonts);
             if (!settings.downloadPath) {
-                const settingsWithDefaults = await getSettingsWithDefaults();
-                await saveSettings(settingsWithDefaults);
+                try {
+                    const settingsWithDefaults = await getSettingsWithDefaults();
+                    await saveSettings(settingsWithDefaults);
+                }
+                catch (error) {
+                    toast.error(`Failed to save the default music folder: ${settingsErrorMessage(error)}`);
+                }
             }
             // Downloads and library are one thing. If the user never picked a
             // download location (it's empty or still the system default), it
@@ -170,7 +184,9 @@ function AppContent() {
                     try { sysDefault = ((await GetDefaults()) as any).downloadPath || ""; } catch { /* ignore */ }
                     const cur = getSettings().downloadPath;
                     if ((!cur || norm(cur) === norm(sysDefault)) && norm(cur) !== norm(first.path)) {
-                        await saveSettings({ ...getSettings(), downloadPath: first.path });
+                        await saveSettings({ ...getSettings(), downloadPath: first.path }).catch((error) => {
+                            toast.error(`Failed to point downloads at your library folder: ${settingsErrorMessage(error)}`);
+                        });
                     }
                 }
             } catch { /* library not ready */ }
@@ -409,7 +425,9 @@ function AppContent() {
             const { playlist_info, track_list } = metadata.metadata;
             const settings = getSettings();
             const playlistFolderName = buildPlaylistFolderName(playlist_info.owner.name, playlist_info.owner.display_name, settings.playlistOwnerFolderName);
-            return (<PlaylistInfo playlistInfo={playlist_info} trackList={track_list} playlistUrl={metadata.lastPlaylistUrl} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.handleDownloadTrack} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, playlistFolderName, position, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, playlistFolderName, position, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, playlistFolderName)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, playlistFolderName)} onDownloadAll={() => download.handleDownloadAll(track_list, playlistFolderName)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, playlistFolderName)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onPageChange={setCurrentListPage} onBack={handleMetadataBack} onAlbumClick={metadata.handleAlbumClick} onArtistClick={async (artist) => {
+            // owner.name is the playlist's name; display_name is its owner.
+            const playlistContext = { name: playlist_info.owner.name, owner: playlist_info.owner.display_name };
+            return (<PlaylistInfo playlistInfo={playlist_info} trackList={track_list} playlistUrl={metadata.lastPlaylistUrl} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.downloadTrackForPlaylist(playlistContext)} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, playlistFolderName, position, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, playlistFolderName, position, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, playlistFolderName)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, playlistFolderName)} onDownloadAll={() => download.handleDownloadAll(track_list, playlistFolderName, false, playlistContext)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, playlistFolderName, false, playlistContext)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onPageChange={setCurrentListPage} onBack={handleMetadataBack} onAlbumClick={metadata.handleAlbumClick} onArtistClick={async (artist) => {
                     const pendingArtistUrl = artist.external_urls.replace(/\/$/, "") + "/discography/all";
                     setSpotifyUrl(pendingArtistUrl);
                     const artistUrl = await metadata.handleArtistClick(artist);
@@ -527,15 +545,19 @@ function AppContent() {
 
 
             <div ref={contentScrollRef} className={`fixed top-10 right-0 left-14 overflow-x-hidden ${playerActive ? "bottom-[88px]" : "bottom-0"} ${currentPage === "library" ? "overflow-y-hidden" : "overflow-y-auto"}`}>
-                {currentPage === "library" ? (
-                    renderPage()
-                ) : (
-                    <div className="p-4 md:p-8">
-                        <div className="max-w-4xl mx-auto space-y-6">
-                            {renderPage()}
-                        </div>
-                    </div>
-                )}
+                <PageErrorBoundary resetKey={currentPage}>
+                    <Suspense fallback={<PageFallback />}>
+                        {currentPage === "library" ? (
+                            renderPage()
+                        ) : (
+                            <div className="p-4 md:p-8">
+                                <div className="max-w-4xl mx-auto space-y-6">
+                                    {renderPage()}
+                                </div>
+                            </div>
+                        )}
+                    </Suspense>
+                </PageErrorBoundary>
             </div>
 
             <PlayerBar />

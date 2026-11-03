@@ -74,7 +74,7 @@ func DeletePlaylist(id int64) error {
 	if libDB == nil {
 		return fmt.Errorf("library not initialized")
 	}
-	libDB.Exec("DELETE FROM playlist_tracks WHERE playlist_id=?", id)
+	// playlist_tracks rows go with it (ON DELETE CASCADE), in one statement.
 	_, err := libDB.Exec("DELETE FROM playlists WHERE id=?", id)
 	return err
 }

@@ -2,11 +2,13 @@ import { X, Minus, Maximize, SlidersHorizontal, Globe, Eye, EyeOff } from "lucid
 import { WindowMinimise, WindowToggleMaximise, Quit } from "../../wailsjs/runtime/runtime";
 import { Menubar, MenubarContent, MenubarMenu, MenubarItem, MenubarTrigger, MenubarLabel, MenubarSeparator } from "@/components/ui/menubar";
 import { Slider } from "@/components/ui/slider";
-import { getSettings, updateSettings } from "@/lib/settings";
+import { getSettings, updateSettings, settingsErrorMessage } from "@/lib/settings";
+import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { PREVIEW_VOLUME_CHANGED_EVENT } from "@/lib/preview";
 import { fetchCurrentIPInfo } from "@/lib/api";
 import type { CurrentIPInfo } from "@/types/api";
 import { openExternal } from "@/lib/utils";
+import { isServeMode } from "@/lib/serve-mode";
 import { TitleBarDownloadStatus } from "@/components/TitleBarDownloadStatus";
 import { useEffect, useRef, useState } from "react";
 const IP_INFO_REFRESH_INTERVAL_MS = 30000;
@@ -32,6 +34,10 @@ interface SettingsUpdatedDetail {
     previewVolume?: number;
 }
 export function TitleBar() {
+    // AUD-030: in browser (serve) mode the tab is the window. There is nothing
+    // to minimise, maximise or quit, and a browser must never stop the server,
+    // so the window controls are not shown.
+    const showWindowControls = !isServeMode();
     const initialSettings = getSettings();
     const [previewVolume, setPreviewVolume] = useState(initialSettings.previewVolume ?? 100);
     const [currentIPInfo, setCurrentIPInfo] = useState<CurrentIPInfo | null>(null);
@@ -121,14 +127,16 @@ export function TitleBar() {
             return;
         }
         setPreviewVolume(nextValue);
-        void updateSettings({ previewVolume: nextValue });
+        updateSettings({ previewVolume: nextValue }).catch((error) => {
+            toast.error(`Failed to save preview volume: ${settingsErrorMessage(error)}`);
+        });
     };
     const detectedCountryCode = currentIPInfo?.country_code?.toUpperCase() || "";
     const detectedFlagPath = detectedCountryCode ? `/assets/flags/${detectedCountryCode.toLowerCase()}.svg` : "";
     const isSpotifyBlockedCountry = detectedCountryCode !== "" && SPOTIFY_BLOCKED_COUNTRY_CODES.has(detectedCountryCode);
     return (<>
 
-      <div className="fixed top-0 left-14 right-0 h-10 z-40 bg-background/80 backdrop-blur-sm" style={{ "--wails-draggable": "drag" } as React.CSSProperties} onDoubleClick={handleMaximize}/>
+      <div className="fixed top-0 left-14 right-0 h-10 z-40 bg-background/80 backdrop-blur-sm" style={{ "--wails-draggable": "drag" } as React.CSSProperties} onDoubleClick={showWindowControls ? handleMaximize : undefined}/>
 
 
       <div className="fixed top-1.5 right-2 z-50 flex h-7 gap-0.5 items-center">
@@ -185,6 +193,7 @@ export function TitleBar() {
                 </MenubarContent>
             </MenubarMenu>
         </Menubar>
+        {showWindowControls && (<>
         <button onClick={handleMinimize} className="w-8 h-7 flex items-center justify-center hover:bg-muted transition-colors rounded" style={{ "--wails-draggable": "no-drag" } as React.CSSProperties} aria-label="Minimize">
           <Minus className="w-3.5 h-3.5"/>
         </button>
@@ -194,6 +203,7 @@ export function TitleBar() {
         <button onClick={handleClose} className="w-8 h-7 flex items-center justify-center hover:bg-destructive hover:text-white transition-colors rounded" style={{ "--wails-draggable": "no-drag" } as React.CSSProperties} aria-label="Close">
           <X className="w-3.5 h-3.5"/>
         </button>
+        </>)}
       </div>
     </>);
 }

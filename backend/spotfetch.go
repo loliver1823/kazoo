@@ -926,6 +926,10 @@ func FilterAlbum(data map[string]interface{}, separator string) map[string]inter
 
 			trackArtistNames := []string{}
 			artistIDs := []string{}
+			// artistIDNames[i] is the name of artistIDs[i], read from the same
+			// item: links pair IDs with these, never with names re-split from
+			// the joined credit text.
+			artistIDNames := []string{}
 
 			artistItems := getSlice(artistsData, "items")
 			if artistItems != nil {
@@ -941,6 +945,7 @@ func FilterAlbum(data map[string]interface{}, separator string) map[string]inter
 							artistID := parts[len(parts)-1]
 							if artistID != "" {
 								artistIDs = append(artistIDs, artistID)
+								artistIDNames = append(artistIDNames, getString(getMap(artistItemMap, "profile"), "name"))
 							}
 						}
 					}
@@ -972,6 +977,7 @@ func FilterAlbum(data map[string]interface{}, separator string) map[string]inter
 				"name":        getString(track, "name"),
 				"artists":     trackArtistsString,
 				"artistIds":   artistIDs,
+				"artistNames": artistIDNames,
 				"duration":    durationString,
 				"plays":       getString(track, "playcount"),
 				"is_explicit": isExplicit,
@@ -1114,6 +1120,10 @@ func FilterPlaylist(data map[string]interface{}, separator string) map[string]in
 			trackArtists := extractArtists(artistsData)
 			trackArtistNames := []string{}
 			artistIDs := []string{}
+			// artistIDNames[i] is the name of artistIDs[i], read from the same
+			// item: links pair IDs with these, never with names re-split from
+			// the joined credit text.
+			artistIDNames := []string{}
 
 			artistItems := getSlice(artistsData, "items")
 			if artistItems != nil {
@@ -1129,6 +1139,7 @@ func FilterPlaylist(data map[string]interface{}, separator string) map[string]in
 							artistID := parts[len(parts)-1]
 							if artistID != "" {
 								artistIDs = append(artistIDs, artistID)
+								artistIDNames = append(artistIDNames, getString(getMap(artistItemMap, "profile"), "name"))
 							}
 						}
 					}
@@ -1202,6 +1213,7 @@ func FilterPlaylist(data map[string]interface{}, separator string) map[string]in
 				"title":       trackName,
 				"artist":      artistsString,
 				"artistIds":   artistIDs,
+				"artistNames": artistIDNames,
 				"plays":       rank,
 				"status":      status,
 				"album":       albumName,

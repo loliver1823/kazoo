@@ -22,7 +22,7 @@ import {
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
     AuditLibraryGenres, RepairLibraryGenres,
 } from "../../wailsjs/go/main/App";
-import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
+import { openSpotifyPlaylistView, takePendingLibraryRoute } from "@/lib/page-links";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
 import { fetchSpotifyMetadata } from "@/lib/api";
 import { backend } from "../../wailsjs/go/models";
@@ -31,9 +31,9 @@ import { playQueue, addToQueue, toPlayerTrack } from "@/lib/player";
 import { useDownload } from "@/hooks/useDownload";
 import { useServeCapabilities } from "@/lib/serve-mode";
 import { ArtEditGate } from "@/components/ArtEditGate";
-import { getSettings, saveSettings } from "@/lib/settings";
+import { getSettings, saveSettings, settingsErrorMessage } from "@/lib/settings";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { plural } from "@/lib/utils";
+import { getFirstArtist, plural } from "@/lib/utils";
 
 type Album = backend.LibraryAlbum;
 type Artist = backend.LibraryArtist;
@@ -101,6 +101,14 @@ function fmtQuality(t: Track): string {
     if (t.bitrate) p.push(`${t.bitrate} kbps`);
     return p.join(" · ") || "—";
 }
+// A scan that couldn't read some folders or files still indexed what it
+// could reach, but it is not a clean success: say what was skipped.
+function scanProblems(res: { errors?: string[]; errorCount?: number }): string {
+    if (!res.errorCount) return "";
+    const first = res.errors?.[0];
+    return ` — ${plural(res.errorCount, "item")} could not be read${first ? ` (${first})` : ""}`;
+}
+
 function labelFor(r: Route): string {
     switch (r.kind) {
         case "albums": return "Albums";
@@ -197,18 +205,6 @@ const SECTION_ORDER = ["Albums", "EPs", "Singles", "Compilations", "Live", "Soun
 // Navigation survives page switches (opening a playlist, visiting Settings…)
 // — the component unmounts, so the current view is cached at module level.
 let savedNav: { stack: Route[]; activeRootId: string; search: string } | null = null;
-
-// Other pages (e.g. the synced-playlist context menu) land on a library view:
-// stash the route, then tell App to switch to the Library page.
-let pendingLibraryRoute: Route | null = null;
-export function openLibraryArtist(name: string) {
-    pendingLibraryRoute = { kind: "artist", name };
-    window.dispatchEvent(new CustomEvent("kazoo:open-library"));
-}
-export function openLibraryAlbum(album: backend.LibraryAlbum) {
-    pendingLibraryRoute = { kind: "album", album };
-    window.dispatchEvent(new CustomEvent("kazoo:open-library"));
-}
 
 export function LibraryPage() {
     const serveCaps = useServeCapabilities();
@@ -339,9 +335,8 @@ export function LibraryPage() {
     // library was already mounted when it was pushed).
     useEffect(() => {
         const consume = () => {
-            if (pendingLibraryRoute) {
-                const r = pendingLibraryRoute;
-                pendingLibraryRoute = null;
+            const r: Route | null = takePendingLibraryRoute();
+            if (r) {
                 setStack((s) => [...s, r]);
             }
         };
@@ -469,7 +464,7 @@ export function LibraryPage() {
     const primaryArtist = (t: Track) =>
         (t.artists || []).find((a) => a.role === "primary")?.name
         || (t.artists || [])[0]?.name
-        || (t.artist || "").split(",")[0].trim();
+        || getFirstArtist(t.artist || "");
 
     const handleTrackAction = (action: string, t: Track, arg?: number) => {
         switch (action) {
@@ -719,10 +714,14 @@ export function LibraryPage() {
         setScanning(true); setProgress({ done: 0, total: 0 });
         try {
             const res = await ScanLibraryFolder(folder);
-            toast.success(`Scanned: ${res.added} added, ${res.updated} updated, ${res.skipped} unchanged`);
+            const summary = `${res.added} added, ${res.updated} updated, ${res.skipped} unchanged`;
+            if (res.errorCount) toast.warning(`Scanned with problems: ${summary}${scanProblems(res)}`);
+            else toast.success(`Scanned: ${summary}`);
             // Downloads always live in the library: the first folder is the destination.
             if (wasFirst) {
-                await saveSettings({ ...getSettings(), downloadPath: folder });
+                await saveSettings({ ...getSettings(), downloadPath: folder }).catch((error) => {
+                    toast.error(`Couldn't make it the download folder: ${settingsErrorMessage(error)}`);
+                });
             }
             await Promise.all([loadFolders(), load(), loadStats()]);
             void enrichLibrary();
@@ -738,7 +737,9 @@ export function LibraryPage() {
             setFolders(remaining);
             const s = getSettings();
             if (normFolderPath(s.downloadPath || "") === normFolderPath(p)) {
-                await saveSettings({ ...s, downloadPath: remaining[0]?.path || "" });
+                await saveSettings({ ...s, downloadPath: remaining[0]?.path || "" }).catch((error) => {
+                    toast.error(`Failed to move downloads off the removed folder: ${settingsErrorMessage(error)}`);
+                });
             }
             await Promise.all([load(), loadStats()]);
         } catch (e) { toast.error(`${e}`); }
@@ -748,7 +749,9 @@ export function LibraryPage() {
         try {
             const res = await RescanLibrary();
             bustArt();
-            toast.success(`Rescanned: ${res.updated} updated, ${res.added} added`);
+            const summary = `${res.updated} updated, ${res.added} added`;
+            if (res.errorCount) toast.warning(`Rescanned with problems: ${summary}${scanProblems(res)}`);
+            else toast.success(`Rescanned: ${summary}`);
             await Promise.all([loadFolders(), load(), loadStats()]);
             void enrichLibrary();
         } catch (e) { toast.error(`Rescan failed: ${e}`); }

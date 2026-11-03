@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Download, FolderOpen, ImageDown, FileText, ArrowLeft, ListMusic } from "lucide-react";
 import { SyncSpotifyPlaylist } from "../../wailsjs/go/main/App";
-import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
+import { openSpotifyPlaylistView } from "@/lib/page-links";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchAndSort } from "./SearchAndSort";

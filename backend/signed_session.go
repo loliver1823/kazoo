@@ -172,7 +172,13 @@ func (s *signedSession) loadLocked() (*signedSessionRecord, error) {
 	}
 	changed := false
 	if strings.TrimSpace(record.InstallID) == "" {
-		record.InstallID = communityRandomHex(16)
+		// AUD-029: no entropy, no install ID — and nothing is written, so
+		// a predictable ID can never be persisted.
+		installID, err := communityRandomHex(16)
+		if err != nil {
+			return nil, err
+		}
+		record.InstallID = installID
 		changed = true
 	}
 	if s.cfg.scoped {
@@ -332,12 +338,18 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 		return fmt.Errorf("verification endpoint is unavailable")
 	}
 
+	// AUD-029: a guessable state would let any local page forge the grant
+	// callback, so without entropy the verification stops here, before a
+	// listener is opened or anything is sent.
+	callbackState, err := communityRandomHex(16)
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("failed to start verification callback: %w", err)
 	}
 	defer listener.Close()
-	callbackState := communityRandomHex(16)
 	callback := url.URL{
 		Scheme: "http",
 		Host:   fmt.Sprintf("127.0.0.1:%d", listener.Addr().(*net.TCPAddr).Port),
@@ -614,10 +626,15 @@ func (s *signedSession) signedHeaders(record *signedSessionRecord, method, escap
 }
 
 // sign adds the signature headers to req, reading (and restoring) its body.
+// AUD-029: without entropy for the nonce it sets no header and returns an
+// error, and every caller then drops the request rather than send it.
 func (s *signedSession) sign(req *http.Request, record *signedSessionRecord) error {
+	nonce, err := communityRandomHex(12)
+	if err != nil {
+		return err
+	}
 	body := []byte{}
 	if req.Body != nil {
-		var err error
 		body, err = io.ReadAll(req.Body)
 		if err != nil {
 			return err
@@ -625,7 +642,7 @@ func (s *signedSession) sign(req *http.Request, record *signedSessionRecord) err
 		req.Body.Close()
 		req.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	for name, value := range s.signedHeaders(record, req.Method, req.URL.EscapedPath(), body, time.Now(), communityRandomHex(12)) {
+	for name, value := range s.signedHeaders(record, req.Method, req.URL.EscapedPath(), body, time.Now(), nonce) {
 		req.Header.Set(name, value)
 	}
 	return nil

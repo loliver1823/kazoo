@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -142,12 +141,15 @@ func finalizeTidalDownload(outputFilename, spotifyTrackName, spotifyArtistName, 
 
 	coverPath := ""
 	if spotifyCoverURL != "" {
-		coverPath = outputFilename + ".cover.jpg"
+		// The saved extension follows the validated format (.cover.jpg,
+		// .cover.png, ...); use the returned path.
 		coverClient := NewCoverClient()
-		if err := coverClient.DownloadCoverToPath(spotifyCoverURL, coverPath, embedMaxQualityCover); err != nil {
+		saved, err := coverClient.DownloadCoverToPath(spotifyCoverURL, outputFilename+".cover.jpg", embedMaxQualityCover)
+		if err != nil {
 			Dbgf("Warning: Failed to download Spotify cover: %v\n", err)
 			coverPath = ""
 		} else {
+			coverPath = saved
 			defer os.Remove(coverPath)
 			Dbgln("Spotify cover downloaded")
 		}
@@ -311,7 +313,7 @@ func (t *TidalDownloader) DownloadFile(url, filepath string, quality string) err
 		return t.DownloadFromManifest(strings.TrimPrefix(url, "MANIFEST:"), filepath, quality)
 	}
 
-	req, err := NewRequestWithDefaultHeaders(http.MethodGet, url, nil)
+	req, err := newDownloadRequest(url)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -367,7 +369,7 @@ func (t *TidalDownloader) DownloadFromManifest(manifestB64, outputPath string, q
 	}
 
 	doRequest := func(url string) (*http.Response, error) {
-		req, err := NewRequestWithDefaultHeaders(http.MethodGet, url, nil)
+		req, err := newDownloadRequest(url)
 		if err != nil {
 			return nil, err
 		}
@@ -529,11 +531,18 @@ func (t *TidalDownloader) DownloadFromManifest(manifestB64, outputPath string, q
 		return fmt.Errorf("invalid ffmpeg executable: %w", err)
 	}
 
-	cmd := exec.Command(ffmpegPath, "-y", "-i", tempPath, "-vn", "-c:a", "flac", outputPath)
+	cmd := DownloadCommand(ffmpegPath, "-y", "-i", tempPath, "-vn", "-c:a", "flac", outputPath)
 	setHideWindow(cmd)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if cancelErr := CheckDownloadCancelled(); cancelErr != nil {
+			// Killed mid-transcode: neither the source nor a partial
+			// output may outlive the cancelled download.
+			os.Remove(tempPath)
+			os.Remove(outputPath)
+			return cancelErr
+		}
 
 		m4aPath := strings.TrimSuffix(outputPath, ".flac") + ".m4a"
 		os.Rename(tempPath, m4aPath)

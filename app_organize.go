@@ -24,15 +24,19 @@ type OrganizeResult struct {
 
 // libraryRootFor returns the registered library root containing path ("" if
 // none). Longest match wins so nested roots resolve to the closest one.
+// Containment is cleaned and volume-aware (backend.PathWithin), so a sibling
+// root that merely shares a prefix (C:\Music2 for C:\Music) never claims a
+// track, and a root never "contains" itself.
 func libraryRootFor(roots []string, path string) string {
 	best := ""
-	lower := strings.ToLower(path)
 	for _, r := range roots {
-		r = strings.TrimRight(r, `\/`)
-		if r == "" {
+		if strings.TrimSpace(r) == "" {
 			continue
 		}
-		if strings.HasPrefix(lower, strings.ToLower(r)+string(filepath.Separator)) && len(r) > len(best) {
+		if !backend.PathWithin(r, path) || backend.PathWithin(path, r) {
+			continue
+		}
+		if best == "" || len(filepath.Clean(r)) > len(filepath.Clean(best)) {
 			best = r
 		}
 	}
@@ -150,7 +154,9 @@ func (a *App) organizeRows(tracks []backend.OrganizeTrackRow) (OrganizeResult, e
 			continue
 		}
 		rel, err := filepath.Rel(root, t.Path)
-		if err != nil {
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			// Never compute a destination from a path that climbs out of
+			// its root.
 			res.Skipped++
 			continue
 		}

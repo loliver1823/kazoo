@@ -11,17 +11,23 @@ package main
 //   - Host and Origin are validated against loopback on every route.
 //   - POST + application/json only on API; exact arity, strict JSON decoding.
 //   - Handler panics are recovered and logged safely.
-//   - The HTTP server has read, write, and idle timeouts.
+//   - The HTTP server has read-header, read, write, and idle timeouts and a
+//     header size cap; API bodies are capped (AUD-021).
+//   - Event sockets are capped in number, inbound frame size, and liveness
+//     (ping/pong), and each has a bounded outbound queue so one slow client
+//     cannot block broadcasting (AUD-020/AUD-021).
 //   - File-read, updater, process-control, and filesystem-mutation methods
 //     are excluded from the allowlist entirely.
 //   - Methods that accept raw filesystem paths are removed; only library IDs
 //     and configured roots are accepted.
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -29,9 +35,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"kazoo/backend"
@@ -58,29 +68,240 @@ func generateSecret() string {
 // ---------------------------------------------------------------------------
 // Event hub (WebSocket broadcast to all connected frontends)
 // ---------------------------------------------------------------------------
+//
+// AUD-020: one slow or stalled browser must never delay delivery to the other
+// clients or block the goroutine that emits the event (download workers, the
+// library watcher, ...). Each connection owns a bounded outbound queue and a
+// single writer goroutine — the only goroutine that writes data frames to
+// that connection — which applies a write deadline to every frame.
+// Broadcasting snapshots the client set under the hub mutex, releases it,
+// and then enqueues without blocking. A client whose queue is full is a slow
+// consumer and is disconnected; the browser shim reconnects automatically.
 
-type eventHub struct {
-	mu    sync.Mutex
-	conns map[*websocket.Conn]bool
+const (
+	// wsSendQueueSize is how many frames may wait for one client before it
+	// is treated as a slow consumer and disconnected.
+	wsSendQueueSize = 256
+	// wsWriteWait bounds every individual frame write.
+	wsWriteWait = 5 * time.Second
+	// AUD-021: a peer that answers no ping within wsPongWait is dead (sleep,
+	// network loss, a socket held open without reading) and is dropped.
+	// Browsers answer pings automatically.
+	wsPongWait   = 60 * time.Second
+	wsPingPeriod = 50 * time.Second // must be shorter than wsPongWait
+	// wsMaxClients caps concurrent event sockets (one per open tab).
+	wsMaxClients = 16
+	// wsReadLimit caps inbound frames; the shim never sends any.
+	wsReadLimit = 4096
+)
+
+// hubLimits holds the event hub's tunables. Production uses
+// defaultHubLimits; tests shrink them to exercise slow-client paths quickly.
+type hubLimits struct {
+	sendQueue  int
+	writeWait  time.Duration
+	pongWait   time.Duration
+	pingPeriod time.Duration
+	maxClients int
 }
 
-var serveHub *eventHub
+func defaultHubLimits() hubLimits {
+	return hubLimits{
+		sendQueue:  wsSendQueueSize,
+		writeWait:  wsWriteWait,
+		pongWait:   wsPongWait,
+		pingPeriod: wsPingPeriod,
+		maxClients: wsMaxClients,
+	}
+}
+
+type eventHub struct {
+	limits hubLimits
+
+	mu       sync.Mutex
+	clients  map[*wsClient]struct{}
+	reserved int  // slots claimed by handshakes in progress
+	closed   bool // set by closeAll at shutdown; no new clients
+}
+
+// wsClient is one connected event socket.
+type wsClient struct {
+	hub  *eventHub
+	conn *websocket.Conn
+	send chan []byte   // bounded outbound queue, drained only by writeLoop
+	done chan struct{} // closed exactly once, by close()
+	once sync.Once
+}
+
+func newEventHub(limits hubLimits) *eventHub {
+	return &eventHub{limits: limits, clients: map[*wsClient]struct{}{}}
+}
+
+// serveHub is the hub of the most recently built serve handler. It is read
+// by App.emit from arbitrary goroutines, so it is an atomic pointer.
+var serveHub atomic.Pointer[eventHub]
 
 func serveBroadcast(name string, data ...interface{}) {
-	if serveHub == nil {
+	hub := serveHub.Load()
+	if hub == nil {
 		return
 	}
 	payload, err := json.Marshal(map[string]interface{}{"name": name, "data": data})
 	if err != nil {
 		return
 	}
-	serveHub.mu.Lock()
-	defer serveHub.mu.Unlock()
-	for c := range serveHub.conns {
-		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if err := c.WriteMessage(websocket.TextMessage, payload); err != nil {
-			c.Close()
-			delete(serveHub.conns, c)
+	hub.broadcast(payload)
+}
+
+// broadcast enqueues payload for every client without blocking. The hub
+// mutex is held only while copying the client set, never during I/O.
+func (h *eventHub) broadcast(payload []byte) {
+	h.mu.Lock()
+	snapshot := make([]*wsClient, 0, len(h.clients))
+	for c := range h.clients {
+		snapshot = append(snapshot, c)
+	}
+	h.mu.Unlock()
+
+	for _, c := range snapshot {
+		select {
+		case c.send <- payload:
+		case <-c.done:
+			// Already disconnecting; nothing to deliver.
+		default:
+			backend.Dbgf("serve: disconnecting slow event client (queue of %d full)\n", cap(c.send))
+			c.close()
+		}
+	}
+}
+
+// reserve claims a connection slot before the WebSocket handshake so the
+// client cap holds under concurrent handshakes. A successful reservation is
+// consumed by register or returned with release.
+func (h *eventHub) reserve() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || len(h.clients)+h.reserved >= h.limits.maxClients {
+		return false
+	}
+	h.reserved++
+	return true
+}
+
+func (h *eventHub) release() {
+	h.mu.Lock()
+	h.reserved--
+	h.mu.Unlock()
+}
+
+// register turns a reservation into a connected client and starts its
+// writer and reader goroutines.
+func (h *eventHub) register(conn *websocket.Conn) *wsClient {
+	c := &wsClient{
+		hub:  h,
+		conn: conn,
+		send: make(chan []byte, h.limits.sendQueue),
+		done: make(chan struct{}),
+	}
+	h.mu.Lock()
+	h.reserved--
+	if h.closed {
+		// The server began shutting down during this handshake.
+		h.mu.Unlock()
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseGoingAway, "server stopped"),
+			time.Now().Add(time.Second))
+		conn.Close()
+		return nil
+	}
+	h.clients[c] = struct{}{}
+	h.mu.Unlock()
+	go c.writeLoop()
+	go c.readLoop()
+	return c
+}
+
+func (h *eventHub) remove(c *wsClient) {
+	h.mu.Lock()
+	delete(h.clients, c)
+	h.mu.Unlock()
+}
+
+// closeAll is called when serve mode shuts down (net/http's Shutdown does
+// not track hijacked connections). It refuses new clients and sends every
+// connected one a "going away" close frame, which tells the browser shim
+// the server stopped on purpose, then disconnects it.
+func (h *eventHub) closeAll() {
+	h.mu.Lock()
+	h.closed = true
+	snapshot := make([]*wsClient, 0, len(h.clients))
+	for c := range h.clients {
+		snapshot = append(snapshot, c)
+	}
+	h.mu.Unlock()
+
+	msg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "server stopped")
+	deadline := time.Now().Add(time.Second) // one shared bound for all clients
+	for _, c := range snapshot {
+		_ = c.conn.WriteControl(websocket.CloseMessage, msg, deadline)
+		c.close()
+	}
+}
+
+// clientCount reports the number of registered event sockets.
+func (h *eventHub) clientCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.clients)
+}
+
+// close disconnects the client. Safe to call from any goroutine, any number
+// of times. Closing the connection unblocks a writer stuck in a write and
+// the reader stuck in a read.
+func (c *wsClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		c.conn.Close()
+		c.hub.remove(c)
+	})
+}
+
+// writeLoop is the only goroutine that writes data frames and pings to the
+// connection, so writes are serialized per connection without a shared lock.
+func (c *wsClient) writeLoop() {
+	ping := time.NewTicker(c.hub.limits.pingPeriod)
+	defer ping.Stop()
+	defer c.close()
+	for {
+		select {
+		case msg := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(c.hub.limits.writeWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ping.C:
+			if err := c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(c.hub.limits.writeWait)); err != nil {
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// readLoop discards inbound frames (the shim sends none), enforces the
+// inbound frame size limit, and drops peers that stop answering pings.
+func (c *wsClient) readLoop() {
+	defer c.close()
+	pongWait := c.hub.limits.pongWait
+	c.conn.SetReadLimit(wsReadLimit)
+	c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	for {
+		if _, _, err := c.conn.ReadMessage(); err != nil {
+			return
 		}
 	}
 }
@@ -153,7 +374,24 @@ const (
 	httpReadTimeout       = 60 * time.Second
 	httpWriteTimeout      = 5 * time.Minute
 	httpIdleTimeout       = 120 * time.Second
+	// httpMaxHeaderBytes caps request line + headers (net/http's default is
+	// 1 MiB). The browser sends one session cookie; 64 KiB is ample.
+	httpMaxHeaderBytes = 64 << 10
 )
+
+// newServeHTTPServer returns the serve-mode http.Server with every resource
+// limit applied. StartServe and the slow-client tests share it.
+func newServeHTTPServer(authority string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              authority,
+		Handler:           handler,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+	}
+}
 
 // ---------------------------------------------------------------------------
 // Global middleware: Host validation + cookie authentication
@@ -450,13 +688,9 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
-			// Validate the FINAL effective path after playlist-folder addition
-			// and sanitization — the same transforms DownloadTrack applies.
-			effectiveDir := a0.OutputDir
-			if a0.PlaylistName != "" {
-				effectiveDir = filepath.Join(effectiveDir, backend.SanitizeFilename(a0.PlaylistName))
-			}
-			effectiveDir = backend.SanitizeFolderPath(effectiveDir)
+			// Validate the FINAL effective path after sanitization — the same
+			// transform DownloadTrack applies (it adds no folders itself).
+			effectiveDir := backend.SanitizeFolderPath(a0.OutputDir)
 			if err := validatePath(effectiveDir); err != nil {
 				return nil, err
 			}
@@ -498,15 +732,13 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			a.ClearCompletedDownloads()
-			return nil, nil
+			return nil, a.ClearCompletedDownloads()
 		}),
 		"ClearAllDownloads": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			a.ClearAllDownloads()
-			return nil, nil
+			return nil, a.ClearAllDownloads()
 		}),
 		"SetQueuePaused": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 bool
@@ -521,16 +753,14 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			a.RemoveDownloadItems(a0)
-			return nil, nil
+			return nil, a.RemoveDownloadItems(a0)
 		}),
 		"RequeueDownloadItems": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 []string
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			a.RequeueDownloadItems(a0)
-			return nil, nil
+			return nil, a.RequeueDownloadItems(a0)
 		}),
 		"GetQueueItemStatus": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
@@ -915,6 +1145,10 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			var a0 []string
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
+			}
+			// AUD-027: each path costs an ffprobe process; cap the batch.
+			if len(a0) > backend.MaxAudioBatchInputs {
+				return nil, &argError{fmt.Sprintf("too many paths (%d); the maximum is %d", len(a0), backend.MaxAudioBatchInputs)}
 			}
 			for _, p := range a0 {
 				if err := validatePath(p); err != nil {
@@ -1718,7 +1952,13 @@ func (a *App) serveAPI(allowlist map[string]apiHandler, cfg serveConfig) http.Ha
 		defer body.Close()
 		raw, err := io.ReadAll(body)
 		if err != nil {
-			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			} else {
+				// Truncated or too-slow body (ReadTimeout).
+				http.Error(w, "failed to read request body", http.StatusBadRequest)
+			}
 			return
 		}
 
@@ -1748,7 +1988,7 @@ func (a *App) serveAPI(allowlist map[string]apiHandler, cfg serveConfig) http.Ha
 // WebSocket events handler
 // ---------------------------------------------------------------------------
 
-func (a *App) serveEvents(cfg serveConfig) http.HandlerFunc {
+func (a *App) serveEvents(cfg serveConfig, hub *eventHub) http.HandlerFunc {
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
 			return validateOrigin(r, cfg.boundAuthority)
@@ -1756,25 +1996,17 @@ func (a *App) serveEvents(cfg serveConfig) http.HandlerFunc {
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
+		// AUD-021: cap concurrent event sockets before upgrading.
+		if !hub.reserve() {
+			http.Error(w, "too many event connections", http.StatusServiceUnavailable)
 			return
 		}
-		conn.SetReadLimit(4096)
-		serveHub.mu.Lock()
-		serveHub.conns[conn] = true
-		serveHub.mu.Unlock()
-		go func() {
-			for {
-				if _, _, err := conn.ReadMessage(); err != nil {
-					serveHub.mu.Lock()
-					delete(serveHub.conns, conn)
-					serveHub.mu.Unlock()
-					conn.Close()
-					return
-				}
-			}
-		}()
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			hub.release()
+			return
+		}
+		hub.register(conn)
 	}
 }
 
@@ -1788,15 +2020,24 @@ type serveResult struct {
 	Handler      http.Handler
 	LaunchSecret string
 	Authority    string
+	hub          *eventHub
 }
 
 // buildServeHandler constructs the complete serve-mode HTTP handler with all
 // authentication, routing, and security middleware. Both StartServe and
 // integration tests use this — there is no test-only reimplementation.
 func (a *App) buildServeHandler(authority string) (*serveResult, error) {
+	return a.buildServeHandlerWithLimits(authority, defaultHubLimits())
+}
+
+// buildServeHandlerWithLimits is buildServeHandler with explicit event-hub
+// limits. Production always passes defaultHubLimits(); tests shrink the
+// limits so slow-client behavior can be exercised in milliseconds.
+func (a *App) buildServeHandlerWithLimits(authority string, limits hubLimits) (*serveResult, error) {
 	sessionToken := generateSecret()
 	launchSecret := generateSecret()
-	serveHub = &eventHub{conns: map[*websocket.Conn]bool{}}
+	hub := newEventHub(limits)
+	serveHub.Store(hub)
 
 	// Capture the current library folders, download path, and default music
 	// path as the immutable set of trusted roots for serve mode. Each handler
@@ -1825,7 +2066,7 @@ func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 	// Inner mux: all routes behind authentication.
 	inner := http.NewServeMux()
 	inner.HandleFunc("/api/", a.serveAPI(allowlist, cfg))
-	inner.HandleFunc("/events", a.serveEvents(cfg))
+	inner.HandleFunc("/events", a.serveEvents(cfg, hub))
 	inner.HandleFunc("/wails-shim.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1904,6 +2145,7 @@ func (a *App) buildServeHandler(authority string) (*serveResult, error) {
 		Handler:      outer,
 		LaunchSecret: launchSecret,
 		Authority:    authority,
+		hub:          hub,
 	}, nil
 }
 
@@ -1926,13 +2168,10 @@ func (a *App) StartServe(addr string) error {
 		return err
 	}
 
-	server := &http.Server{
-		Addr:              authority,
-		Handler:           result.Handler,
-		ReadHeaderTimeout: httpReadHeaderTimeout,
-		ReadTimeout:       httpReadTimeout,
-		WriteTimeout:      httpWriteTimeout,
-		IdleTimeout:       httpIdleTimeout,
+	server := newServeHTTPServer(authority, result.Handler)
+	ln, err := net.Listen("tcp", authority)
+	if err != nil {
+		return err
 	}
 
 	backend.Dbgf("serve mode listening on %s\n", addr)
@@ -1942,7 +2181,51 @@ func (a *App) StartServe(addr string) error {
 		fmt.Println(line)
 	}
 
-	return server.ListenAndServe()
+	// AUD-030: serve mode is stopped by its operator, never by a browser.
+	// Ctrl+C (os.Interrupt) and SIGTERM — which Windows also delivers when
+	// the console window is closed or the session ends — shut down
+	// gracefully.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServe(ctx, server, ln, result.hub, a.shutdown)
+}
+
+// serveShutdownTimeout bounds how long in-flight requests may run once
+// serve mode is stopping. Windows allows about 5 s after a console close.
+const serveShutdownTimeout = 4 * time.Second
+
+// runServe serves on ln until ctx is cancelled, then shuts down gracefully:
+// it stops accepting connections, tells every event socket the server is
+// going away (the browser shows that the server stopped), waits up to
+// serveShutdownTimeout for in-flight requests, and finally runs onShutdown
+// (app.shutdown, which closes the databases — the serve-mode counterpart of
+// Wails' OnShutdown). A clean shutdown returns nil.
+func runServe(ctx context.Context, srv *http.Server, ln net.Listener, hub *eventHub, onShutdown func(context.Context)) error {
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+
+	select {
+	case err := <-serveErr:
+		return err // the listener failed; nothing was shut down
+	case <-ctx.Done():
+	}
+
+	backend.Dbgf("serve mode: shutting down\n")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), serveShutdownTimeout)
+	defer cancel()
+	hub.closeAll()
+	err := srv.Shutdown(shutdownCtx)
+	if err != nil {
+		// In-flight requests outlived the grace period; cut them off.
+		srv.Close()
+	}
+	if serr := <-serveErr; serr != nil && !errors.Is(serr, http.ErrServerClosed) && err == nil {
+		err = serr
+	}
+	if onShutdown != nil {
+		onShutdown(shutdownCtx)
+	}
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -2014,7 +2297,12 @@ const wailsShimJS = `(function () {
     WindowSetTitle: function () {},
     WindowFullscreen: function () {},
     WindowUnfullscreen: function () {},
-    Quit: function () {},
+    // Browser mode has no app window to close, and a browser must never
+    // control the server process (AUD-030). The UI hides window controls in
+    // this mode; a stray call only explains itself.
+    Quit: function () {
+      console.info('Kazoo: quitting is not available in browser mode. Close this tab; stop the server where it was started (Ctrl+C).');
+    },
     BrowserOpenURL: function (u) {
         var w = window.open(u, '_blank');
         if (!w) { window.location.href = u; }
@@ -2025,6 +2313,22 @@ const wailsShimJS = `(function () {
     LogPrint: function () {}, LogTrace: function () {}, LogDebug: function () {},
     LogInfo: function () {}, LogWarning: function () {}, LogError: function () {}, LogFatal: function () {},
   };
+
+  // The server closes event sockets with 1001 (going away) when its
+  // operator stops it. This tab's session cannot survive a restart (each
+  // launch issues a new link), so stop reconnecting and say so instead of
+  // failing silently.
+  function showServerStopped() {
+    if (document.getElementById('kazoo-server-stopped')) return;
+    var el = document.createElement('div');
+    el.id = 'kazoo-server-stopped';
+    el.setAttribute('role', 'alert');
+    el.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;' +
+      'justify-content:center;padding:16px;background:rgba(0,0,0,.88);color:#f5f5f5;' +
+      'font:14px/1.5 system-ui,sans-serif;text-align:center';
+    el.textContent = 'The Kazoo server has stopped. Start it again and open the new link it prints.';
+    (document.body || document.documentElement).appendChild(el);
+  }
 
   function connect() {
     var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
@@ -2037,7 +2341,10 @@ const wailsShimJS = `(function () {
         });
       } catch (err) { /* ignore malformed frames */ }
     };
-    ws.onclose = function () { setTimeout(connect, 1500); };
+    ws.onclose = function (e) {
+      if (e && e.code === 1001) { showServerStopped(); return; }
+      setTimeout(connect, 1500);
+    };
   }
   connect();
 })();

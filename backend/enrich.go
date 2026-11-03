@@ -290,7 +290,7 @@ func fetchArtistOverview(artistID string) (*apiArtistResponse, []ArtistTopTrack,
 				}
 			}
 		}
-		top = append(top, ArtistTopTrack{Rank: i + 1, Title: name, Album: album, Artist: strings.Join(artistNames, ", "), SpotifyID: id})
+		top = append(top, ArtistTopTrack{Rank: i + 1, Title: name, Album: album, Artist: JoinArtistField(artistNames), SpotifyID: id})
 		if len(top) >= 10 {
 			break
 		}
@@ -304,7 +304,7 @@ func fetchArtistOverview(artistID string) (*apiArtistResponse, []ArtistTopTrack,
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		td, terr := GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+top[i].SpotifyID, false, time.Second, ", ", nil)
+		td, terr := GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+top[i].SpotifyID, false, time.Second, ArtistFieldSeparator, nil)
 		cancel()
 		if terr != nil {
 			continue
