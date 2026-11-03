@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"go.senan.xyz/taglib"
+	"kazoo/backend/internal/taglib"
 )
 
 // AUD-011: only ";" separates artists in a serialized field. These names

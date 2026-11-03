@@ -410,22 +410,24 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 	}
 
 	downloadFunc := func(qual string) (string, error) {
-		url, err := q.getQobuzCommunityDownloadURL(trackID, qual)
+		url, err := q.getQobuzZarzDownloadURL(trackID, qual)
 		if err == nil {
-			Dbgf("Success (community qbz-a)\n")
+			Dbgf("Success (zarz qbz)\n")
 			return url, nil
 		}
-		if !IsDownloadCancelledError(err) && !IsCommunityCooldownError(err) {
-			Dbgf("Community qbz-a failed: %v\n", err)
+		if !IsDownloadCancelledError(err) {
+			Dbgf("zarz qbz failed: %v\n", err)
 		}
 		return "", err
 	}
 
-	// A scheduled break or a cancellation is not a quality problem: stepping
-	// down and asking again only spends another request to be refused the
-	// same way, and makes the log read as though hi-res were unavailable.
+	// No verified session, a rate limit Kazoo gave up waiting out, or a
+	// cancellation is not a quality problem: stepping down and asking again
+	// only spends another request to be refused the same way (or another
+	// verification prompt), and makes the log read as though hi-res were
+	// unavailable.
 	fatal := func(err error) bool {
-		return IsDownloadCancelledError(err) || IsCommunityCooldownError(err)
+		return isZarzTerminal(err) || IsCommunityCooldownError(err)
 	}
 
 	url, err := downloadFunc(qualityCode)
@@ -474,7 +476,7 @@ func (q *QobuzDownloader) DownloadFile(url, filepath string) error {
 		Timeout: 5 * time.Minute,
 	}
 
-	req, err := NewRequestWithDefaultHeaders(http.MethodGet, url, nil)
+	req, err := newDownloadRequest(url)
 	if err != nil {
 		return fmt.Errorf("failed to create download request: %w", err)
 	}
@@ -512,64 +514,12 @@ func (q *QobuzDownloader) DownloadFile(url, filepath string) error {
 	return nil
 }
 
-func buildQobuzFilename(title, artist, album, albumArtist, releaseDate string, trackNumber, discNumber int, format string, includeTrackNumber bool, position int, useAlbumTrackNumber bool, extra ...string) string {
-	var filename string
+func buildQobuzFilename(title, artist, album, albumArtist, releaseDate string, trackNumber, discNumber, totalDiscs int, format string, includeTrackNumber bool, position int, useAlbumTrackNumber bool, extra ...string) string {
 	isrc := ""
 	if len(extra) > 0 {
-		isrc = SanitizeOptionalFilename(extra[0])
+		isrc = extra[0]
 	}
-
-	numberToUse := position
-	if useAlbumTrackNumber && trackNumber > 0 {
-		numberToUse = trackNumber
-	}
-
-	year := ""
-	if len(releaseDate) >= 4 {
-		year = releaseDate[:4]
-	}
-
-	if strings.Contains(format, "{") {
-		filename = format
-		filename = strings.ReplaceAll(filename, "{title}", title)
-		filename = strings.ReplaceAll(filename, "{artist}", artist)
-		filename = strings.ReplaceAll(filename, "{album}", album)
-		filename = strings.ReplaceAll(filename, "{album_artist}", albumArtist)
-		filename = strings.ReplaceAll(filename, "{year}", year)
-		filename = strings.ReplaceAll(filename, "{date}", SanitizeFilename(releaseDate))
-		filename = strings.ReplaceAll(filename, "{isrc}", isrc)
-
-		if discNumber > 0 {
-			filename = strings.ReplaceAll(filename, "{disc}", fmt.Sprintf("%d", discNumber))
-		} else {
-			filename = strings.ReplaceAll(filename, "{disc}", "")
-		}
-
-		if numberToUse > 0 {
-			filename = strings.ReplaceAll(filename, "{track}", fmt.Sprintf("%02d", numberToUse))
-		} else {
-
-			filename = regexp.MustCompile(`\{track\}\.\s*`).ReplaceAllString(filename, "")
-			filename = regexp.MustCompile(`\{track\}\s*-\s*`).ReplaceAllString(filename, "")
-			filename = regexp.MustCompile(`\{track\}\s*`).ReplaceAllString(filename, "")
-		}
-	} else {
-
-		switch format {
-		case "artist-title":
-			filename = fmt.Sprintf("%s - %s", artist, title)
-		case "title":
-			filename = title
-		default:
-			filename = fmt.Sprintf("%s - %s", title, artist)
-		}
-
-		if includeTrackNumber && position > 0 {
-			filename = fmt.Sprintf("%02d. %s", numberToUse, filename)
-		}
-	}
-
-	return filename + ".flac"
+	return buildSourceFilename(title, artist, album, albumArtist, releaseDate, trackNumber, discNumber, totalDiscs, format, includeTrackNumber, position, useAlbumTrackNumber, isrc)
 }
 
 func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filenameFormat string, includeTrackNumber bool, position int, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate string, useAlbumTrackNumber bool, spotifyCoverURL string, embedMaxQualityCover bool, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalTracks int, spotifyTotalDiscs int, spotifyCopyright, spotifyPublisher, spotifyComposer, metadataSeparator, spotifyURL string, allowFallback bool, useFirstArtistOnly bool, useSingleGenre bool, embedGenre bool) (string, error) {
@@ -661,7 +611,7 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 	safeTitle := sanitizeFilename(trackTitle)
 	safeAlbum := sanitizeFilename(albumTitle)
 
-	filename := buildQobuzFilename(safeTitle, safeArtist, safeAlbum, safeAlbumArtist, spotifyReleaseDate, spotifyTrackNumber, spotifyDiscNumber, filenameFormat, includeTrackNumber, position, useAlbumTrackNumber, isrc)
+	filename := buildQobuzFilename(safeTitle, safeArtist, safeAlbum, safeAlbumArtist, spotifyReleaseDate, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalDiscs, filenameFormat, includeTrackNumber, position, useAlbumTrackNumber, isrc)
 	filepath := filepath.Join(outputDir, filename)
 	filepath, alreadyExists := ResolveOutputPathForDownload(filepath, GetRedownloadWithSuffixSetting())
 	if alreadyExists {
@@ -679,12 +629,15 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 	coverPath := ""
 
 	if spotifyCoverURL != "" {
-		coverPath = filepath + ".cover.jpg"
+		// The saved extension follows the validated format (.cover.jpg,
+		// .cover.png, ...); use the returned path.
 		coverClient := NewCoverClient()
-		if err := coverClient.DownloadCoverToPath(spotifyCoverURL, coverPath, embedMaxQualityCover); err != nil {
+		saved, err := coverClient.DownloadCoverToPath(spotifyCoverURL, filepath+".cover.jpg", embedMaxQualityCover)
+		if err != nil {
 			Dbgf("Warning: Failed to download Spotify cover: %v\n", err)
 			coverPath = ""
 		} else {
+			coverPath = saved
 			defer os.Remove(coverPath)
 			Dbgln("Spotify cover downloaded")
 		}

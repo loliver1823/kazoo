@@ -105,6 +105,16 @@ func resetCommunityPace() {
 	communityPace = map[string]*servicePace{}
 }
 
+// resetCommunityPaceFor forgets what was learned about some services only,
+// for a session that meters just those.
+func resetCommunityPaceFor(services ...string) {
+	communityPaceMu.Lock()
+	defer communityPaceMu.Unlock()
+	for _, service := range services {
+		delete(communityPace, service)
+	}
+}
+
 // CommunityPaceSeconds reports the current wait for a service so the UI can
 // show a real countdown instead of an unexplained pause.
 func CommunityPaceSeconds(service string) float64 {

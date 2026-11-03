@@ -33,8 +33,12 @@ type runnerSettings struct {
 	embedMaxQualityCover  bool
 	saveCover             bool
 	autoDownloadLyrics    bool
-	customTidalAPI        string
-	customQobuzAPI        string
+	// Playlist downloads: own folder at the root, and whether its name
+	// carries the owner ("Road Trip, alice").
+	createPlaylistFolder    bool
+	playlistOwnerFolderName bool
+	customTidalAPI          string
+	customQobuzAPI          string
 }
 
 func settingsString(m map[string]interface{}, key, def string) string {
@@ -93,6 +97,9 @@ func (a *App) loadRunnerSettings() runnerSettings {
 		embedMaxQualityCover:  settingsBool(m, "embedMaxQualityCover", false),
 		saveCover:             settingsBool(m, "saveCover", false),
 		autoDownloadLyrics:    settingsBool(m, "autoDownloadLyrics", true),
+		// Defaults match the frontend's (lib/settings.ts).
+		createPlaylistFolder:    settingsBool(m, "createPlaylistFolder", true),
+		playlistOwnerFolderName: settingsBool(m, "playlistOwnerFolderName", false),
 	}
 	if v := settingsString(m, "customTidalApi", ""); strings.HasPrefix(strings.TrimSpace(v), "https://") {
 		rs.customTidalAPI = strings.TrimRight(strings.TrimSpace(v), "/")
@@ -125,6 +132,21 @@ func isExplicitSourcePin(itemService, itemISRC, configuredDownloader string) boo
 		return true
 	}
 	return itemService == "" && configuredDownloader != "auto"
+}
+
+// deliveryNote says how a successful download relates to the quality badge
+// (AUD-006: auto mode falls back, but says so). preferred is the badge's
+// source ("" when there was no badge), delivered the source that produced
+// the file, badgeErr why the badge source could not deliver. A fallback
+// returns the badge source and that reason; otherwise both are empty.
+func deliveryNote(preferred, delivered, badgeErr string) (fallbackFrom, reason string) {
+	if preferred == "" || strings.EqualFold(preferred, delivered) {
+		return "", ""
+	}
+	if strings.TrimSpace(badgeErr) == "" {
+		badgeErr = "not available from that source"
+	}
+	return strings.ToLower(preferred), badgeErr
 }
 
 // buildSourceOrder puts the preferred source (the one the quality badge
@@ -225,14 +247,16 @@ func ensureCooldownClock(msg string) {
 
 // backfillItemMetadata fills gaps from a single-track Spotify fetch so the
 // folder template and tags always have album artist / release date / number.
-func (a *App) backfillItemMetadata(item *backend.DownloadItem) {
+func (a *App) backfillItemMetadata(parent context.Context, item *backend.DownloadItem) {
 	if item.SpotifyID == "" {
 		return
 	}
-	if item.ReleaseDate != "" && item.TrackNo > 0 && item.AlbumArtist != "" && item.Category != "" {
+	// A missing disc count matters too: it decides whether {disc} shows,
+	// and the existence check must use the same count the download will.
+	if item.ReleaseDate != "" && item.TrackNo > 0 && item.AlbumArtist != "" && item.Category != "" && item.TotalDiscs > 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	// Semicolon-joined: these strings feed firstArtist (folders) and the tag
 	// writer, both of which split on ";" only.
@@ -307,7 +331,48 @@ func (a *App) backfillItemMetadata(item *backend.DownloadItem) {
 	}
 }
 
+// playlistFolderName is the name a playlist's downloads file under and the
+// value of the {playlist} token: the playlist name, plus ", <owner>" when
+// the owner setting is on and the owner differs from the name. Mirrors
+// buildPlaylistFolderName in frontend/src/lib/playlist.ts.
+func playlistFolderName(name, owner string, includeOwner bool) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	owner = strings.TrimSpace(owner)
+	if !includeOwner || owner == "" || strings.EqualFold(owner, name) {
+		return name
+	}
+	return name + ", " + owner
+}
+
+// folderTemplateOrganizes reports whether the folder template already files
+// downloads into folders of their own.
+func folderTemplateOrganizes(tpl string) bool {
+	for _, tok := range []string{"{album}", "{album_artist}", "{artist}", "{playlist}"} {
+		if strings.Contains(tpl, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// playlistGetsOwnFolder is the folder-precedence rule for playlist
+// downloads, shared with the cover and lyrics downloads
+// (playlistGetsOwnFolder in frontend/src/lib/playlist.ts; one table of
+// cases pins both): "<root>/<playlist>" when "Create playlist folder" is on
+// and the folder template does not organize the files itself.
+func playlistGetsOwnFolder(createPlaylistFolder bool, folderTemplate, playlistFolder string) bool {
+	return createPlaylistFolder && playlistFolder != "" && !folderTemplateOrganizes(folderTemplate)
+}
+
 // resolveItemOutputDir computes the destination folder from settings + item.
+//
+// Folder precedence, the single definition for queued audio:
+//  1. the download root;
+//  2. the playlist's own folder, when playlistGetsOwnFolder says so;
+//  3. the folder template, with {playlist} = the playlist folder name.
 func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, displayArtist, displayAlbumArtist string) (outputDir string, trackForTemplate int) {
 	outputDir = rs.downloadPath
 	// Everything files into its template folder — nothing lands loose at the
@@ -316,6 +381,10 @@ func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, display
 	trackForTemplate = item.Position
 	if hasSubfolder && item.TrackNo > 0 {
 		trackForTemplate = item.TrackNo
+	}
+	playlist := playlistFolderName(item.PlaylistName, item.PlaylistOwner, rs.playlistOwnerFolderName)
+	if playlistGetsOwnFolder(rs.createPlaylistFolder, rs.folderTemplate, playlist) {
+		outputDir = filepath.Join(outputDir, backend.SanitizeFilename(strings.ReplaceAll(playlist, "/", " ")))
 	}
 	if !hasSubfolder {
 		return outputDir, trackForTemplate
@@ -340,7 +409,7 @@ func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, display
 		"total_discs":  fmt.Sprintf("%d", item.TotalDiscs),
 		"year":         year,
 		"date":         item.ReleaseDate,
-		"playlist":     "",
+		"playlist":     playlist,
 	}
 	for _, seg := range renderFolderTemplate(rs.folderTemplate, values) {
 		outputDir = filepath.Join(outputDir, seg)
@@ -363,12 +432,15 @@ func (a *App) runDownloadQueue() {
 			time.Sleep(time.Duration(sleep) * time.Second)
 			continue
 		}
-		item, ok := backend.ClaimNextQueued()
+		item, ctx, end, ok := backend.ClaimNextQueued()
 		if !ok {
 			time.Sleep(1200 * time.Millisecond)
 			continue
 		}
-		a.processQueueItem(item)
+		a.processQueueItem(ctx, item)
+		// Only now is the item's flow over: a removal waiting on it may
+		// drop the row.
+		end()
 	}
 }
 
@@ -387,7 +459,10 @@ func firstLine(s string) string {
 	return s
 }
 
-func (a *App) processQueueItem(item backend.DownloadItem) {
+// processQueueItem runs one claimed item. ctx is cancelled when the row is
+// removed (see backend/download_cancel.go); the flow then stops without
+// producing or reporting a file.
+func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	// Phase timings: "preparing" stalls are invisible without them.
 	// KAZOO_DEBUG=1 to see where an item's startup latency goes.
 	phaseStart := time.Now()
@@ -397,6 +472,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		backend.Dbgf("queue[%s] %s: %dms (total %dms)\n", item.TrackName, name,
 			now.Sub(lastPhase).Milliseconds(), now.Sub(phaseStart).Milliseconds())
 		lastPhase = now
+	}
+
+	if ctx.Err() != nil {
+		return // removed before it started
 	}
 
 	// Cross-album recording dedup: if this exact recording (same ISRC) is
@@ -412,7 +491,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			if isrc == "" && item.SpotifyID != "" {
 				isrc = backend.ResolveTrackISRC(item.SpotifyID)
 			}
-			if t := backend.FindTrackByISRC(isrc); t != nil {
+			if t := backend.FindTrackByISRC(isrc); t != nil && ctx.Err() == nil {
 				// Record the membership first: it carries this album's
 				// track/disc position, which the copy is retagged from.
 				backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
@@ -437,8 +516,11 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	}
 	phase("dedup-check")
 	rs := a.loadRunnerSettings()
-	a.backfillItemMetadata(&item)
+	a.backfillItemMetadata(ctx, &item)
 	phase("metadata-backfill")
+	if ctx.Err() != nil {
+		return // removed while preparing; nothing was produced
+	}
 
 	displayArtist := item.ArtistName
 	if displayArtist == "" {
@@ -457,6 +539,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	}
 
 	outputDir, trackForTemplate := resolveItemOutputDir(rs, &item, displayArtist, displayAlbumArtist)
+	playlistName := playlistFolderName(item.PlaylistName, item.PlaylistOwner, rs.playlistOwnerFolderName)
 	// Everything files into its template folder — nothing lands loose at the
 	// download root just because it was queued as a single.
 	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != ""
@@ -487,6 +570,8 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			FilenameFormat:      filenameFormat,
 			IncludeTrackNumber:  rs.trackNumber,
 			AudioFormat:         "flac",
+			PlaylistName:        playlistName,
+			PlaylistOwner:       item.PlaylistOwner,
 		}})
 		phase("exists-check")
 		if len(checks) > 0 && checks[0].Exists {
@@ -528,6 +613,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		SaveCover:            rs.saveCover,
 		TidalAPIURL:          rs.customTidalAPI,
 		QobuzAPIURL:          rs.customQobuzAPI,
+		// Filename tokens only ({playlist}, {creator}): the folder is
+		// already decided by resolveItemOutputDir.
+		PlaylistName:  playlistName,
+		PlaylistOwner: item.PlaylistOwner,
 	}
 	if item.TrackName != "" && displayArtist != "" {
 		baseReq.Query = item.TrackName + " " + displayArtist
@@ -543,6 +632,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		req := baseReq
 		req.Service = svc
 		req.ServiceURL = serviceURL
+		req.QueueAttempt = true // the runner sets the final status
 		resp, err := a.DownloadTrack(req)
 		if err != nil && resp.Error == "" {
 			resp.Error = err.Error()
@@ -588,6 +678,9 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	explicitPin := isExplicitSourcePin(item.Service, item.ISRC, rs.downloader)
 	if explicitPin && service != "auto" {
 		resp := tryService(service, "")
+		if resp.Success && !resp.AlreadyExists {
+			backend.SetItemDelivery(item.ID, strings.ToLower(service), "", "")
+		}
 		finish(resp, resp.Error, 1)
 		return
 	}
@@ -609,7 +702,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			return
 		}
 		urlsFetched = true
-		client := backend.NewSongLinkClient()
+		client := backend.NewSongLinkClientContext(ctx) // stops if the row is removed
 		if u, err := client.GetAllURLsFromSpotify(item.SpotifyID, ""); err == nil {
 			urls = u
 		}
@@ -640,6 +733,8 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			probed = true
 		case <-time.After(12 * time.Second):
 			backend.Dbgln("badge-source probe timed out, using source order")
+		case <-ctx.Done():
+			return // removed while probing
 		}
 		phase("badge-probe")
 		if probed && probe.err == nil && probe.q.Found && probe.q.Source != "" {
@@ -651,6 +746,8 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	order := buildSourceOrder(preferred, rs.autoOrder)
 
 	lastErr := ""
+	badgeErr := ""        // why the badge's source could not deliver (AUD-006)
+	var attempts []string // "source: reason" for each failed source, in order
 	tried := 0
 	var lastResp DownloadResponse
 	for _, svc := range order {
@@ -671,6 +768,9 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 				}
 			}
 			if serviceURL == "" && item.SpotifyID == "" {
+				if strings.EqualFold(svc, preferred) {
+					badgeErr = "no link to that source for this track"
+				}
 				continue // nothing to resolve from
 			}
 		}
@@ -678,6 +778,13 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		resp := tryService(svc, serviceURL)
 		lastResp = resp
 		if resp.Success || resp.Cancelled {
+			if resp.Success && !resp.AlreadyExists {
+				fallbackFrom, reason := deliveryNote(preferred, svc, badgeErr)
+				if fallbackFrom != "" {
+					phase("fallback:" + fallbackFrom + "->" + svc)
+				}
+				backend.SetItemDelivery(item.ID, svc, fallbackFrom, reason)
+			}
 			finish(resp, "", tried)
 			return
 		}
@@ -685,6 +792,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		if lastErr == "" {
 			lastErr = resp.Message
 		}
+		if strings.EqualFold(svc, preferred) {
+			badgeErr = firstLine(lastErr)
+		}
+		attempts = append(attempts, svc+": "+firstLine(lastErr))
 		if isCooldownError(lastErr) {
 			// Park it and let the runner loop wait the break out.
 			ensureCooldownClock(lastErr)
@@ -695,6 +806,11 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	if tried == 0 {
 		lastResp = DownloadResponse{Success: false}
 		lastErr = "No matching sources found"
+	}
+	if len(attempts) > 1 {
+		// Every source's reason, not just the last one: "tidal: preview
+		// download" says more than the final "amazon: 404" alone.
+		lastErr = strings.Join(attempts, " · ")
 	}
 	finish(lastResp, lastErr, tried)
 }

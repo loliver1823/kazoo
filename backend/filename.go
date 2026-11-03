@@ -124,6 +124,21 @@ func buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, r
 	return filename
 }
 
+// buildSourceFilename names a track as a source downloader writes it. It
+// renders through buildFormattedFilenameBase, the same renderer as
+// BuildExpectedFilename, so the downloaded file lands exactly where the
+// existence check looks, and {disc} follows the disc-count rule (shown only
+// on multi-disc releases). The per-source builders used to render {disc}
+// whenever a disc number existed, naming single-disc tracks "1-01. Title".
+// Playlist tokens are filled before the sources run (App.downloadFromSource).
+func buildSourceFilename(title, artist, album, albumArtist, releaseDate string, trackNumber, discNumber, totalDiscs int, format string, includeTrackNumber bool, position int, useAlbumTrackNumber bool, isrc string) string {
+	numberToUse := position
+	if useAlbumTrackNumber && trackNumber > 0 {
+		numberToUse = trackNumber
+	}
+	return buildFormattedFilenameBase(title, artist, album, albumArtist, releaseDate, format, "", "", isrc, includeTrackNumber, numberToUse, discNumber, totalDiscs, useAlbumTrackNumber) + ".flac"
+}
+
 func BuildExpectedFilename(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner string, includeTrackNumber bool, position, discNumber, totalDiscs int, useAlbumTrackNumber bool, extra ...string) string {
 	isrc := ""
 	if len(extra) > 0 {
@@ -253,34 +268,45 @@ func GetSeparator() string {
 	return "; "
 }
 
+// SanitizeFolderPath makes every folder name in a path safe to create while
+// leaving the path's anchor alone. The volume (C:, \\server\share,
+// \\?\C:, \\?\UNC\server\share, \\.\device) and a leading separator are
+// kept verbatim; only the relative components after them are sanitized.
+// Empty and "." components (doubled or trailing separators) carry no name
+// and are dropped rather than turned into "Unknown" folders; ".." is still
+// sanitized like any other name, so it can never climb out of the anchor.
 func SanitizeFolderPath(folderPath string) string {
-
-	normalizedPath := strings.ReplaceAll(folderPath, "/", string(filepath.Separator))
-
 	sep := string(filepath.Separator)
-
-	parts := strings.Split(normalizedPath, sep)
-	sanitizedParts := make([]string, 0, len(parts))
-
-	for i, part := range parts {
-
-		if i == 0 && len(part) == 2 && part[1] == ':' {
-			sanitizedParts = append(sanitizedParts, part)
-			continue
-		}
-
-		if i == 0 && part == "" {
-			sanitizedParts = append(sanitizedParts, part)
-			continue
-		}
-
-		sanitized := sanitizeFolderName(part)
-		if sanitized != "" {
-			sanitizedParts = append(sanitizedParts, sanitized)
-		}
+	normalizedPath := folderPath
+	if filepath.Separator != '/' {
+		normalizedPath = strings.ReplaceAll(folderPath, "/", sep)
 	}
 
-	return strings.Join(sanitizedParts, sep)
+	volume := filepath.VolumeName(normalizedPath)
+	rest := normalizedPath[len(volume):]
+
+	var b strings.Builder
+	b.WriteString(volume)
+	if strings.HasPrefix(rest, sep) {
+		b.WriteString(sep) // absolute: C:\..., \\server\share\..., /...
+	}
+
+	first := true
+	for _, part := range strings.Split(rest, sep) {
+		if part == "" || part == "." {
+			continue
+		}
+		if !first {
+			b.WriteString(sep)
+		}
+		b.WriteString(sanitizeFolderName(part))
+		first = false
+	}
+
+	if b.Len() == 0 && folderPath != "" {
+		return "." // only "." / separators: the current directory, as Clean says
+	}
+	return b.String()
 }
 
 func sanitizeFolderName(name string) string { return SanitizeFilename(name) }

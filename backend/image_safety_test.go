@@ -284,7 +284,7 @@ func TestLimitedCopy_EmptySource(t *testing.T) {
 
 func TestToEmbeddable_PassesThroughJPEG(t *testing.T) {
 	data := makeJPEG(100, 100)
-	out, mime, err := toEmbeddable(data)
+	out, mime, err := toEmbeddable(data, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -298,7 +298,7 @@ func TestToEmbeddable_PassesThroughJPEG(t *testing.T) {
 
 func TestToEmbeddable_PassesThroughPNG(t *testing.T) {
 	data := makePNG(100, 100)
-	out, mime, err := toEmbeddable(data)
+	out, mime, err := toEmbeddable(data, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestToEmbeddable_PassesThroughPNG(t *testing.T) {
 }
 
 func TestToEmbeddable_RejectsMalformed(t *testing.T) {
-	_, _, err := toEmbeddable([]byte("not an image"))
+	_, _, err := toEmbeddable([]byte("not an image"), "")
 	if err == nil {
 		t.Fatal("expected error for malformed data")
 	}

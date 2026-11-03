@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { X, Download, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw } from "lucide-react";
+import { X, Download, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
@@ -9,6 +9,14 @@ import { backend } from "../../wailsjs/go/models";
 
 // Show paths library-relative — the full path is noise (and shows up in
 // screenshots); it stays available as a hover tooltip.
+const SOURCE_LABELS: Record<string, string> = { tidal: "Tidal", qobuz: "Qobuz", amazon: "Amazon" };
+
+// Display name for a download source ("tidal" → "Tidal").
+function sourceLabel(source: string): string {
+    const key = source.trim().toLowerCase();
+    return SOURCE_LABELS[key] || (key ? key[0].toUpperCase() + key.slice(1) : "another source");
+}
+
 function compactPath(p: string): string {
     if (!p) return "";
     const parts = p.split(/[\\/]/).filter(Boolean);
@@ -47,26 +55,32 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         const interval = setInterval(fetchQueue, 400);
         return () => clearInterval(interval);
     }, []);
+    const refreshQueue = async () => {
+        try {
+            setQueueInfo(await GetDownloadQueue());
+        }
+        catch (error) {
+            console.error("Failed to get download queue:", error);
+        }
+    };
     const handleClearHistory = async () => {
         try {
             await ClearCompletedDownloads();
-            const info = await GetDownloadQueue();
-            setQueueInfo(info);
         }
         catch (error) {
-            console.error("Failed to clear history:", error);
+            toast.error(`Failed to clear history: ${error}`);
         }
+        await refreshQueue();
     };
     const handleReset = async () => {
         try {
             await ClearAllDownloads();
-            const info = await GetDownloadQueue();
-            setQueueInfo(info);
             toast.success("Download queue reset");
         }
         catch (error) {
-            console.error("Failed to reset queue:", error);
+            toast.error(`Failed to reset queue: ${error}`);
         }
+        await refreshQueue();
     };
     const handleExportFailed = async () => {
         try {
@@ -191,17 +205,26 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         try {
             await RequeueDownloadItems(retryable.map((i) => i.id));
             setSelected(new Set());
-            const info = await GetDownloadQueue();
-            setQueueInfo(info);
-        } finally { setRetrying(false); }
+        } catch (error) {
+            toast.error(`Failed to retry: ${error}`);
+        } finally {
+            setRetrying(false);
+            await refreshQueue();
+        }
     };
 
     const removeSelected = async () => {
         if (!selectedItems.length) return;
-        await RemoveDownloadItems(selectedItems.map((i) => i.id));
-        setSelected(new Set());
-        const info = await GetDownloadQueue();
-        setQueueInfo(info);
+        // An active download is cancelled and removed once it has stopped;
+        // the call returns when that has happened.
+        if (selectedItems.some((i) => i.status === "downloading")) toast.info("Stopping the download before removing it…");
+        try {
+            await RemoveDownloadItems(selectedItems.map((i) => i.id));
+            setSelected(new Set());
+        } catch (error) {
+            toast.error(`Failed to remove: ${error}`);
+        }
+        await refreshQueue();
     };
 
     const togglePause = async () => {
@@ -257,6 +280,13 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           </div>
         </div>
 
+
+        {queueInfo.persist_error && (
+          <div role="alert" className="flex items-start gap-2 mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-300">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5"/>
+            <span>Queue changes are not being saved — they will be lost on restart. {queueInfo.persist_error}</span>
+          </div>
+        )}
 
         {queueInfo.paused && (
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-sm text-blue-600 dark:text-blue-300">
@@ -387,6 +417,12 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
                 {item.status === "completed" && (<div className="flex items-center gap-3 mt-1.5 text-xs text-muted-foreground">
                   <span className="font-mono">{item.progress.toFixed(2)} MB</span>
+                  {item.source && (<span>via {sourceLabel(item.source)}</span>)}
+                </div>)}
+
+                {item.status === "completed" && item.fallback_from && (<div className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" title={item.fallback_reason || undefined}>
+                  {sourceLabel(item.fallback_from)} (the quality badge's source) couldn't deliver
+                  {item.fallback_reason ? `: ${item.fallback_reason}` : ""}. Downloaded from {sourceLabel(item.source || "")} instead.
                 </div>)}
 
 

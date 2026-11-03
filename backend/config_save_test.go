@@ -37,7 +37,8 @@ func tempLeftovers(t *testing.T, dir string) []string {
 	}
 	var out []string
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".tmp") {
+		// WriteFileAtomic stages ".<name>.tmp-<random>" beside the target.
+		if strings.Contains(e.Name(), ".tmp") {
 			out = append(out, e.Name())
 		}
 	}

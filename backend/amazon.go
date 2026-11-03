@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,12 +18,12 @@ type AmazonDownloader struct {
 	SourceURL string
 }
 
-// Downloads always request the US territory. A dead `regions` field here
-// once suggested territory switching was implemented; it never was, and
-// measurement says it wouldn't help: the same ASIN refused in US, GB and DE
-// alike, the non-US answers naming the real cause outright ("Cached Amazon
-// Music session is expired or revoked"). The provider's credentials, not
-// our territory, decide this.
+// Downloads name no territory: the zarz Amazon route takes only the ASIN and
+// codec. (The retired spotbye route was always asked for US; measurement
+// there showed territory never mattered: the same ASIN was refused in US, GB
+// and DE alike, the non-US answers naming the real cause outright, "Cached
+// Amazon Music session is expired or revoked". The provider's credentials,
+// not our territory, decide this.)
 func NewAmazonDownloader() *AmazonDownloader {
 	return &AmazonDownloader{
 		client: &http.Client{
@@ -49,17 +48,6 @@ func (a *AmazonDownloader) GetAmazonURLFromSpotify(spotifyTrackID string) (strin
 	return amazonURL, nil
 }
 
-type amazonCommunityResponse struct {
-	ASIN      string   `json:"asin"`
-	Codec     string   `json:"codec"`
-	BitDepth  int      `json:"bit_depth"`
-	URL       string   `json:"url"`
-	StreamURL string   `json:"stream_url"`
-	Key       string   `json:"key"`
-	KeySpecs  []string `json:"key_specs"`
-	Captcha   string   `json:"captcha"`
-}
-
 func amazonCommunityNormalizeQuality(quality string) string {
 	switch strings.ToLower(strings.TrimSpace(quality)) {
 	case "16", "lossless", "cd":
@@ -71,6 +59,98 @@ func amazonCommunityNormalizeQuality(quality string) string {
 	}
 }
 
+// amazonZarzCodec is the codec the zarz Amazon route is asked for. "flac" is
+// the best lossless the track has (up to 24-bit); the route has no 16-bit-only
+// option.
+func amazonZarzCodec(quality string) string {
+	if amazonCommunityNormalizeQuality(quality) == "atmos" {
+		return "eac3"
+	}
+	return "flac"
+}
+
+// normalizeAmazonCodec folds the codec names the route reports (amazon
+// extension normalizeAudioCodec).
+func normalizeAmazonCodec(codec string) string {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	if i := strings.Index(c, "."); i >= 0 {
+		c = c[:i]
+	}
+	switch c {
+	case "ec-3":
+		return "eac3"
+	case "ac-4":
+		return "ac4"
+	case "ac-3":
+		return "ac3"
+	}
+	return c
+}
+
+type amazonStream struct {
+	URL      string
+	KeySpecs []string
+	Codec    string
+}
+
+type amazonZarzMedia struct {
+	Audio struct {
+		URL   string `json:"url"`
+		Key   string `json:"key"`
+		Codec string `json:"codec"`
+	} `json:"audio"`
+}
+
+// resolveAmazonZarzStream asks the zarz Amazon route for the track's stream:
+// a ticketed POST /dl/amazeamazeamaze {asin, codec}. The answer (an object,
+// or an array whose first element is used) carries audio.url, the CENC key
+// in audio.key when the stream is encrypted, and audio.codec.
+func (a *AmazonDownloader) resolveAmazonZarzStream(asin, quality string) (*amazonStream, error) {
+	codec := amazonZarzCodec(quality)
+	payload, err := json.Marshal(map[string]string{"asin": asin, "codec": codec})
+	if err != nil {
+		return nil, err
+	}
+
+	Dbgf("Fetching from zarz Amazon route (ASIN: %s, codec: %s)...\n", asin, codec)
+	resp, err := zarzProviderRequest(a.client, zarzAmazonService, "amazeamazeamaze", asin, "/dl/amazeamazeamaze", payload)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != http.StatusOK {
+		// The body carries the actual reason (track not found, upstream
+		// auth failure, …); a bare status code hides whose problem it is.
+		return nil, zarzStatusError("Amazon zarz API", resp)
+	}
+
+	var media amazonZarzMedia
+	trimmed := bytes.TrimSpace(resp.Body)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var list []amazonZarzMedia
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, fmt.Errorf("failed to decode Amazon zarz response: %w", err)
+		}
+		if len(list) == 0 {
+			return nil, fmt.Errorf("Amazon zarz API returned no media for %s", asin)
+		}
+		media = list[0]
+	} else if err := json.Unmarshal(trimmed, &media); err != nil {
+		return nil, fmt.Errorf("failed to decode Amazon zarz response: %w", err)
+	}
+
+	stream := &amazonStream{
+		URL:   strings.TrimSpace(media.Audio.URL),
+		Codec: normalizeAmazonCodec(firstNonEmptyQobuzValue(media.Audio.Codec, codec)),
+	}
+	if stream.URL == "" {
+		return nil, fmt.Errorf("Amazon zarz API returned no audio URL for %s", asin)
+	}
+	if key := strings.TrimSpace(media.Audio.Key); key != "" {
+		stream.KeySpecs = []string{key}
+	}
+	return stream, nil
+}
+
 func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality string) (string, error) {
 
 	asinRegex := regexp.MustCompile(`(B[0-9A-Z]{9})`)
@@ -79,65 +159,12 @@ func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality s
 		return "", fmt.Errorf("failed to extract ASIN from URL: %s", amazonURL)
 	}
 
-	payload, err := json.Marshal(map[string]string{
-		"id":      asin,
-		"quality": amazonCommunityNormalizeQuality(quality),
-		"country": "US",
-	})
+	stream, err := a.resolveAmazonZarzStream(asin, quality)
 	if err != nil {
 		return "", err
 	}
-
-	Dbgf("Fetching from Amazon API (ASIN: %s)...\n", asin)
-	resp, err := doCommunityRequest(a.client, "Amazon", func() (*http.Request, error) {
-		req, err := NewRequestWithDefaultHeaders(http.MethodPost, GetAmazonCommunityDownloadURL(), bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		if err := setCommunityRequestHeaders(req); err != nil {
-			return nil, err
-		}
-		return req, nil
-	})
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		// The body carries the actual reason (upstream auth failure, region
-		// restriction, …); a bare status code hides whose problem it is.
-		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("Amazon API returned status %d: %s",
-			resp.StatusCode, previewQobuzResponseBody(detail, 200))
-	}
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	var apiResp amazonCommunityResponse
-	if err := json.Unmarshal(bodyBytes, &apiResp); err != nil {
-		return "", fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	streamURL := strings.TrimSpace(apiResp.StreamURL)
-	if streamURL == "" {
-		streamURL = strings.TrimSpace(apiResp.URL)
-	}
-	if streamURL == "" {
-		return "", fmt.Errorf("no stream URL found in response")
-	}
-
-	keySpecs := apiResp.KeySpecs
-	if len(keySpecs) == 0 {
-		if key := strings.TrimSpace(apiResp.Key); key != "" {
-			keySpecs = []string{key}
-		}
-	}
+	streamURL := stream.URL
+	keySpecs := stream.KeySpecs
 
 	encryptedPath := filepath.Join(outputDir, fmt.Sprintf("%s.encrypted.mp4", asin))
 	out, err := os.Create(encryptedPath)
@@ -149,12 +176,9 @@ func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality s
 		os.Remove(encryptedPath)
 	}()
 
-	dlReq, err := NewRequestWithDefaultHeaders(http.MethodGet, streamURL, nil)
+	dlReq, err := newDownloadRequest(streamURL)
 	if err != nil {
 		return "", err
-	}
-	if captcha := strings.TrimSpace(apiResp.Captcha); captcha != "" {
-		dlReq.Header.Set("x-captcha-token", captcha)
 	}
 
 	dlResp, err := a.client.Do(dlReq)
@@ -162,6 +186,11 @@ func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality s
 		return "", err
 	}
 	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		detail, _ := io.ReadAll(io.LimitReader(dlResp.Body, 512))
+		return "", fmt.Errorf("Amazon stream download returned status %d: %s",
+			dlResp.StatusCode, previewQobuzResponseBody(detail, 200))
+	}
 
 	Dbgf("Downloading track: %s\n", asin)
 	pw := NewProgressWriter(out)
@@ -186,8 +215,11 @@ func (a *AmazonDownloader) downloadFromCommunity(amazonURL, outputDir, quality s
 	}
 
 	targetExt := ".flac"
-	codec := strings.ToLower(strings.TrimSpace(apiResp.Codec))
-	if amazonCommunityNormalizeQuality(quality) == "atmos" || codec == "eac3" || codec == "ec-3" || codec == "ac-3" {
+	switch stream.Codec {
+	case "eac3", "ac3", "ac4", "opus":
+		targetExt = ".m4a"
+	}
+	if amazonCommunityNormalizeQuality(quality) == "atmos" {
 		targetExt = ".m4a"
 	}
 	finalPath := filepath.Join(outputDir, asin+targetExt)
@@ -213,9 +245,15 @@ func amazonRemuxWithFFmpeg(inputPath, outputPath, targetExt string) error {
 	}
 
 	runFFmpeg := func(args ...string) (string, error) {
-		cmd := exec.Command(ffmpegPath, args...)
+		cmd := DownloadCommand(ffmpegPath, args...)
 		setHideWindow(cmd)
 		output, err := cmd.CombinedOutput()
+		if err != nil {
+			if cancelErr := CheckDownloadCancelled(); cancelErr != nil {
+				os.Remove(outputPath) // killed mid-remux: drop the partial output
+				return string(output), cancelErr
+			}
+		}
 		return string(output), err
 	}
 
@@ -226,9 +264,14 @@ func amazonRemuxWithFFmpeg(inputPath, outputPath, targetExt string) error {
 	args = append(args, outputPath)
 
 	if output, err := runFFmpeg(args...); err != nil {
+		if IsDownloadCancelledError(err) {
+			return err
+		}
 		if targetExt == ".flac" {
 			if output2, err2 := runFFmpeg("-y", "-i", inputPath, "-map", "0:a:0", "-vn", "-c:a", "flac", outputPath); err2 == nil {
 				return nil
+			} else if IsDownloadCancelledError(err2) {
+				return err2
 			} else {
 				output = output2
 				err = err2
@@ -425,12 +468,15 @@ func (a *AmazonDownloader) DownloadByURL(amazonURL, outputDir, quality, filename
 	coverPath := ""
 
 	if spotifyCoverURL != "" {
-		coverPath = filePath + ".cover.jpg"
+		// The saved extension follows the validated format (.cover.jpg,
+		// .cover.png, ...); use the returned path.
 		coverClient := NewCoverClient()
-		if err := coverClient.DownloadCoverToPath(spotifyCoverURL, coverPath, embedMaxQualityCover); err != nil {
+		saved, err := coverClient.DownloadCoverToPath(spotifyCoverURL, filePath+".cover.jpg", embedMaxQualityCover)
+		if err != nil {
 			Dbgf("Warning: Failed to download Spotify cover: %v\n", err)
 			coverPath = ""
 		} else {
+			coverPath = saved
 			defer os.Remove(coverPath)
 			Dbgln("Spotify cover downloaded")
 		}

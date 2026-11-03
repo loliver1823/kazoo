@@ -1,10 +1,10 @@
 package backend
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
+	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +59,19 @@ type DownloadItem struct {
 	// filing no longer depends on it (a set folder template always applies);
 	// it still selects the album filename template for batch tracks.
 	ApplyFolder bool `json:"apply_folder,omitempty"`
+	// Playlist context: set when the track was queued from a playlist. It is
+	// persisted with the item so a restarted queue files the audio exactly
+	// like the playlist's covers, lyrics and M3U (see resolveItemOutputDir).
+	PlaylistName  string `json:"playlist_name,omitempty"`
+	PlaylistOwner string `json:"playlist_owner,omitempty"`
+
+	// Source is the service that delivered the file. When auto mode had to
+	// fall back from the quality badge's source (AUD-006), FallbackFrom
+	// names that source and FallbackReason says why it could not deliver,
+	// so the queue shows where the file really came from.
+	Source         string `json:"source,omitempty"`
+	FallbackFrom   string `json:"fallback_from,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
 }
 
 var (
@@ -85,7 +98,6 @@ var (
 	downloadQueueLock   sync.RWMutex
 	queuePaused         bool
 	queuePausedLock     sync.RWMutex
-	queuePersistLock    sync.Mutex
 	currentItemID       string
 	currentItemLock     sync.RWMutex
 	totalDownloaded     float64
@@ -123,65 +135,9 @@ type DownloadQueueInfo struct {
 	CooldownMessage string `json:"cooldown_message"`
 	// Paused: downloads hold between tracks until resumed.
 	Paused bool `json:"paused"`
-}
-
-// --- Queue persistence ------------------------------------------------------
-// The queue survives app restarts: saved to queue.json on every state change,
-// restored at startup with any in-flight item parked back to "queued".
-
-func queueFilePath() string {
-	dir, err := EnsureAppDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "queue.json")
-}
-
-func persistQueue() {
-	path := queueFilePath()
-	if path == "" {
-		return
-	}
-	downloadQueueLock.RLock()
-	snapshot := make([]DownloadItem, len(downloadQueue))
-	copy(snapshot, downloadQueue)
-	downloadQueueLock.RUnlock()
-	data, err := json.Marshal(snapshot)
-	if err != nil {
-		return
-	}
-	queuePersistLock.Lock()
-	os.WriteFile(path, data, 0o644)
-	queuePersistLock.Unlock()
-}
-
-// LoadDownloadQueue restores the persisted queue at startup. Items that were
-// mid-download when the app closed go back to "queued".
-func LoadDownloadQueue() {
-	path := queueFilePath()
-	if path == "" {
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	var items []DownloadItem
-	if json.Unmarshal(data, &items) != nil {
-		return
-	}
-	for i := range items {
-		if items[i].Status == StatusDownloading {
-			items[i].Status = StatusQueued
-			items[i].Progress = 0
-			items[i].Speed = 0
-		} else {
-			items[i].Speed = 0
-		}
-	}
-	downloadQueueLock.Lock()
-	downloadQueue = items
-	downloadQueueLock.Unlock()
+	// PersistError: why queue.json may not match this view ("" when it
+	// does) — failed saves are reported, never shown as success.
+	PersistError string `json:"persist_error,omitempty"`
 }
 
 // SetQueuePaused pauses/resumes the download queue (takes effect between
@@ -212,26 +168,80 @@ func GetQueueItemStatus(id string) string {
 	return ""
 }
 
-// RemoveDownloadItems deletes the given items from the queue.
-func RemoveDownloadItems(ids []string) {
+// RemoveDownloadItems deletes the given rows. A row whose download is
+// running is cancelled first and removed only after that download has
+// terminated (see download_cancel.go), so no file can complete for a row
+// that no longer exists. A download that does not confirm termination
+// within downloadStopTimeout keeps its row (shown as cancelled) and
+// ErrDownloadStillStopping is returned. Save failures are returned too.
+func RemoveDownloadItems(ids []string) error {
 	want := map[string]bool{}
 	for _, id := range ids {
 		want[id] = true
 	}
+	return removeQueueRows(func(item DownloadItem) bool { return want[item.ID] })
+}
+
+func removeQueueRows(sel func(DownloadItem) bool) error {
+	_, err := removeQueueRowsReporting(sel)
+	return err
+}
+
+// removeQueueRowsReporting removes the rows matching sel under the
+// cancellation contract above and returns the ids it actually removed.
+func removeQueueRowsReporting(sel func(DownloadItem) bool) (map[string]bool, error) {
+	removed := map[string]bool{}
+	waits := map[string]<-chan struct{}{}
+
+	// Under the queue lock, so a claim (which registers the item under the
+	// same lock) cannot slip between the active check and the removal.
 	downloadQueueLock.Lock()
 	kept := downloadQueue[:0]
 	for _, item := range downloadQueue {
-		if !want[item.ID] {
+		if !sel(item) {
 			kept = append(kept, item)
+			continue
 		}
+		if done := cancelItemDownload(item.ID); done != nil {
+			waits[item.ID] = done
+			kept = append(kept, item) // removed once its download has stopped
+			continue
+		}
+		removed[item.ID] = true
 	}
 	downloadQueue = kept
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	persistQueue()
+
+	var stopErr error
+	if len(waits) > 0 {
+		running := waitDownloadsStopped(waits)
+		stillRunning := map[string]bool{}
+		for _, id := range running {
+			stillRunning[id] = true
+		}
+		downloadQueueLock.Lock()
+		kept := downloadQueue[:0]
+		for _, item := range downloadQueue {
+			if _, waited := waits[item.ID]; waited && !stillRunning[item.ID] {
+				removed[item.ID] = true
+				continue
+			}
+			kept = append(kept, item)
+		}
+		downloadQueue = kept
+		markQueueChangedLocked()
+		downloadQueueLock.Unlock()
+		if len(running) > 0 {
+			stopErr = fmt.Errorf("%w: %d item(s) kept as cancelled; remove them again once stopped", ErrDownloadStillStopping, len(running))
+		}
+	}
+	return removed, errors.Join(stopErr, FlushDownloadQueue())
 }
 
-// RequeueDownloadItems puts failed/skipped items back to "queued".
-func RequeueDownloadItems(ids []string) {
+// RequeueDownloadItems puts failed/skipped items back to "queued". The
+// returned error reports a failure to save the change.
+func RequeueDownloadItems(ids []string) error {
 	want := map[string]bool{}
 	for _, id := range ids {
 		want[id] = true
@@ -245,8 +255,9 @@ func RequeueDownloadItems(ids []string) {
 			downloadQueue[i].Speed = 0
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	persistQueue()
+	return FlushDownloadQueue()
 }
 
 func GetDownloadProgress() ProgressInfo {
@@ -492,6 +503,7 @@ func AddToQueue(id, trackName, artistName, albumName, spotifyID string) {
 	}
 
 	downloadQueue = append(downloadQueue, item)
+	markQueueChangedLocked()
 
 	sessionStartLock.Lock()
 	if sessionStartTime == 0 {
@@ -499,7 +511,7 @@ func AddToQueue(id, trackName, artistName, albumName, spotifyID string) {
 	}
 	sessionStartLock.Unlock()
 
-	go persistQueue()
+	requestQueuePersist()
 }
 
 // AddToQueueEx enqueues a metadata-rich item for the backend queue runner.
@@ -537,6 +549,7 @@ func AddToQueueEx(item DownloadItem) string {
 
 	downloadQueueLock.Lock()
 	downloadQueue = append(downloadQueue, item)
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
 
 	sessionStartLock.Lock()
@@ -545,21 +558,32 @@ func AddToQueueEx(item DownloadItem) string {
 	}
 	sessionStartLock.Unlock()
 
-	go persistQueue()
+	requestQueuePersist()
 	return item.ID
 }
 
 // ClaimNextQueued returns a copy of the oldest queued item without changing
-// its status (the download flow flips it to downloading itself).
-func ClaimNextQueued() (DownloadItem, bool) {
+// its status (the download flow flips it to downloading itself) and
+// registers its download flow: ctx is cancelled if the row is removed, and
+// end must be called once the flow has stopped. The registration happens
+// under the queue lock, so a row removed before the claim is never
+// returned and a row removed after it is cancelled and waited for.
+func ClaimNextQueued() (item DownloadItem, ctx context.Context, end func(), ok bool) {
 	downloadQueueLock.RLock()
 	defer downloadQueueLock.RUnlock()
 	for i := range downloadQueue {
-		if downloadQueue[i].Status == StatusQueued {
-			return downloadQueue[i], true
+		if downloadQueue[i].Status != StatusQueued || isItemDownloadActive(downloadQueue[i].ID) {
+			continue
 		}
+		ctx, end = BeginItemDownload(downloadQueue[i].ID)
+		return downloadQueue[i], ctx, end, true
 	}
-	return DownloadItem{}, false
+	return DownloadItem{}, nil, nil, false
+}
+
+// QueueItemExists reports whether a row with this id is in the queue.
+func QueueItemExists(id string) bool {
+	return GetQueueItemStatus(id) != ""
 }
 
 // CooldownRemainingSecs reports how long the community cooldown has left.
@@ -583,6 +607,7 @@ func StartDownloadItem(id string) {
 			downloadQueue[i].Status = StatusDownloading
 			downloadQueue[i].StartTime = time.Now().Unix()
 			downloadQueue[i].Progress = 0
+			markQueueChangedLocked()
 			break
 		}
 	}
@@ -591,7 +616,7 @@ func StartDownloadItem(id string) {
 	currentItemID = id
 	currentItemLock.Unlock()
 
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func UpdateItemProgressEx(id string, progress, speed, totalMB float64) {
@@ -629,11 +654,12 @@ func CompleteDownloadItem(id, filePath string, finalSize float64) {
 			totalDownloadedLock.Lock()
 			totalDownloaded += finalSize
 			totalDownloadedLock.Unlock()
+			markQueueChangedLocked()
 			break
 		}
 	}
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func FailDownloadItem(id, errorMsg string) {
@@ -650,8 +676,9 @@ func FailDownloadItem(id, errorMsg string) {
 				break
 			}
 		}
+		markQueueChangedLocked()
 		downloadQueueLock.Unlock()
-		go persistQueue()
+		requestQueuePersist()
 		return
 	}
 
@@ -667,8 +694,9 @@ func FailDownloadItem(id, errorMsg string) {
 				break
 			}
 		}
+		markQueueChangedLocked()
 		downloadQueueLock.Unlock()
-		go persistQueue()
+		requestQueuePersist()
 		return
 	}
 
@@ -680,12 +708,30 @@ func FailDownloadItem(id, errorMsg string) {
 			break
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func SkipDownloadItem(id, filePath string) {
 	SkipDownloadItemWithNote(id, filePath, "")
+}
+
+// SetItemDelivery records which source delivered an item and, after an auto
+// fallback, which badge source could not and why (AUD-006).
+func SetItemDelivery(id, source, fallbackFrom, fallbackReason string) {
+	downloadQueueLock.Lock()
+	for i := range downloadQueue {
+		if downloadQueue[i].ID == id {
+			downloadQueue[i].Source = source
+			downloadQueue[i].FallbackFrom = fallbackFrom
+			downloadQueue[i].FallbackReason = fallbackReason
+			break
+		}
+	}
+	markQueueChangedLocked()
+	downloadQueueLock.Unlock()
+	requestQueuePersist()
 }
 
 // SkipDownloadItemWithNote marks an item skipped with an explanation shown in
@@ -701,8 +747,9 @@ func SkipDownloadItemWithNote(id, filePath, note string) {
 			break
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func GetDownloadQueue() DownloadQueueInfo {
@@ -770,6 +817,7 @@ func GetDownloadQueue() DownloadQueueInfo {
 		CooldownSecs:     cdSecs,
 		CooldownMessage:  cdMessage,
 		Paused:           IsQueuePaused(),
+		PersistError:     QueuePersistError(),
 	}
 }
 
@@ -789,7 +837,9 @@ func GetDownloadQueueCounts() (queued int, downloading int) {
 	return
 }
 
-func ClearDownloadQueue() {
+// ClearDownloadQueue drops finished rows (completed, failed, skipped). The
+// returned error reports a failure to save the change.
+func ClearDownloadQueue() error {
 	downloadQueueLock.Lock()
 	newQueue := make([]DownloadItem, 0)
 	for _, item := range downloadQueue {
@@ -798,15 +848,25 @@ func ClearDownloadQueue() {
 		}
 	}
 	downloadQueue = newQueue
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	return FlushDownloadQueue()
 }
 
-func ClearAllDownloads() {
-	downloadQueueLock.Lock()
-	downloadQueue = []DownloadItem{}
-	downloadQueueLock.Unlock()
-	go persistQueue()
+// ClearAllDownloads empties the queue and resets the session counters.
+// Queued rows are dropped at once (nothing can start them any more); the
+// running download is cancelled and its row removed once it has stopped;
+// only then are the counters reset. Rows enqueued meanwhile are kept. The
+// error reports a download that did not stop in time or a failed save.
+func ClearAllDownloads() error {
+	downloadQueueLock.RLock()
+	present := make(map[string]bool, len(downloadQueue))
+	for _, item := range downloadQueue {
+		present[item.ID] = true
+	}
+	downloadQueueLock.RUnlock()
+
+	removed, err := removeQueueRowsReporting(func(item DownloadItem) bool { return present[item.ID] })
 
 	totalDownloadedLock.Lock()
 	totalDownloaded = 0
@@ -817,11 +877,14 @@ func ClearAllDownloads() {
 	sessionStartLock.Unlock()
 
 	currentItemLock.Lock()
-	currentItemID = ""
+	if removed[currentItemID] {
+		currentItemID = ""
+	}
 	currentItemLock.Unlock()
 
 	SetDownloadProgress(0)
 	SetDownloadSpeed(0)
+	return err
 }
 
 func CancelAllQueuedItems() {
@@ -833,8 +896,9 @@ func CancelAllQueuedItems() {
 			downloadQueue[i].ErrorMessage = "Cancelled"
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func CancelQueuedAndDownloadingItems() {
@@ -846,7 +910,9 @@ func CancelQueuedAndDownloadingItems() {
 			downloadQueue[i].ErrorMessage = "Cancelled"
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
+	requestQueuePersist()
 
 	currentItemLock.Lock()
 	currentItemID = ""

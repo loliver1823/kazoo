@@ -4,6 +4,7 @@ import { getSettings, parseTemplate, templateUsesAlbumTrackNumber, getAlbumCateg
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { joinPath, sanitizePath, getFirstArtist } from "@/lib/utils";
 import { logger } from "@/lib/logger";
+import { playlistGetsOwnFolder } from "@/lib/playlist";
 import type { TrackMetadata } from "@/types/api";
 import { GetTrackISRC } from "../../wailsjs/go/main/App";
 async function resolveTemplateISRC(settings: {
@@ -65,9 +66,7 @@ export function useLyrics() {
                 date: releaseDate,
                 playlist: playlistName?.replace(/\//g, placeholder),
             };
-            const folderTemplate = settings.folderTemplate || "";
-            const useAlbumSubfolder = folderTemplate.includes("{album}") || folderTemplate.includes("{album_artist}") || folderTemplate.includes("{artist}") || folderTemplate.includes("{playlist}");
-            if (settings.createPlaylistFolder && playlistName && !useAlbumSubfolder && !isAlbum) {
+            if (playlistName && playlistGetsOwnFolder(settings, playlistName, isAlbum)) {
                 outputDir = joinPath(os, outputDir, sanitizePath(playlistName.replace(/\//g, " "), os));
             }
             if (settings.folderTemplate) {
@@ -172,9 +171,7 @@ export function useLyrics() {
                     date: track.release_date,
                     playlist: playlistName?.replace(/\//g, placeholder),
                 };
-                const folderTemplate = settings.folderTemplate || "";
-                const useAlbumSubfolder = folderTemplate.includes("{album}") || folderTemplate.includes("{album_artist}") || folderTemplate.includes("{artist}") || folderTemplate.includes("{playlist}");
-                if (settings.createPlaylistFolder && playlistName && !useAlbumSubfolder && !isAlbum) {
+                if (playlistName && playlistGetsOwnFolder(settings, playlistName, isAlbum)) {
                     outputDir = joinPath(os, outputDir, sanitizePath(playlistName.replace(/\//g, " "), os));
                 }
                 if (settings.folderTemplate) {

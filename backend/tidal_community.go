@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -77,4 +78,77 @@ func (t *TidalDownloader) getTidalCommunityDownloadURL(trackID int64, quality st
 	}
 	Dbgf("Tidal community URL found (quality %s)\n", parsed.Quality)
 	return parsed.URL, nil
+}
+
+// mapTidalQualityToZarz maps Kazoo's Tidal quality to the zarz /dl/tid tier
+// names (tidal-web normalizeDownloadQuality).
+func mapTidalQualityToZarz(quality string) string {
+	switch strings.ToUpper(strings.TrimSpace(quality)) {
+	case "HI_RES_LOSSLESS", "HI_RES", "HIRES", "MASTER", "24":
+		return "HI_RES_LOSSLESS"
+	default:
+		return "LOSSLESS"
+	}
+}
+
+// getTidalZarzDownloadURL asks the zarz Tidal route (ticketed POST /dl/tid
+// {id, quality}) for the track. It answers like a Tidal playback-info call:
+// data.manifest is a base64 BTS (direct URL) or DASH manifest, which
+// DownloadFile already handles through the MANIFEST: prefix.
+func (t *TidalDownloader) getTidalZarzDownloadURL(trackID int64, quality string) (string, error) {
+	id := strconv.FormatInt(trackID, 10)
+	payload, err := json.Marshal(map[string]string{
+		"id":      id,
+		"quality": mapTidalQualityToZarz(quality),
+	})
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := zarzProviderRequest(tidalCommunityClient, zarzTidalService, "tid", id, "/dl/tid", payload)
+	if err != nil {
+		return "", err
+	}
+	if resp.Status != http.StatusOK {
+		return "", zarzStatusError("tidal zarz API", resp)
+	}
+
+	var parsed TidalAPIResponseV2
+	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
+		return "", fmt.Errorf("failed to decode tidal zarz response: %w", err)
+	}
+	if strings.EqualFold(strings.TrimSpace(parsed.Data.AssetPresentation), "PREVIEW") {
+		return "", fmt.Errorf("tidal zarz API returned a preview, not the full track")
+	}
+	if strings.TrimSpace(parsed.Data.Manifest) == "" {
+		if message := zarzPayloadError(resp.Body); message != "" {
+			return "", fmt.Errorf("tidal zarz API error: %s", message)
+		}
+		return "", fmt.Errorf("no manifest in tidal zarz response")
+	}
+	Dbgf("Tidal zarz manifest found (%s, %d-bit)\n", parsed.Data.AudioQuality, parsed.Data.BitDepth)
+	return "MANIFEST:" + parsed.Data.Manifest, nil
+}
+
+// tidalCommunityWithFallback asks the spotbye Tidal host first and the zarz
+// Tidal route only when that fails. A spotbye failure to verify at all only
+// falls through when zarz already holds a session, so one unanswered
+// verification prompt is not followed by a second one.
+func tidalCommunityWithFallback(primary, fallback func() (string, error), fallbackReady func() bool) (string, error) {
+	url, err := primary()
+	if err == nil || IsDownloadCancelledError(err) {
+		return url, err
+	}
+	if IsSignedSessionError(err) && !fallbackReady() {
+		return "", err
+	}
+	Dbgf("Tidal community host failed (%v); trying the zarz Tidal route\n", err)
+	url, fallbackErr := fallback()
+	if fallbackErr == nil {
+		return url, nil
+	}
+	if IsDownloadCancelledError(fallbackErr) {
+		return "", fallbackErr
+	}
+	return "", fmt.Errorf("%w; zarz fallback: %v", err, fallbackErr)
 }

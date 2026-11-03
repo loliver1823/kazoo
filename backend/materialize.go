@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"go.senan.xyz/taglib"
+	"kazoo/backend/internal/taglib"
 )
 
 type AlbumRef struct {
