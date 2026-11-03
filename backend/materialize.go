@@ -26,6 +26,31 @@ type AlbumRef struct {
 	DiscNo      int    `json:"discNo"`
 }
 
+// ReleaseDateOrYear is the release date a materialized copy is named, filed
+// and tagged with: the album's full date when known, else its year. A fresh
+// download into the album passes the full date, so {date} in a folder or
+// filename template must see the full date here too — not just the year.
+func (r *AlbumRef) ReleaseDateOrYear() string {
+	if d := strings.TrimSpace(r.ReleaseDate); d != "" {
+		return d
+	}
+	if r.Year > 0 {
+		return strconv.Itoa(r.Year)
+	}
+	return ""
+}
+
+// MaterializedFilename is the file name a materialized copy gets: exactly
+// what BuildExpectedFilename gives a fresh download into this album (and
+// the existence check before one), with the source file's own extension.
+// The full release date is what makes {date} agree across the two paths.
+func MaterializedFilename(src LibraryTrack, ref *AlbumRef, filenameFormat string, includeTrackNumber bool, totalDiscs int) string {
+	name := BuildExpectedFilename(src.Title, src.Artist, ref.Album, ref.AlbumArtist, ref.ReleaseDateOrYear(),
+		filenameFormat, "", "", includeTrackNumber && ref.TrackNo > 0, ref.TrackNo, ref.DiscNo,
+		totalDiscs, true, src.ISRC)
+	return strings.TrimSuffix(name, ".flac") + filepath.Ext(src.Path)
+}
+
 // GetAlbumRef looks up one virtual membership row.
 func GetAlbumRef(albumID string, trackID int64) (*AlbumRef, error) {
 	if libDB == nil {
@@ -75,19 +100,10 @@ func MaterializeAlbumRef(albumID string, trackID int64, fallbackDir, downloadRoo
 		return "", err
 	}
 
-	year := ""
-	if ref.Year > 0 {
-		year = strconv.Itoa(ref.Year)
-	}
-	// Prefer the full release date so the copy matches its siblings.
-	dateTag := year
-	if d := strings.TrimSpace(ref.ReleaseDate); d != "" {
-		dateTag = d
-	}
-	name := BuildExpectedFilename(src.Title, src.Artist, ref.Album, ref.AlbumArtist, year,
-		filenameFormat, "", "", includeTrackNumber && ref.TrackNo > 0, ref.TrackNo, ref.DiscNo,
-		MaxDiscForAlbum(albumID), true, src.ISRC)
-	name = strings.TrimSuffix(name, ".flac") + filepath.Ext(src.Path)
+	// Prefer the full release date so the copy matches its siblings — in
+	// the DATE tag and in the file name ({date}) alike.
+	dateTag := ref.ReleaseDateOrYear()
+	name := MaterializedFilename(src, ref, filenameFormat, includeTrackNumber, MaxDiscForAlbum(albumID))
 	destPath := filepath.Join(destDir, name)
 	if _, err := os.Stat(destPath); err == nil {
 		return "", fmt.Errorf("a file named %q already exists in the album folder", name)

@@ -393,6 +393,16 @@ func (a *App) PurgeArtistArt(name string) {
 	backend.PurgeArtistArt(name)
 }
 
+// albumRefDownloadItem is the queue item a fresh download into the ref's
+// album would carry, for deriving its folder. A download has the full
+// release date, so {date} in a folder template needs it too, not a year.
+func albumRefDownloadItem(ref *backend.AlbumRef) backend.DownloadItem {
+	return backend.DownloadItem{
+		AlbumName: ref.Album, AlbumArtist: ref.AlbumArtist,
+		ReleaseDate: ref.ReleaseDateOrYear(), TrackNo: ref.TrackNo, ApplyFolder: true,
+	}
+}
+
 // MaterializeAlbumRef turns a linked (borrowed) album track into a real
 // file: the recording is already on disk under another album, so it's
 // copied into this album's folder and retagged — nothing is re-downloaded.
@@ -404,14 +414,7 @@ func (a *App) MaterializeAlbumRef(albumID string, trackID int64) (string, error)
 	}
 	// Fallback folder for albums with no real files yet — derived exactly
 	// like the queue runner would for a download into this album.
-	releaseDate := ""
-	if ref.Year > 0 {
-		releaseDate = fmt.Sprintf("%d", ref.Year)
-	}
-	item := backend.DownloadItem{
-		AlbumName: ref.Album, AlbumArtist: ref.AlbumArtist,
-		ReleaseDate: releaseDate, TrackNo: ref.TrackNo, ApplyFolder: true,
-	}
+	item := albumRefDownloadItem(ref)
 	fallbackDir, _ := resolveItemOutputDir(rs, &item, ref.AlbumArtist, ref.AlbumArtist)
 	path, err := backend.MaterializeAlbumRef(albumID, trackID, fallbackDir, rs.downloadPath, rs.filenameTemplate, rs.trackNumber)
 	if err != nil {
