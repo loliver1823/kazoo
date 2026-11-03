@@ -3,6 +3,8 @@ package backend
 import (
 	"archive/tar"
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 
 	"fmt"
 	"io"
@@ -415,9 +417,49 @@ const maxFFmpegDownloadBytes = 150 * 1024 * 1024
 const ffmpegDownloadTimeout = 10 * time.Minute
 
 // FFmpegRemoteInstallEnabled controls whether FFmpeg can be downloaded and
-// installed at runtime. Disabled globally until artifact hashes are pinned
-// or FFmpeg is bundled in the signed application (AUD-002).
-const FFmpegRemoteInstallEnabled = false
+// installed at runtime. Every archive is checked against ffmpegPinnedSHA256
+// before extraction (AUD-002), so a replaced or tampered upstream asset is
+// refused rather than installed.
+const FFmpegRemoteInstallEnabled = true
+
+// ffmpegPinnedSHA256 pins the FFmpeg-8.1 release assets. Digests taken from
+// the GitHub release on 2026-11-03; the Windows pair was also downloaded and
+// hashed locally and matched. Moving to a new FFmpeg release means updating
+// ffmpegReleaseBaseURL and every digest here together.
+var ffmpegPinnedSHA256 = map[string]string{
+	"ffmpeg-windows.zip":        "32ce843a699eb08ac4efc3d6b794c3e3fa4cf499d2d0e72473043576a2b0d56e",
+	"ffprobe-windows.zip":       "1caa5994a439d36cc148861ae354c542c2d27530fcdcbdf47fff59311a94c7c0",
+	"ffmpeg-linux-amd64.zip":    "49f9a3642387626f82fd70dd6a268807efe23e0560d6934a6531d6e3e668f18f",
+	"ffprobe-linux-amd64.zip":   "422082501af33fabb3946d101d098e5105f44492e5a16357c3fac79421544b0e",
+	"ffmpeg-linux-arm64v8.zip":  "87000dd625a4f409a5baf71ac177c22210db04ea144e01241713ab196ed39689",
+	"ffprobe-linux-arm64v8.zip": "eb56a190dea6bdd08da2c1e63d7c7523817384eff4dff227f4b088e56205414b",
+	"ffmpeg-macos-amd64.zip":    "eaa8aa619f8eccc7f548a730097f5d299cbf2d418888421c137557344d821130",
+	"ffprobe-macos-amd64.zip":   "221bd0716dc15daf5745c5503773e5c23264c10c5ea956aa17ef492bbc0b0ac7",
+	"ffmpeg-macos-arm64.zip":    "cc3a7e0cce36c5eca6c17eeb93830984c657637a8e710dc98f19c8051201fa3a",
+	"ffprobe-macos-arm64.zip":   "fd2e6b7fad9c9aa2bec17c0d7211b5afcc00b4b5c9b63c120985e80c3c198af6",
+}
+
+// verifyPinnedArchive refuses an archive whose SHA-256 is not the pinned one
+// for its asset name (or whose name has no pin at all).
+func verifyPinnedArchive(path, assetName string) error {
+	want, ok := ffmpegPinnedSHA256[assetName]
+	if !ok {
+		return fmt.Errorf("no pinned digest for %s — refusing to install it", assetName)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != want {
+		return fmt.Errorf("%s SHA-256 mismatch: expected %s, got %s — refusing to install it", assetName, want, got)
+	}
+	return nil
+}
 
 func DownloadFFmpeg(progressCallback func(int)) error {
 	if !FFmpegRemoteInstallEnabled {
@@ -588,6 +630,10 @@ func downloadAndExtract(dlURL, destDir string, progressCallback func(int), progr
 	}
 
 	tmpFile.Close()
+
+	if err := verifyPinnedArchive(tmpFile.Name(), dlURL[strings.LastIndex(dlURL, "/")+1:]); err != nil {
+		return err
+	}
 
 	if totalSize > 0 {
 		Dbgf("\r[FFmpeg] Download complete: %.2f MB / %.2f MB (100%%)          \n",

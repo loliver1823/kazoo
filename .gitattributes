@@ -1,0 +1,3 @@
+# Signed release-manifest fixtures must keep their exact bytes: a CRLF
+# conversion on Windows checkouts would break the signature they carry.
+backend/testdata/release/* -text

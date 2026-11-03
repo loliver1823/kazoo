@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"kazoo/internal/releasesig"
 )
 
 // Self-updater: checks GitHub Releases for a newer tag and swaps the running
@@ -155,7 +157,11 @@ func CheckForUpdate() (UpdateInfo, error) {
 // Exported so the FFmpeg installer can use the same validation.
 var TrustedDownloadHosts = map[string]bool{
 	"github.com":                    true,
-	"objects.githubusercontent.com": true, // GitHub release asset CDN
+	"objects.githubusercontent.com": true, // GitHub release asset CDN (legacy)
+	// Where github.com/.../releases/download/... redirects as of 2026
+	// (measured 2026-11-03). Without it every update and FFmpeg download
+	// failed the redirect check.
+	"release-assets.githubusercontent.com": true,
 }
 
 const maxUpdateAssetBytes = 200 * 1024 * 1024 // 200 MiB — generous for an exe/dmg/AppImage
@@ -240,43 +246,70 @@ func downloadUpdateAsset(assetURL, dest string) (sha256hex string, err error) {
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// fetchChecksumsFromRelease downloads the SHA256SUMS asset and returns a map
-// of filename → lowercase hex digest. This is how we verify that the binary
-// we downloaded is the one the release published, without requiring an
-// external signing key (which is documented as a Phase-1 external
-// requirement in the audit — AUD-002).
-func fetchChecksumsFromRelease(rel ghRelease) map[string]string {
+const maxManifestBytes = 64 * 1024
+
+// fetchReleaseAssetSmall downloads a small release asset (manifest or
+// signature) through the same host pinning and redirect rules as binaries.
+func fetchReleaseAssetSmall(rel ghRelease, name string) ([]byte, error) {
 	for _, a := range rel.Assets {
-		if strings.EqualFold(a.Name, "SHA256SUMS") || strings.EqualFold(a.Name, "SHA256SUMS.txt") {
-			if err := validateDownloadURL(a.BrowserDownloadURL); err != nil {
-				continue
-			}
-			client := &http.Client{
-				Timeout:       30 * time.Second,
-				CheckRedirect: restrictRedirects,
-			}
-			req, _ := http.NewRequest("GET", a.BrowserDownloadURL, nil)
-			if req == nil {
-				continue
-			}
-			req.Header.Set("User-Agent", "Kazoo Music Manager/"+AppVersion)
-			resp, err := client.Do(req)
-			if err != nil || resp.StatusCode != 200 {
-				continue
-			}
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-			resp.Body.Close()
-			sums := map[string]string{}
-			for _, line := range strings.Split(string(body), "\n") {
-				parts := strings.Fields(line)
-				if len(parts) >= 2 && len(parts[0]) == 64 {
-					sums[parts[len(parts)-1]] = strings.ToLower(parts[0])
-				}
-			}
-			return sums
+		if a.Name != name {
+			continue
 		}
+		if err := validateDownloadURL(a.BrowserDownloadURL); err != nil {
+			return nil, err
+		}
+		client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: restrictRedirects}
+		req, err := http.NewRequest("GET", a.BrowserDownloadURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "Kazoo Music Manager/"+AppVersion)
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("%s: HTTP %d", name, resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(body) > maxManifestBytes {
+			return nil, fmt.Errorf("%s exceeds %d bytes", name, maxManifestBytes)
+		}
+		return body, nil
 	}
-	return nil
+	return nil, fmt.Errorf("release has no %s", name)
+}
+
+// verifiedChecksums checks a manifest's Ed25519 signature against the key
+// compiled into this build and returns file → SHA-256. A manifest that is
+// missing, unsigned or signed by any other key yields an error: the same
+// GitHub release could replace both files, so only the signature is an
+// independent trust root (AUD-002).
+func verifiedChecksums(manifest, signature []byte) (map[string]string, error) {
+	if err := releasesig.Verify(releasesig.PublicKey, manifest, signature); err != nil {
+		return nil, err
+	}
+	sums := releasesig.ParseManifest(manifest)
+	if len(sums) == 0 {
+		return nil, fmt.Errorf("signed manifest has no entries")
+	}
+	return sums, nil
+}
+
+func fetchVerifiedChecksums(rel ghRelease) (map[string]string, error) {
+	manifest, err := fetchReleaseAssetSmall(rel, releasesig.ManifestName)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := fetchReleaseAssetSmall(rel, releasesig.SignatureName)
+	if err != nil {
+		return nil, err
+	}
+	return verifiedChecksums(manifest, signature)
 }
 
 // ApplyUpdate resolves the latest release from GitHub, downloads the asset
@@ -288,18 +321,12 @@ func fetchChecksumsFromRelease(rel ghRelease) map[string]string {
 // was the updater half of the P0 RCE chain (AUD-001 exposed it through the
 // reflective bridge).
 //
-// The checksum manifest (SHA256SUMS in the release) is the verification
-// mechanism. Ed25519 signature verification is documented as an external
-// requirement — it needs a release-signing key that does not exist in the
-// repository yet. The SHA-256 digest still defeats blind substitution and
-// network-level tampering; a full supply-chain compromise of the GitHub
-// release would also replace the checksum file, which is why the audit
-// recommends a separate signing key.
-// SelfUpdateEnabled reports whether the updater can verify artifacts. Until
-// a production Ed25519 signing key exists and is embedded, self-update is
-// globally disabled — not just in serve mode. The same-release SHA256SUMS
-// is not an independent trust root (AUD-002).
-const SelfUpdateEnabled = false
+// Verification: the release's SHA256SUMS must carry a valid Ed25519
+// signature (SHA256SUMS.sig) from the release key compiled into this build
+// (internal/releasesig), and the downloaded asset must match its entry,
+// before anything is staged. Releases are signed by the CI release job.
+// SelfUpdateEnabled is the desktop switch; serve mode never self-updates.
+const SelfUpdateEnabled = true
 
 func ApplyUpdate() (restarting bool, message string, err error) {
 	if !SelfUpdateEnabled {
@@ -316,12 +343,10 @@ func ApplyUpdate() (restarting bool, message string, err error) {
 		return false, "", fmt.Errorf("asset URL rejected: %w", err)
 	}
 
-	// Fetch the checksum manifest from the same release. Missing manifest
-	// or missing entry = fail closed: the audit requires independently
-	// verifiable authenticity before installing an executable.
-	checksums := fetchChecksumsFromRelease(info.release)
-	if checksums == nil {
-		return false, "", fmt.Errorf("release has no SHA256SUMS manifest — update refused (AUD-002: unsigned artifacts are not installable)")
+	// Signed manifest first; anything missing or unverifiable fails closed.
+	checksums, err := fetchVerifiedChecksums(info.release)
+	if err != nil {
+		return false, "", fmt.Errorf("update refused: the release's signed checksum manifest could not be verified (%v). Download it from the releases page instead", err)
 	}
 	expectedHash, ok := checksums[info.AssetName]
 	if !ok || expectedHash == "" {

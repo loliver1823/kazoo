@@ -403,6 +403,30 @@ jobs:
       - name: Display structure of downloaded files
         run: ls -R artifacts
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      # The app only self-updates from a release whose SHA256SUMS carries a
+      # valid signature from the key compiled into it (internal/releasesig).
+      - name: Checksum and sign release assets
+        env:
+          KAZOO_RELEASE_SIGNING_KEY: ${{ secrets.KAZOO_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KAZOO_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::KAZOO_RELEASE_SIGNING_KEY secret is missing; refusing to publish an unsigned release"
+            exit 1
+          fi
+          mkdir -p release
+          cp artifacts/windows-portable/Kazoo.exe artifacts/macos-portable/Kazoo.dmg \
+             artifacts/linux-portable/Kazoo.AppImage artifacts/linux-portable-arm/Kazoo-ARM.AppImage release/
+          (cd release && sha256sum Kazoo.exe Kazoo.dmg Kazoo.AppImage Kazoo-ARM.AppImage > SHA256SUMS)
+          go run ./cmd/signsums sign release/SHA256SUMS
+          go run ./cmd/signsums verify release/SHA256SUMS
+          cat release/SHA256SUMS
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
@@ -453,9 +477,11 @@ jobs:
 
             </details>
           files: |
-            artifacts/windows-portable/Kazoo.exe
-            artifacts/macos-portable/Kazoo.dmg
-            artifacts/linux-portable/Kazoo.AppImage
-            artifacts/linux-portable-arm/Kazoo-ARM.AppImage
+            release/Kazoo.exe
+            release/Kazoo.dmg
+            release/Kazoo.AppImage
+            release/Kazoo-ARM.AppImage
+            release/SHA256SUMS
+            release/SHA256SUMS.sig
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

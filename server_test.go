@@ -820,19 +820,10 @@ func TestIntegrationBindEmptyHostRefused(t *testing.T) {
 // Updater fail-closed
 // ---------------------------------------------------------------------------
 
-func TestUpdaterGloballyDisabled(t *testing.T) {
-	// SelfUpdateEnabled is a const; if it's true, someone changed it.
-	// This test documents the intent.
-	if backend.SelfUpdateEnabled {
-		t.Fatal("SelfUpdateEnabled must be false until a signing key is provisioned")
-	}
-}
-
-func TestFFmpegInstallGloballyDisabled(t *testing.T) {
-	if backend.FFmpegRemoteInstallEnabled {
-		t.Fatal("FFmpegRemoteInstallEnabled must be false until artifact hashes are pinned")
-	}
-}
+// Desktop self-update and FFmpeg install are enabled now that release
+// manifests are Ed25519-signed and FFmpeg archives are hash-pinned; their
+// verification is tested in backend/updater_signing_test.go. Serve mode
+// still refuses both (process control / binary installation).
 
 // ---------------------------------------------------------------------------
 // HTTPS redirect enforcement
