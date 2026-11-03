@@ -251,7 +251,9 @@ func (a *App) backfillItemMetadata(parent context.Context, item *backend.Downloa
 	if item.SpotifyID == "" {
 		return
 	}
-	if item.ReleaseDate != "" && item.TrackNo > 0 && item.AlbumArtist != "" && item.Category != "" {
+	// A missing disc count matters too: it decides whether {disc} shows,
+	// and the existence check must use the same count the download will.
+	if item.ReleaseDate != "" && item.TrackNo > 0 && item.AlbumArtist != "" && item.Category != "" && item.TotalDiscs > 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)

@@ -1678,6 +1678,17 @@ type sourceDownloadFunc func(ctx context.Context, req *DownloadRequest, metadata
 // transfers and FFmpeg runs are bound to the executing item's context
 // (see backend/download_cancel.go); ctx covers the waits made here.
 func (a *App) downloadFromSource(ctx context.Context, req *DownloadRequest, metadataSeparator, spotifyURL string, isrcChan <-chan string) (filename, sourceURL, sourceLabel string, err error) {
+	// Tidal and Qobuz render the filename template without playlist context;
+	// fill {playlist}/{creator} here (on a copy) so their files match the
+	// existence check. Amazon receives the playlist itself.
+	if req.Service != "amazon" && (strings.Contains(req.FilenameFormat, "{playlist}") || strings.Contains(req.FilenameFormat, "{creator}")) {
+		filled := *req
+		filled.FilenameFormat = strings.NewReplacer(
+			"{playlist}", backend.SanitizeFilename(req.PlaylistName),
+			"{creator}", backend.SanitizeFilename(req.PlaylistOwner),
+		).Replace(req.FilenameFormat)
+		req = &filled
+	}
 	switch req.Service {
 	case "amazon":
 

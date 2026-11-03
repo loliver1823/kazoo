@@ -124,6 +124,21 @@ func buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, r
 	return filename
 }
 
+// buildSourceFilename names a track as a source downloader writes it. It
+// renders through buildFormattedFilenameBase, the same renderer as
+// BuildExpectedFilename, so the downloaded file lands exactly where the
+// existence check looks, and {disc} follows the disc-count rule (shown only
+// on multi-disc releases). The per-source builders used to render {disc}
+// whenever a disc number existed, naming single-disc tracks "1-01. Title".
+// Playlist tokens are filled before the sources run (App.downloadFromSource).
+func buildSourceFilename(title, artist, album, albumArtist, releaseDate string, trackNumber, discNumber, totalDiscs int, format string, includeTrackNumber bool, position int, useAlbumTrackNumber bool, isrc string) string {
+	numberToUse := position
+	if useAlbumTrackNumber && trackNumber > 0 {
+		numberToUse = trackNumber
+	}
+	return buildFormattedFilenameBase(title, artist, album, albumArtist, releaseDate, format, "", "", isrc, includeTrackNumber, numberToUse, discNumber, totalDiscs, useAlbumTrackNumber) + ".flac"
+}
+
 func BuildExpectedFilename(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, playlistOwner string, includeTrackNumber bool, position, discNumber, totalDiscs int, useAlbumTrackNumber bool, extra ...string) string {
 	isrc := ""
 	if len(extra) > 0 {
