@@ -1605,7 +1605,9 @@ type ExistingFileRow struct {
 
 // TracksForExistenceCheck lists indexed tracks under root (all of them when
 // root is empty). The library database already knows every path and ISRC, so
-// existence checks read from it instead of walking the filesystem.
+// existence checks read from it instead of walking the filesystem. "Under"
+// is cleaned, volume-aware containment: a file in a sibling folder that
+// merely shares the prefix (C:\Music2 for C:\Music) is not "already there".
 func TracksForExistenceCheck(root string) []ExistingFileRow {
 	out := []ExistingFileRow{}
 	if libDB == nil {
@@ -1616,13 +1618,14 @@ func TracksForExistenceCheck(root string) []ExistingFileRow {
 		return out
 	}
 	defer rows.Close()
-	prefix := strings.ToLower(strings.TrimRight(root, `\/`))
+	scoped := strings.TrimSpace(root) != ""
+	rootKey := pathKey(root)
 	for rows.Next() {
 		var r ExistingFileRow
 		if rows.Scan(&r.Path, &r.ISRC, &r.Size) != nil {
 			continue
 		}
-		if prefix != "" && !strings.HasPrefix(strings.ToLower(r.Path), prefix) {
+		if scoped && (strings.TrimSpace(r.Path) == "" || !keyWithin(rootKey, pathKey(r.Path))) {
 			continue
 		}
 		out = append(out, r)
