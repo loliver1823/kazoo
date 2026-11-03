@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, Volume2, VolumeX, ListMusic, X, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -31,15 +31,18 @@ function fmtTime(s: number): string {
 // a flat bar when no waveform is available (e.g. FFmpeg missing).
 function WaveformSeek({ trackId, progress, duration }: { trackId: number; progress: number; duration: number }) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
-    const [peaks, setPeaks] = useState<number[] | null>(null);
+    // Peaks are tagged with their track: a track change clears them during
+    // render, and an answer for any other track is never drawn.
+    const [waveform, setWaveform] = useState<{ trackId: number; peaks: number[] | null }>({ trackId, peaks: null });
+    if (waveform.trackId !== trackId) setWaveform({ trackId, peaks: null });
+    const peaks = waveform.trackId === trackId ? waveform.peaks : null;
     const [hoverFrac, setHoverFrac] = useState<number | null>(null);
     const [dragFrac, setDragFrac] = useState<number | null>(null);
     const dragging = dragFrac !== null;
 
     useEffect(() => {
         let alive = true;
-        setPeaks(null);
-        GetTrackWaveform(trackId).then((p) => { if (alive) setPeaks(p && p.length ? p : []); }).catch(() => { if (alive) setPeaks([]); });
+        GetTrackWaveform(trackId).then((p) => { if (alive) setWaveform({ trackId, peaks: p && p.length ? p : [] }); }).catch(() => { if (alive) setWaveform({ trackId, peaks: [] }); });
         return () => { alive = false; };
     }, [trackId]);
 
@@ -158,9 +161,8 @@ function QueuePanel({ onClose }: { onClose: () => void }) {
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const qSentinel = useRef<HTMLDivElement | null>(null);
     const [visibleQ, setVisibleQ] = useState(() => Math.max(Q_CHUNK, p.index + 50));
-    useEffect(() => {
-        if (p.index + 20 > visibleQ) setVisibleQ(Math.max(visibleQ, p.index + 50));
-    }, [p.index, visibleQ]);
+    // Keep the window ahead of the current track (adjusted during render).
+    if (p.index + 20 > visibleQ) setVisibleQ(Math.max(visibleQ, p.index + 50));
     useEffect(() => {
         const el = qSentinel.current;
         if (!el) return;
@@ -180,7 +182,7 @@ function QueuePanel({ onClose }: { onClose: () => void }) {
     const rectsBefore = useRef<Map<number, DOMRect> | null>(null);
     const lastMove = useRef(0);
     const didDrag = useRef(false);
-    const dragOverRow = (targetUid: number, clientY: number) => {
+    const dragOverRow = useCallback((targetUid: number, clientY: number) => {
         const from = dragUid.current;
         if (from === null || from === targetUid) return;
         if (performance.now() - lastMove.current < 180) return;
@@ -200,7 +202,7 @@ function QueuePanel({ onClose }: { onClose: () => void }) {
         rowRefs.current.forEach((el, uid) => rects.set(uid, el.getBoundingClientRect()));
         rectsBefore.current = rects;
         moveInQueue(fi, insert);
-    };
+    }, [p.queue]);
     useLayoutEffect(() => {
         const before = rectsBefore.current;
         if (!before) return;
@@ -270,12 +272,21 @@ export function PlayerBar() {
     const track = p.index >= 0 ? p.queue[p.index] : null;
     const [coverFailed, setCoverFailed] = useState(false);
     const [queueOpen, setQueueOpen] = useState(false);
-    const [audioInfo, setAudioInfo] = useState<backend.TrackAudioInfo | null>(null);
-    useEffect(() => { setCoverFailed(false); }, [track?.path]);
+    // A new cover path gets a fresh load attempt (reset during render).
+    const [coverPath, setCoverPath] = useState(track?.path);
+    if (coverPath !== track?.path) {
+        setCoverPath(track?.path);
+        setCoverFailed(false);
+    }
+    // Audio info is tagged with its track: a track change clears it during
+    // render, and an answer for any other track is never shown.
+    const [info, setInfo] = useState<{ trackId: number | undefined; audioInfo: backend.TrackAudioInfo | null }>({ trackId: track?.id, audioInfo: null });
+    if (info.trackId !== track?.id) setInfo({ trackId: track?.id, audioInfo: null });
+    const audioInfo = info.trackId === track?.id ? info.audioInfo : null;
     useEffect(() => {
         let alive = true;
-        setAudioInfo(null);
-        if (track?.id) GetTrackAudioInfo(track.id).then((i) => { if (alive) setAudioInfo(i); }).catch(() => { });
+        const trackId = track?.id;
+        if (trackId) GetTrackAudioInfo(trackId).then((i) => { if (alive) setInfo({ trackId, audioInfo: i }); }).catch(() => { });
         return () => { alive = false; };
     }, [track?.id]);
 

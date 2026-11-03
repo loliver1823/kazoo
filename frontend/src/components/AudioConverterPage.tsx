@@ -4,7 +4,7 @@ import { Label } from "@/components/ui/label";
 import { ToggleGroup, ToggleGroupItem, } from "@/components/ui/toggle-group";
 import { Upload, X, CheckCircle2, AlertCircle, Trash2, FileMusic, WandSparkles, } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
-import { ConvertAudio, SelectAudioFiles, SelectFolder, ListAudioFilesInDir, } from "../../wailsjs/go/main/App";
+import { ConvertAudio, GetFileSizes, SelectAudioFiles, SelectFolder, ListAudioFilesInDir, } from "../../wailsjs/go/main/App";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { OnFileDrop, OnFileDropOff } from "../../wailsjs/runtime/runtime";
 interface AudioFile {
@@ -61,7 +61,8 @@ export function AudioConverterPage() {
                 }
             }
         }
-        catch (err) {
+        catch {
+            // Unreadable saved state: use the default.
         }
         return "mp3";
     });
@@ -75,7 +76,8 @@ export function AudioConverterPage() {
                 }
             }
         }
-        catch (err) {
+        catch {
+            // Unreadable saved state: use the default.
         }
         return "320k";
     });
@@ -89,7 +91,8 @@ export function AudioConverterPage() {
                 }
             }
         }
-        catch (err) {
+        catch {
+            // Unreadable saved state: use the default.
         }
         return "aac";
     });
@@ -112,9 +115,9 @@ export function AudioConverterPage() {
     useEffect(() => {
         saveState({ files, outputFormat, bitrate, m4aCodec });
     }, [files, outputFormat, bitrate, m4aCodec, saveState]);
-    useEffect(() => {
-        if (files.length === 0)
-            return;
+    // Steer away from choices the current files can't use (adjusted during
+    // render): MP3-only input can't target MP3, and ALAC needs a FLAC source.
+    if (files.length > 0) {
         const allMP3 = files.every((f) => f.format === "mp3");
         if (allMP3 && outputFormat === "mp3") {
             setOutputFormat("m4a");
@@ -123,7 +126,7 @@ export function AudioConverterPage() {
         if (!hasFlac && m4aCodec === "alac") {
             setM4aCodec("aac");
         }
-    }, [files, outputFormat, m4aCodec]);
+    }
     const isFormatDisabled = files.length > 0 && files.every((f) => f.format === "mp3");
     const hasFlacFiles = files.some((f) => f.format === "flac");
     useEffect(() => {
@@ -139,40 +142,6 @@ export function AudioConverterPage() {
             window.removeEventListener("focus", checkFullscreen);
         };
     }, []);
-    const handleSelectFiles = async () => {
-        try {
-            const selectedFiles = await SelectAudioFiles();
-            if (selectedFiles && selectedFiles.length > 0) {
-                addFiles(selectedFiles);
-            }
-        }
-        catch (err) {
-            toast.error("File Selection Failed", {
-                description: err instanceof Error ? err.message : "Failed to select files",
-            });
-        }
-    };
-    const handleSelectFolder = async () => {
-        try {
-            const selectedFolder = await SelectFolder("");
-            if (selectedFolder) {
-                const folderFiles = await ListAudioFilesInDir(selectedFolder);
-                if (folderFiles && folderFiles.length > 0) {
-                    addFiles(folderFiles.map((f) => f.path));
-                }
-                else {
-                    toast.info("No audio files found", {
-                        description: "No FLAC or MP3 files found in the selected folder.",
-                    });
-                }
-            }
-        }
-        catch (err) {
-            toast.error("Folder Selection Failed", {
-                description: err instanceof Error ? err.message : "Failed to select folder",
-            });
-        }
-    };
     const addFiles = useCallback(async (paths: string[]) => {
         const validExtensions = [".mp3", ".flac"];
         const m4aFiles = paths.filter((path) => {
@@ -184,7 +153,6 @@ export function AudioConverterPage() {
                 description: "Only FLAC and MP3 files are supported as input. Please convert M4A files first.",
             });
         }
-        const GetFileSizes = (files: string[]): Promise<Record<string, number>> => (window as any)["go"]["main"]["App"]["GetFileSizes"](files);
         const validPaths = paths.filter((path) => {
             const ext = path.toLowerCase().slice(path.lastIndexOf("."));
             return validExtensions.includes(ext);
@@ -221,6 +189,40 @@ export function AudioConverterPage() {
             return prev;
         });
     }, []);
+    const handleSelectFiles = async () => {
+        try {
+            const selectedFiles = await SelectAudioFiles();
+            if (selectedFiles && selectedFiles.length > 0) {
+                addFiles(selectedFiles);
+            }
+        }
+        catch (err) {
+            toast.error("File Selection Failed", {
+                description: err instanceof Error ? err.message : "Failed to select files",
+            });
+        }
+    };
+    const handleSelectFolder = async () => {
+        try {
+            const selectedFolder = await SelectFolder("");
+            if (selectedFolder) {
+                const folderFiles = await ListAudioFilesInDir(selectedFolder);
+                if (folderFiles && folderFiles.length > 0) {
+                    addFiles(folderFiles.map((f) => f.path));
+                }
+                else {
+                    toast.info("No audio files found", {
+                        description: "No FLAC or MP3 files found in the selected folder.",
+                    });
+                }
+            }
+        }
+        catch (err) {
+            toast.error("Folder Selection Failed", {
+                description: err instanceof Error ? err.message : "Failed to select folder",
+            });
+        }
+    };
     const handleFileDrop = useCallback(async (_x: number, _y: number, paths: string[]) => {
         setIsDragging(false);
         if (paths.length === 0)

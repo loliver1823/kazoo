@@ -89,6 +89,7 @@ export function FileManagerPage() {
             }
         }
         catch {
+            // Unreadable saved format: use the default.
         }
         return DEFAULT_CUSTOM_FORMAT;
     });
@@ -118,6 +119,7 @@ export function FileManagerPage() {
             localStorage.setItem(STORAGE_KEY, JSON.stringify({ renameFormat }));
         }
         catch {
+            // Storage unavailable or full: the format applies to this session only.
         }
     }, [renameFormat]);
     useEffect(() => {
@@ -154,10 +156,8 @@ export function FileManagerPage() {
         })
             .filter((node): node is FileNode => node !== null);
     };
-    const loadFiles = useCallback(async () => {
-        if (!rootPath)
-            return;
-        setLoading(true);
+    // Reads the tree under rootPath; callers show the spinner first.
+    const fetchFiles = useCallback(async () => {
         try {
             const result = await ListDirectoryFiles(rootPath);
             if (!result || !Array.isArray(result)) {
@@ -180,10 +180,26 @@ export function FileManagerPage() {
             setLoading(false);
         }
     }, [rootPath]);
+    const loadFiles = useCallback(async () => {
+        if (!rootPath)
+            return;
+        setLoading(true);
+        await fetchFiles();
+    }, [rootPath, fetchFiles]);
+    // A new root shows the spinner at once (during render); the effect reads it.
+    const [fetchedRoot, setFetchedRoot] = useState<string | null>(null);
+    if (fetchedRoot !== rootPath) {
+        setFetchedRoot(rootPath);
+        if (rootPath)
+            setLoading(true);
+    }
     useEffect(() => {
         if (rootPath)
-            loadFiles();
-    }, [rootPath, loadFiles]);
+            // fetchFiles sets state only after its await; the rule treats every
+            // setState reachable from an effect as synchronous.
+            // eslint-disable-next-line react-hooks/set-state-in-effect
+            fetchFiles();
+    }, [rootPath, fetchFiles]);
     const filteredFiles = filterFilesByType(allFiles, activeTab);
     const getAllFilesFlat = (nodes: FileNode[]): FileNode[] => {
         const result: FileNode[] = [];

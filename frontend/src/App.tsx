@@ -5,14 +5,15 @@ import { ArrowUp } from "lucide-react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { getSettings, getSettingsWithDefaults, loadSettings, saveSettings, settingsErrorMessage, applyThemeMode, applyFont } from "@/lib/settings";
 import { applyTheme } from "@/lib/themes";
-import { OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
+import { ApplyUpdate, CheckForUpdate, OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
 import { EventsOn, EventsOff, Quit } from "../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { useServeCapabilities, ServeCapabilitiesProvider } from "@/lib/serve-mode";
 import { TitleBar } from "@/components/TitleBar";
 import { Sidebar, type PageType } from "@/components/Sidebar";
 import { Header } from "@/components/Header";
-import { SearchBar, hasCachedSearchResults } from "@/components/SearchBar";
+import { SearchBar } from "@/components/SearchBar";
+import { hasCachedSearchResults } from "@/lib/search-cache";
 import { TrackInfo } from "@/components/TrackInfo";
 import { AlbumInfo } from "@/components/AlbumInfo";
 import { PlaylistInfo } from "@/components/PlaylistInfo";
@@ -33,6 +34,7 @@ import { ensureApiStatusCheckStarted } from "@/lib/api-status";
 import { useDownloadQueueDialog } from "@/hooks/useDownloadQueueDialog";
 import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 import { buildPlaylistFolderName } from "@/lib/playlist";
+import type { TrackMetadata } from "@/types/api";
 // Sidebar pages are split into their own chunks and fetched on first visit
 // (AUD-034); the search/download view and app chrome stay in the main chunk.
 const LibraryPage = lazy(() => import("@/components/LibraryPage").then((m) => ({ default: m.LibraryPage })));
@@ -84,7 +86,7 @@ function AppContent() {
         const t = window.setTimeout(async () => {
             try {
                 if (getSettings().autoCheckUpdates === false) return;
-                const info = await (window as any)["go"]["main"]["App"]["CheckForUpdate"]();
+                const info = await CheckForUpdate();
                 if (info?.available) setUpdateInfo(info);
             } catch { /* offline or rate-limited - try again next launch */ }
         }, 6000);
@@ -93,7 +95,7 @@ function AppContent() {
         // "restart the app".
         const onManualCheck = async () => {
             try {
-                const info = await (window as any)["go"]["main"]["App"]["CheckForUpdate"]();
+                const info = await CheckForUpdate();
                 if (info?.available) setUpdateInfo(info);
                 else toast.success(`You're on the latest version (v${info?.current_version || ""})`);
             } catch (err) {
@@ -122,7 +124,7 @@ function AppContent() {
         if (!updateInfo?.asset_url || isApplyingUpdate) return;
         setIsApplyingUpdate(true);
         try {
-            const message = await (window as any)["go"]["main"]["App"]["ApplyUpdate"]();
+            const message = await ApplyUpdate();
             toast.info(message || "Update ready");
             // On Windows/Linux the app quits itself and relaunches updated.
         } catch (err) {
@@ -166,7 +168,7 @@ function AppContent() {
                 if (folders.length > 0) {
                     const first = [...folders].sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0))[0];
                     let sysDefault = "";
-                    try { sysDefault = ((await GetDefaults()) as any).downloadPath || ""; } catch { /* ignore */ }
+                    try { sysDefault = (await GetDefaults()).downloadPath || ""; } catch { /* ignore */ }
                     const cur = getSettings().downloadPath;
                     if ((!cur || norm(cur) === norm(sysDefault)) && norm(cur) !== norm(first.path)) {
                         await saveSettings({ ...getSettings(), downloadPath: first.path }).catch((error) => {
@@ -223,11 +225,20 @@ function AppContent() {
     const scrollToTop = useCallback(() => {
         contentScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
     }, []);
+    // A page change hides the scroll-to-top button at once (reset during
+    // render); the effect scrolls the new page to the top.
+    const [scrolledPage, setScrolledPage] = useState(currentPage);
+    if (scrolledPage !== currentPage) {
+        setScrolledPage(currentPage);
+        setShowScrollTop(false);
+    }
     useEffect(() => {
         contentScrollRef.current?.scrollTo({ top: 0, behavior: "auto" });
-        setShowScrollTop(false);
     }, [currentPage]);
-    useEffect(() => {
+    // New metadata starts from a clean list state (reset during render).
+    const [listMetadata, setListMetadata] = useState(metadata.metadata);
+    if (listMetadata !== metadata.metadata) {
+        setListMetadata(metadata.metadata);
         setSelectedTracks([]);
         setSearchQuery("");
         download.resetDownloadedTracks();
@@ -236,7 +247,7 @@ function AppContent() {
         availability.clearAvailability();
         setSortBy("default");
         setCurrentListPage(1);
-    }, [metadata.metadata]);
+    }
     const handleInstallFFmpeg = async () => {
         setIsInstallingFFmpeg(true);
         setFfmpegInstallProgress(0);
@@ -330,7 +341,7 @@ function AppContent() {
     const toggleTrackSelection = (id: string) => {
         setSelectedTracks((prev) => prev.includes(id) ? prev.filter((prevId) => prevId !== id) : [...prev, id]);
     };
-    const toggleSelectAll = (tracks: any[]) => {
+    const toggleSelectAll = (tracks: TrackMetadata[]) => {
         const tracksWithId = tracks.filter((track) => track.spotify_id).map((track) => track.spotify_id || "");
         if (tracksWithId.length === 0)
             return;

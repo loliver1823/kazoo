@@ -37,7 +37,7 @@ export function openExternal(url: string) {
     try {
         BrowserOpenURL(url);
     }
-    catch (error) {
+    catch {
         if (typeof window !== "undefined") {
             window.open(url, "_blank", "noopener,noreferrer");
         }

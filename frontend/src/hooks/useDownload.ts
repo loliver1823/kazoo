@@ -8,6 +8,8 @@ import { useServeCapabilities } from "@/lib/serve-mode";
 import { buildPlaylistFolderName, type PlaylistContext } from "@/lib/playlist";
 import type { TrackMetadata } from "@/types/api";
 import type { ServeCapabilities } from "@/lib/serve-mode";
+import { CreateLogFile, CreateM3U8File, EnqueueDownload, ForceStopDownloads, GetDownloadQueue, RemoveDownloadItems } from "../../wailsjs/go/main/App";
+import type { backend } from "../../wailsjs/go/models";
 
 // Downloads are executed by the backend queue runner. This hook only
 // enqueues items (with full metadata) and watches the queue to keep the
@@ -29,10 +31,6 @@ export function shouldExportLog(caps: ServeCapabilities, exportLogsFile: boolean
     return exportLogsFile && failureCount > 0 && caps.logExport;
 }
 
-const App = () => (window as any)["go"]["main"]["App"];
-
-const CreateM3U8File = (playlistName: string, outputDir: string, filePaths: string[]): Promise<void> => App()["CreateM3U8File"](playlistName, outputDir, filePaths);
-const CreateLogFile = (fileName: string, outputDir: string, logs: string[]): Promise<void> => App()["CreateLogFile"](fileName, outputDir, logs);
 
 interface EnqueueMeta {
     id: string;
@@ -72,7 +70,8 @@ async function enqueue(meta: EnqueueMeta): Promise<string> {
         const q = getCachedQuality(meta.spotifyId || meta.id) ?? getCachedAlbumQuality(meta.albumId);
         if (q?.found && q.source) badgeService = q.source.toLowerCase();
     }
-    const item: Record<string, unknown> = {
+    // The backend assigns id/status/progress; send only what the UI knows.
+    const item: Partial<backend.DownloadItem> = {
         track_name: meta.trackName || "",
         artist_name: meta.artistName || "",
         album_name: meta.albumName || "",
@@ -101,7 +100,7 @@ async function enqueue(meta: EnqueueMeta): Promise<string> {
         playlist_name: meta.playlist?.name?.trim() || "",
         playlist_owner: meta.playlist?.owner?.trim() || "",
     };
-    return App()["EnqueueDownload"](item);
+    return EnqueueDownload(item as backend.DownloadItem);
 }
 
 type ItemState = { status: string; file: string; error: string };
@@ -177,8 +176,8 @@ export function useDownload() {
         pollRef.current = window.setInterval(async () => {
             const tracked = trackedRef.current;
             if (tracked.size === 0) { stopPolling(); return; }
-            let info: any = null;
-            try { info = await App()["GetDownloadQueue"](); } catch { return; }
+            let info: backend.DownloadQueueInfo;
+            try { info = await GetDownloadQueue(); } catch { return; }
             const states = new Map<string, ItemState>();
             for (const q of info?.queue || []) {
                 if (tracked.has(q.id)) states.set(q.id, { status: q.status, file: q.file_path || "", error: q.error_message || "" });
@@ -197,7 +196,7 @@ export function useDownload() {
                     case "failed": failed++; nextFailed.add(key); break;
                     case "downloading": {
                         downloading = key;
-                        const q = (info?.queue || []).find((x: any) => x.id === itemID);
+                        const q = (info?.queue || []).find((x) => x.id === itemID);
                         if (q) current = { name: q.track_name, artists: q.artist_name };
                         break;
                     }
@@ -378,12 +377,12 @@ export function useDownload() {
         void (async () => {
             try {
                 // Drop this hook's still-queued items, then cancel the active one.
-                const info = await App()["GetDownloadQueue"]();
+                const info = await GetDownloadQueue();
                 const mineQueued = (info?.queue || [])
-                    .filter((q: any) => trackedRef.current.has(q.id) && q.status === "queued")
-                    .map((q: any) => q.id);
-                if (mineQueued.length > 0) await App()["RemoveDownloadItems"](mineQueued);
-                await App()["ForceStopDownloads"]();
+                    .filter((q) => trackedRef.current.has(q.id) && q.status === "queued")
+                    .map((q) => q.id);
+                if (mineQueued.length > 0) await RemoveDownloadItems(mineQueued);
+                await ForceStopDownloads();
             } catch (err) {
                 console.error("Failed to stop downloads:", err);
             }

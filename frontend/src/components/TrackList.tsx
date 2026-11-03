@@ -6,7 +6,8 @@ import { Tooltip, TooltipContent, TooltipTrigger, } from "@/components/ui/toolti
 import { Pagination, PaginationContent, PaginationEllipsis, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, } from "@/components/ui/pagination";
 import type { TrackMetadata, TrackAvailability } from "@/types/api";
 import { usePreview } from "@/hooks/usePreview";
-import { AvailabilityLinks, hasAvailabilityLinks } from "./AvailabilityLinks";
+import { AvailabilityLinks } from "./AvailabilityLinks";
+import { hasAvailabilityLinks } from "./availability-entries";
 import { buildClickableArtists, getClickableArtistKey } from "@/lib/artist-links";
 import { useHideClean, excludeCleanVariants } from "@/lib/clean";
 import { QualityBadge } from "./QualityBadge";

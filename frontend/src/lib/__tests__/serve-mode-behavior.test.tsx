@@ -31,14 +31,20 @@ function renderWithProvider(children: ReactNode) {
     return render(createElement(ServeCapabilitiesProvider, null, children))
 }
 
+// The serve-mode shim's globals, as the tests install them.
+const testWindow = window as unknown as {
+    __kazoo_serve_mode?: boolean
+    go?: { main: { App: Record<string, unknown> } }
+}
+
 // ---------------------------------------------------------------------------
 // Shared setup / teardown
 // ---------------------------------------------------------------------------
 
 beforeEach(() => {
     // Default: not serve mode (desktop)
-    delete (window as any).__kazoo_serve_mode
-    delete (window as any).go
+    delete testWindow.__kazoo_serve_mode
+    delete testWindow.go
 })
 
 afterEach(() => {
@@ -51,8 +57,8 @@ afterEach(() => {
 
 describe('failed/malformed capability fetch stays locked down', () => {
     it('stays all-false when GetServeCapabilities throws', async () => {
-        ;(window as any).__kazoo_serve_mode = true
-        ;(window as any).go = {
+        ;testWindow.__kazoo_serve_mode = true
+        ;testWindow.go = {
             main: {
                 App: {
                     GetServeCapabilities: vi.fn().mockRejectedValue(new Error('network down')),
@@ -71,8 +77,8 @@ describe('failed/malformed capability fetch stays locked down', () => {
     })
 
     it('stays all-false when GetServeCapabilities returns garbage', async () => {
-        ;(window as any).__kazoo_serve_mode = true
-        ;(window as any).go = {
+        ;testWindow.__kazoo_serve_mode = true
+        ;testWindow.go = {
             main: {
                 App: {
                     GetServeCapabilities: vi.fn().mockResolvedValue('not-an-object'),
@@ -213,8 +219,8 @@ describe('context default and provider topology', () => {
     })
 
     it('provider fetches and applies serve-mode capabilities', async () => {
-        ;(window as any).__kazoo_serve_mode = true
-        ;(window as any).go = {
+        ;testWindow.__kazoo_serve_mode = true
+        ;testWindow.go = {
             main: {
                 App: {
                     GetServeCapabilities: vi.fn().mockResolvedValue({
@@ -242,8 +248,8 @@ describe('context default and provider topology', () => {
     })
 
     it('child under provider in serve mode sees fetched caps, not stale default', async () => {
-        ;(window as any).__kazoo_serve_mode = true
-        ;(window as any).go = {
+        ;testWindow.__kazoo_serve_mode = true
+        ;testWindow.go = {
             main: {
                 App: {
                     GetServeCapabilities: vi.fn().mockResolvedValue({

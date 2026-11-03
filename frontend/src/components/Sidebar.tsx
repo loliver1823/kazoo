@@ -12,6 +12,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Tooltip, TooltipContent, TooltipTrigger, } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import { useServeCapabilities } from "@/lib/serve-mode";
+import { GetDownloadQueueCounts } from "../../wailsjs/go/main/App";
 export type PageType = "main" | "library" | "playlist-sync" | "queue" | "settings" | "debug" | "audio-analysis" | "audio-converter" | "audio-resampler" | "file-manager" | "lyrics-manager" | "projects" | "support";
 interface SidebarProps {
     currentPage: PageType;
@@ -20,6 +21,11 @@ interface SidebarProps {
 interface AnimatedIconHandle {
     startAnimation: () => void;
     stopAnimation: () => void;
+}
+// Tool menu icons animate while their item is hovered or focused.
+function animateIcon(iconRef: RefObject<AnimatedIconHandle | null>, on: boolean) {
+    if (on) iconRef.current?.startAnimation();
+    else iconRef.current?.stopAnimation();
 }
 export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
     const caps = useServeCapabilities();
@@ -30,7 +36,7 @@ export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
             try {
                 // Counts-only endpoint — polling the full queue marshalled
                 // hundreds of rows every 2s and slowed the UI mid-download.
-                const c = await (window as any)["go"]["main"]["App"]["GetDownloadQueueCounts"]();
+                const c = await GetDownloadQueueCounts();
                 setActiveQueueCount((c?.queued || 0) + (c?.downloading || 0));
             }
             catch { /* backend not ready */ }
@@ -44,12 +50,6 @@ export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
     const converterIconRef = useRef<FileMusicIconHandle>(null);
     const fileManagerIconRef = useRef<FilePenIconHandle>(null);
     const lyricsManagerIconRef = useRef<FileTextIconHandle>(null);
-    const getAnimatedItemHandlers = <T extends AnimatedIconHandle>(iconRef: RefObject<T | null>) => ({
-        onMouseEnter: () => iconRef.current?.startAnimation(),
-        onMouseLeave: () => iconRef.current?.stopAnimation(),
-        onFocus: () => iconRef.current?.startAnimation(),
-        onBlur: () => iconRef.current?.stopAnimation(),
-    });
     return (<div className="fixed left-0 top-0 h-full w-14 bg-card border-r border-border flex flex-col items-center py-14 z-30">
             <div className="flex flex-col gap-2 flex-1">
                 <Tooltip delayDuration={0}>
@@ -114,31 +114,31 @@ export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
                     </Tooltip>
                     <DropdownMenuContent side="right" sideOffset={14} className="min-w-50 ml-2">
                         {caps.audioAnalysis && (
-                        <DropdownMenuItem onClick={() => onPageChange("audio-analysis")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(analyzerIconRef)}>
+                        <DropdownMenuItem onClick={() => onPageChange("audio-analysis")} className="gap-3 cursor-pointer py-2 px-3" onMouseEnter={() => animateIcon(analyzerIconRef, true)} onMouseLeave={() => animateIcon(analyzerIconRef, false)} onFocus={() => animateIcon(analyzerIconRef, true)} onBlur={() => animateIcon(analyzerIconRef, false)}>
                             <ActivityIcon ref={analyzerIconRef} size={16}/>
                             <span>Audio Quality Analyzer</span>
                         </DropdownMenuItem>
                         )}
                         {caps.audioResample && (
-                        <DropdownMenuItem onClick={() => onPageChange("audio-resampler")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(resamplerIconRef)}>
+                        <DropdownMenuItem onClick={() => onPageChange("audio-resampler")} className="gap-3 cursor-pointer py-2 px-3" onMouseEnter={() => animateIcon(resamplerIconRef, true)} onMouseLeave={() => animateIcon(resamplerIconRef, false)} onFocus={() => animateIcon(resamplerIconRef, true)} onBlur={() => animateIcon(resamplerIconRef, false)}>
                             <AudioLinesIcon ref={resamplerIconRef} size={16}/>
                             <span>Audio Resampler</span>
                         </DropdownMenuItem>
                         )}
                         {caps.audioConvert && (
-                        <DropdownMenuItem onClick={() => onPageChange("audio-converter")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(converterIconRef)}>
+                        <DropdownMenuItem onClick={() => onPageChange("audio-converter")} className="gap-3 cursor-pointer py-2 px-3" onMouseEnter={() => animateIcon(converterIconRef, true)} onMouseLeave={() => animateIcon(converterIconRef, false)} onFocus={() => animateIcon(converterIconRef, true)} onBlur={() => animateIcon(converterIconRef, false)}>
                             <FileMusicIcon ref={converterIconRef} size={16}/>
                             <span>Audio Converter</span>
                         </DropdownMenuItem>
                         )}
                         {caps.fileRename && (
-                        <DropdownMenuItem onClick={() => onPageChange("file-manager")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(fileManagerIconRef)}>
+                        <DropdownMenuItem onClick={() => onPageChange("file-manager")} className="gap-3 cursor-pointer py-2 px-3" onMouseEnter={() => animateIcon(fileManagerIconRef, true)} onMouseLeave={() => animateIcon(fileManagerIconRef, false)} onFocus={() => animateIcon(fileManagerIconRef, true)} onBlur={() => animateIcon(fileManagerIconRef, false)}>
                             <FilePenIcon ref={fileManagerIconRef} size={16}/>
                             <span>File Organizer</span>
                         </DropdownMenuItem>
                         )}
                         {caps.lyricsFolder && (
-                        <DropdownMenuItem onClick={() => onPageChange("lyrics-manager")} className="gap-3 cursor-pointer py-2 px-3" {...getAnimatedItemHandlers(lyricsManagerIconRef)}>
+                        <DropdownMenuItem onClick={() => onPageChange("lyrics-manager")} className="gap-3 cursor-pointer py-2 px-3" onMouseEnter={() => animateIcon(lyricsManagerIconRef, true)} onMouseLeave={() => animateIcon(lyricsManagerIconRef, false)} onFocus={() => animateIcon(lyricsManagerIconRef, true)} onBlur={() => animateIcon(lyricsManagerIconRef, false)}>
                             <FileTextIcon ref={lyricsManagerIconRef} size={16}/>
                             <span>Lyrics Manager</span>
                         </DropdownMenuItem>

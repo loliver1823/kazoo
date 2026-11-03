@@ -1,6 +1,6 @@
 module kazoo
 
-go 1.26.6
+go 1.26.10
 
 require (
 	github.com/Eyevinn/mp4ff v0.52.0

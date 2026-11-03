@@ -7,16 +7,169 @@ on:
   workflow_dispatch:
 
 env:
-  GO_VERSION: '1.26.6'
+  GO_VERSION: '1.26.10'
   NODE_VERSION: '24'
+  PNPM_VERSION: '10.34.9'
+  # The Wails CLI must match the github.com/wailsapp/wails/v2 requirement in
+  # go.mod (checked by the gates-go job).
+  WAILS_VERSION: 'v2.12.0'
+  GOVULNCHECK_VERSION: 'v1.9.0'
+
+permissions:
+  contents: read
 
 jobs:
+  # Release gates. Every build job needs both gate jobs and create-release
+  # needs every build job, so nothing is built or published unless all
+  # gates pass.
+  gates-go:
+    name: Go gates (${{ matrix.display_name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The race detector needs cgo, which the Ubuntu runner provides.
+          - display_name: linux-amd64, race, govulncheck
+            runner: ubuntu-24.04
+            race: true
+            vulncheck: true
+          - display_name: linux-arm64
+            runner: ubuntu-24.04-arm
+          - display_name: windows
+            runner: windows-latest
+          - display_name: macos
+            runner: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - name: Setup pnpm cache
+        continue-on-error: true
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Check the Wails CLI pin against go.mod
+        if: matrix.vulncheck
+        shell: bash
+        run: |
+          required=$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)
+          if [ "$required" != "$WAILS_VERSION" ]; then
+            echo "::error::WAILS_VERSION is $WAILS_VERSION but go.mod requires github.com/wailsapp/wails/v2 $required"
+            exit 1
+          fi
+
+      # main.go embeds frontend/dist, so the root package only compiles
+      # after a production frontend build.
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        if: ${{ !matrix.race }}
+        run: go test -count=1 ./...
+
+      - name: go test (race detector)
+        if: matrix.race
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 ./...
+
+      # Fails on any called vulnerability; see docs/KNOWN_EXCEPTIONS.md.
+      - name: govulncheck
+        if: matrix.vulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }} ./...
+
+  gates-frontend:
+    name: Frontend gates
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Get pnpm store directory
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - name: Setup pnpm cache
+        continue-on-error: true
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Type-check
+        run: pnpm exec tsc -b --noEmit
+
+      - name: Unit and component tests
+        run: pnpm run test
+
+      - name: Production build
+        run: pnpm run build
+
+      # Policy (docs/KNOWN_EXCEPTIONS.md): a high or critical advisory in a
+      # production dependency path fails the release; low/moderate ones are
+      # reviewed and recorded there.
+      - name: Dependency audit
+        run: pnpm audit --prod --audit-level high
+
   build-windows:
     name: Build Windows
+    needs: [gates-go, gates-frontend]
     runs-on: windows-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Get version from tag
         id: version
@@ -41,19 +194,19 @@ jobs:
           fi
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
-          version: 10
+          version: ${{ env.PNPM_VERSION }}
 
       - name: Get pnpm store directory
         shell: bash
@@ -62,23 +215,20 @@ jobs:
 
       - name: Setup pnpm cache
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('frontend/pnpm-lock.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      - name: Run backend tests
-        run: go test ./backend/...
-
       - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
 
       - name: Install frontend dependencies
         working-directory: frontend
         run: |
-          pnpm install
+          pnpm install --frozen-lockfile
           pnpm run generate-icon
 
       - name: Install UPX
@@ -98,7 +248,7 @@ jobs:
           Copy-Item -Path "build\bin\Kazoo.exe" -Destination "dist\Kazoo.exe"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-portable
           path: dist/Kazoo.exe
@@ -106,10 +256,11 @@ jobs:
 
   build-macos:
     name: Build macOS
+    needs: [gates-go, gates-frontend]
     runs-on: macos-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Get version from tag
         id: version
@@ -133,19 +284,19 @@ jobs:
           fi
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
-          version: 10
+          version: ${{ env.PNPM_VERSION }}
 
       - name: Get pnpm store directory
         run: |
@@ -153,23 +304,20 @@ jobs:
 
       - name: Setup pnpm cache
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('frontend/pnpm-lock.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      - name: Run backend tests
-        run: go test ./backend/...
-
       - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
 
       - name: Install frontend dependencies
         working-directory: frontend
         run: |
-          pnpm install
+          pnpm install --frozen-lockfile
           pnpm run generate-icon
 
       - name: Build application
@@ -194,7 +342,7 @@ jobs:
           hdiutil create -volname Kazoo -srcfolder dmg-staging -ov -format UDZO dist/Kazoo.dmg
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-portable
           path: dist/Kazoo.dmg
@@ -202,6 +350,7 @@ jobs:
 
   build-linux:
     name: Build Linux (${{ matrix.display_name }})
+    needs: [gates-go, gates-frontend]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -225,7 +374,7 @@ jobs:
             pkgconfig_dir: /usr/lib/aarch64-linux-gnu/pkgconfig
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Get version from tag
         id: version
@@ -249,19 +398,19 @@ jobs:
           fi
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
-          version: 10
+          version: ${{ env.PNPM_VERSION }}
 
       - name: Get pnpm store directory
         run: |
@@ -269,7 +418,7 @@ jobs:
 
       - name: Setup pnpm cache
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('frontend/pnpm-lock.yaml') }}
@@ -284,16 +433,13 @@ jobs:
           # Create symlink for webkit2gtk-4.0 -> webkit2gtk-4.1 (Ubuntu 24.04 compatibility)
           sudo ln -sf "${{ matrix.pkgconfig_dir }}/webkit2gtk-4.1.pc" "${{ matrix.pkgconfig_dir }}/webkit2gtk-4.0.pc"
 
-      - name: Run backend tests
-        run: go test ./backend/...
-
       - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
 
       - name: Install frontend dependencies
         working-directory: frontend
         run: |
-          pnpm install
+          pnpm install --frozen-lockfile
           pnpm run generate-icon
 
       - name: Build application
@@ -305,7 +451,7 @@ jobs:
 
       - name: Cache appimagetool
         id: cache-appimagetool
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: appimagetool
           key: appimagetool-${{ matrix.appimagetool_arch }}-v2
@@ -372,7 +518,7 @@ jobs:
           ARCH=${{ matrix.appimage_arch }} ./appimagetool --no-appstream AppDir "dist/${{ matrix.output_name }}"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/${{ matrix.output_name }}
@@ -387,7 +533,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Get version from tag
         id: version
@@ -396,7 +542,7 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -404,7 +550,7 @@ jobs:
         run: ls -R artifacts
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
 
@@ -428,7 +574,7 @@ jobs:
           cat release/SHA256SUMS
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           draft: true
           prerelease: false

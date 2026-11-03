@@ -25,6 +25,7 @@ import {
 import { openSpotifyPlaylistView, takePendingLibraryRoute } from "@/lib/page-links";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
 import { fetchSpotifyMetadata } from "@/lib/api";
+import type { TrackMetadata } from "@/types/api";
 import { backend } from "../../wailsjs/go/models";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import { playQueue, addToQueue, toPlayerTrack } from "@/lib/player";
@@ -130,13 +131,15 @@ function labelFor(r: Route): string {
 // Bump artVersion (via bustArt) after cover/photo edits to refresh URLs.
 let artVersion = 1;
 function bustArt() { artVersion++; }
-export function coverURL(path: string, size = 320): string {
+function coverURL(path: string, size = 320): string {
     return `/cover?path=${encodeURIComponent(path)}&s=${size}&v=${artVersion}`;
 }
 
 function Cover({ path, circle, size = 320 }: { path: string; circle?: boolean; size?: number }) {
     const [failed, setFailed] = useState(false);
-    useEffect(() => { setFailed(false); }, [path]);
+    // A new path gets a fresh load attempt (reset during render).
+    const [shownPath, setShownPath] = useState(path);
+    if (shownPath !== path) { setShownPath(path); setFailed(false); }
     const r = circle ? "rounded-full" : "rounded-md";
     if (!path || failed) {
         return (
@@ -173,7 +176,9 @@ async function queueArtistTracks(name: string) {
 
 function ArtistCover({ name, fallback, circle }: { name: string; fallback: string; circle?: boolean }) {
     const [failed, setFailed] = useState(false);
-    useEffect(() => { setFailed(false); }, [name]);
+    // A new artist gets a fresh load attempt (reset during render).
+    const [shownName, setShownName] = useState(name);
+    if (shownName !== name) { setShownName(name); setFailed(false); }
     if (failed) return <Cover path={fallback} circle={circle} />;
     const r = circle ? "rounded-full" : "rounded-md";
     return <img src={`/artistart?name=${encodeURIComponent(name)}&v=${artVersion}`} alt="" loading="lazy" decoding="async"
@@ -222,7 +227,7 @@ export function LibraryPage() {
     // (idempotent — hovering the same spot always yields the same order), and
     // hold off while the previous slide animation is still playing. Both stop
     // the rapid flip-flopping a naive swap-on-dragover causes.
-    const reorderPills = (targetId: string, clientX: number) => {
+    const reorderPills = useCallback((targetId: string, clientX: number) => {
         const from = dragPill.current;
         if (!from || from === targetId) return;
         if (performance.now() - lastPillMove.current < 200) return;
@@ -248,7 +253,7 @@ export function LibraryPage() {
             next.splice(Math.min(insert, next.length), 0, moved);
             return next;
         });
-    };
+    }, [pills]);
     useLayoutEffect(() => {
         const before = pillRectsBefore.current;
         if (!before) return;
@@ -276,18 +281,6 @@ export function LibraryPage() {
             return prev;
         });
     };
-    // Sidebar "Library" clicked while already here → back to the root view,
-    // with the first pill selected to match.
-    useEffect(() => {
-        const onHome = () => {
-            const first = orderedPillList()[0];
-            setSearch("");
-            setActiveRootId(first.id);
-            setStack([first.root]);
-        };
-        window.addEventListener("kazoo:library-home", onHome);
-        return () => window.removeEventListener("kazoo:library-home", onHome);
-    }, []);
     const route = stack[stack.length - 1];
     const [activeRootId, setActiveRootId] = useState(() => savedNav?.activeRootId ?? orderedPillList()[0].id);
 
@@ -311,6 +304,18 @@ export function LibraryPage() {
     const [nameDialog, setNameDialog] = useState<{ title: string; value: string; submit: (v: string) => void } | null>(null);
 
     const [search, setSearch] = useState(savedNav?.search ?? "");
+    // Sidebar "Library" clicked while already here → back to the root view,
+    // with the first pill selected to match.
+    useEffect(() => {
+        const onHome = () => {
+            const first = orderedPillList()[0];
+            setSearch("");
+            setActiveRootId(first.id);
+            setStack([first.root]);
+        };
+        window.addEventListener("kazoo:library-home", onHome);
+        return () => window.removeEventListener("kazoo:library-home", onHome);
+    }, []);
     useEffect(() => {
         savedNav = { stack, activeRootId, search };
     }, [stack, activeRootId, search]);
@@ -584,7 +589,11 @@ export function LibraryPage() {
 
     useEffect(() => { load(); }, [load]);
     useEffect(() => { loadStats(); }, [loadStats]);
-    useEffect(() => { setSel(new Set()); setSelKind(""); lastIdx.current = -1; }, [stack]);
+    // Navigating clears the selection (reset during render) and its
+    // shift-click anchor.
+    const [selStack, setSelStack] = useState(stack);
+    if (selStack !== stack) { setSelStack(stack); setSel(new Set()); setSelKind(""); }
+    useEffect(() => { lastIdx.current = -1; }, [stack]);
     useEffect(() => {
         const off = EventsOn("library:scan-progress", (p: { done: number; total: number }) => setProgress(p));
         return () => { off(); };
@@ -596,6 +605,9 @@ export function LibraryPage() {
     }, []);
 
     const loadFolders = useCallback(async () => { try { setFolders(await GetLibraryFolders()); } catch { /* */ } }, []);
+    // loadFolders sets state only after its await; the rule counts any setState
+    // reachable from the effect as synchronous.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     useEffect(() => { if (foldersOpen) loadFolders(); }, [foldersOpen, loadFolders]);
 
     // Post-scan Spotify enrichment (Plex-style agent pass): fill missing artist
@@ -1031,9 +1043,9 @@ export function LibraryPage() {
                                         {route.album.albumArtist}
                                     </button>
                                     {route.album.year ? ` · ${route.album.year}` : ""} · {plural(albumTracks.length, "song")}
-                                    {(route.album as any).totalTracks > albumTracks.length && (
-                                        <span className="ml-2 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none bg-amber-500/15 text-amber-500" title={`This release has ${(route.album as any).totalTracks} tracks; you have ${albumTracks.length}.`}>
-                                            Incomplete · {albumTracks.length}/{(route.album as any).totalTracks}
+                                    {route.album.totalTracks > albumTracks.length && (
+                                        <span className="ml-2 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none bg-amber-500/15 text-amber-500" title={`This release has ${route.album.totalTracks} tracks; you have ${albumTracks.length}.`}>
+                                            Incomplete · {albumTracks.length}/{route.album.totalTracks}
                                         </span>
                                     )}
                                 </div>
@@ -1135,8 +1147,10 @@ function fmtBytes(n: number): string {
 function TrackInfoDialog({ trackId, onClose }: { trackId: number | null; onClose: () => void }) {
     const serveCaps = useServeCapabilities();
     const [details, setDetails] = useState<backend.TrackDetails | null>(null);
+    // Closing the dialog drops the details (during render).
+    if (trackId == null && details !== null) setDetails(null);
     useEffect(() => {
-        if (trackId == null) { setDetails(null); return; }
+        if (trackId == null) return;
         let alive = true;
         GetTrackDetails(trackId).then((d) => { if (alive) setDetails(d); }).catch((e) => { toast.error(`${e}`); onClose(); });
         return () => { alive = false; };
@@ -1237,7 +1251,9 @@ function BioText({ text, limit, className, buttonClass, scrollWhenExpanded }: {
     text: string; limit: number; className: string; buttonClass: string; scrollWhenExpanded?: boolean;
 }) {
     const [expanded, setExpanded] = useState(false);
-    useEffect(() => { setExpanded(false); }, [text]);
+    // New text starts collapsed (reset during render).
+    const [shownText, setShownText] = useState(text);
+    if (shownText !== text) { setShownText(text); setExpanded(false); }
     if (!text) return null;
     const needsClamp = text.length > limit;
     const shown = !needsClamp || expanded ? text : text.slice(0, limit).trimEnd() + "…";
@@ -1265,7 +1281,11 @@ function ArtistView({ releases, name, bust, onOpenAlbum, onAllSongs, onArtist, o
     const [bannerRatio, setBannerRatio] = useState<number | null>(null);
     const [bio, setBio] = useState("");
     const [topTracks, setTopTracks] = useState<backend.ArtistTopTrack[]>([]);
-    const [spotifyPlaylists, setSpotifyPlaylists] = useState<backend.ProfilePlaylist[]>([]);
+    // Tagged with their artist: a new artist clears them during render, and an
+    // answer for any other artist is never shown.
+    const [artistPlaylists, setArtistPlaylists] = useState<{ name: string; playlists: backend.ProfilePlaylist[] }>({ name, playlists: [] });
+    if (artistPlaylists.name !== name) setArtistPlaylists({ name, playlists: [] });
+    const spotifyPlaylists = artistPlaylists.name === name ? artistPlaylists.playlists : [];
     const [enriching, setEnriching] = useState(false);
     const { handleDownloadTrack, handleDownloadAll, downloadingTrack } = useDownload();
     const downloadPopular = (t: backend.ArtistTopTrack) => {
@@ -1290,7 +1310,7 @@ function ArtistView({ releases, name, bust, onOpenAlbum, onAllSongs, onArtist, o
         setDlRel((prev) => new Set(prev).add(r.id));
         try {
             const meta = await fetchSpotifyMetadata(r.url, false, 0, 300);
-            const list = ("track_list" in meta ? (meta as any).track_list : []) as any[];
+            const list: TrackMetadata[] = "track_list" in meta ? meta.track_list : [];
             if (!list.length) { toast.error(`No tracks found for ${r.name}`); return; }
             await handleDownloadAll(list, r.name);
         } catch (e) { toast.error(`${e}`); }
@@ -1320,7 +1340,7 @@ function ArtistView({ releases, name, bust, onOpenAlbum, onAllSongs, onArtist, o
         if (t.spotifyId) {
             try {
                 const meta = await fetchSpotifyMetadata(`https://open.spotify.com/track/${t.spotifyId}`, false, 0, 10);
-                const albumId = ("track" in meta && meta.track) ? (meta.track as any).album_id : "";
+                const albumId = ("track" in meta && meta.track) ? meta.track.album_id : "";
                 if (albumId) {
                     window.dispatchEvent(new CustomEvent("kazoo:fetch-url", { detail: `https://open.spotify.com/album/${albumId}` }));
                     return;
@@ -1345,8 +1365,7 @@ function ArtistView({ releases, name, bust, onOpenAlbum, onAllSongs, onArtist, o
     }, [name]);
     useEffect(() => {
         let alive = true;
-        setSpotifyPlaylists([]);
-        GetArtistSpotifyPlaylists(name).then((p) => { if (alive) setSpotifyPlaylists(p || []); }).catch(() => { });
+        GetArtistSpotifyPlaylists(name).then((p) => { if (alive) setArtistPlaylists({ name, playlists: p || [] }); }).catch(() => { });
         return () => { alive = false; };
     }, [name]);
     useEffect(() => {
@@ -1535,9 +1554,9 @@ function ArtistView({ releases, name, bust, onOpenAlbum, onAllSongs, onArtist, o
                                             : <div className="h-11 w-11 rounded bg-muted shrink-0" />}
                                         <div className="min-w-0 flex-1">
                                             <div className="text-sm truncate">{r.name}
-                                                {(r as any).haveTracks > 0 && (
+                                                {r.haveTracks > 0 && (
                                                     <span className="ml-2 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none bg-amber-500/15 text-amber-500">
-                                                        Incomplete · {(r as any).haveTracks}/{r.totalTracks}
+                                                        Incomplete · {r.haveTracks}/{r.totalTracks}
                                                     </span>
                                                 )}
                                             </div>
@@ -1718,7 +1737,9 @@ function SongList({ tracks, numbered, onAction, onPlay, playlists, playlistId, s
     // opening the view doesn't stall on a giant initial render.
     const CHUNK = 250;
     const [visibleCount, setVisibleCount] = useState(CHUNK);
-    useEffect(() => { setVisibleCount(CHUNK); }, [tracks]);
+    // A new list starts from the first chunk again (reset during render).
+    const [chunkedTracks, setChunkedTracks] = useState(tracks);
+    if (chunkedTracks !== tracks) { setChunkedTracks(tracks); setVisibleCount(CHUNK); }
     const sentinelRef = useRef<HTMLDivElement | null>(null);
     useEffect(() => {
         const el = sentinelRef.current;
@@ -1743,7 +1764,7 @@ function SongList({ tracks, numbered, onAction, onPlay, playlists, playlistId, s
                         <div className="flex items-center gap-1.5 min-w-0">
                             <span className="truncate font-medium">{t.title}<span className="text-muted-foreground">{featuring(t)}</span></span>
                             <QualityStamp codec={t.codec} sampleRate={t.sampleRate} bitrate={t.bitrate} className="shrink-0" />
-                            {(t as any).borrowed && <span className="shrink-0 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none bg-primary/10 text-primary" title={`File lives on "${t.album}"`}>Linked</span>}
+                            {t.borrowed && <span className="shrink-0 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none bg-primary/10 text-primary" title={`File lives on "${t.album}"`}>Linked</span>}
                         </div>
                         <div className="truncate text-xs text-muted-foreground">{t.artist}</div>
                     </div>
@@ -1754,7 +1775,7 @@ function SongList({ tracks, numbered, onAction, onPlay, playlists, playlistId, s
             <ContextMenuContent className="w-52">
                 <ContextMenuItem onSelect={() => onPlay(i)}><Play className="h-4 w-4 mr-2" /> Play</ContextMenuItem>
                 <ContextMenuItem onSelect={() => onAction("queue", t)}><ListEnd className="h-4 w-4 mr-2" /> Add to queue</ContextMenuItem>
-                {(t as any).borrowed && <ContextMenuItem onSelect={() => onAction("materialize", t)} title="The file lives in another album's folder — make this album a real copy (no re-download)"><Copy className="h-4 w-4 mr-2" /> Copy into this album</ContextMenuItem>}
+                {t.borrowed && <ContextMenuItem onSelect={() => onAction("materialize", t)} title="The file lives in another album's folder — make this album a real copy (no re-download)"><Copy className="h-4 w-4 mr-2" /> Copy into this album</ContextMenuItem>}
                 <ContextMenuSeparator />
                 <ContextMenuItem onSelect={() => onAction("metadata", t)}><Pencil className="h-4 w-4 mr-2" /> Metadata</ContextMenuItem>
                 <ContextMenuSub>
@@ -1942,9 +1963,15 @@ function TrackEditor({ ids, onClose, onSaved }: { ids: number[] | null; onClose:
     const [changed, setChanged] = useState<Set<string>>(new Set());
     const [art, setArt] = useState<ArtChoice>(null);
     const [saving, setSaving] = useState(false);
+    // A new selection (or closing) clears the form during render.
+    const [editedIds, setEditedIds] = useState(ids);
+    if (editedIds !== ids) {
+        setEditedIds(ids);
+        setM(null);
+        if (ids) { setArt(null); setChanged(new Set()); }
+    }
     useEffect(() => {
-        if (!ids) { setM(null); return; }
-        setM(null); setArt(null); setChanged(new Set());
+        if (!ids) return;
         GetCommonMetadata(ids).then((cm) => { setM(cm.meta); setMixed(new Set(cm.mixed)); })
             .catch((e) => { toast.error(`${e}`); onClose(); });
     }, [ids]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2024,9 +2051,15 @@ function ArtistEditor({ name, onClose, onSaved }: { name: string | null; onClose
     const [changed, setChanged] = useState<Set<string>>(new Set());
     const [saving, setSaving] = useState(false);
     const [locks, setLocks] = useState<string[]>([]);
+    // A new artist (or closing) clears the form during render.
+    const [editedName, setEditedName] = useState(name);
+    if (editedName !== name) {
+        setEditedName(name);
+        setMeta(null);
+        if (name) { setChanged(new Set()); setArt(null); setBanner(null); setLocks([]); }
+    }
     useEffect(() => {
-        if (!name) { setMeta(null); return; }
-        setMeta(null); setChanged(new Set()); setArt(null); setBanner(null); setLocks([]);
+        if (!name) return;
         GetArtistMeta(name).then((m) => { setMeta(m); setNewName(m.name); setGenre(m.genre); setBio(m.bio); })
             .catch((e) => { toast.error(`${e}`); onClose(); });
         GetArtistLocks(name).then((l) => setLocks(l || [])).catch(() => { });
@@ -2111,12 +2144,21 @@ function MatchDialog({ name, onClose, onMatched }: { name: string | null; onClos
     const [searching, setSearching] = useState(false);
     const [applying, setApplying] = useState<string | null>(null);
     const timer = useRef<number | null>(null);
+    // Opening for an artist seeds the search with its name, and an empty
+    // query clears the results; both happen during render.
+    const [seededName, setSeededName] = useState<string | null>(null);
+    const [searchedFor, setSearchedFor] = useState<{ query: string; name: string | null } | null>(null);
+    let nextQuery = query;
+    if (seededName !== name) {
+        setSeededName(name);
+        if (name) { nextQuery = name; setQuery(name); setResults([]); setApplying(null); }
+    }
+    if (searchedFor === null || searchedFor.query !== nextQuery || searchedFor.name !== name) {
+        setSearchedFor({ query: nextQuery, name });
+        if (!name || !nextQuery.trim()) setResults([]);
+    }
     useEffect(() => {
-        if (!name) return;
-        setQuery(name); setResults([]); setApplying(null);
-    }, [name]);
-    useEffect(() => {
-        if (!name || !query.trim()) { setResults([]); return; }
+        if (!name || !query.trim()) return;
         if (timer.current) window.clearTimeout(timer.current);
         timer.current = window.setTimeout(async () => {
             setSearching(true);
@@ -2177,8 +2219,10 @@ function MatchDialog({ name, onClose, onMatched }: { name: string | null; onClos
 }
 
 function NameDialog({ data, onClose }: { data: { title: string; value: string; submit: (v: string) => void } | null; onClose: () => void }) {
-    const [value, setValue] = useState("");
-    useEffect(() => { setValue(data?.value || ""); }, [data]);
+    const [value, setValue] = useState(data?.value || "");
+    // New dialog data resets the field (during render).
+    const [shownData, setShownData] = useState(data);
+    if (shownData !== data) { setShownData(data); setValue(data?.value || ""); }
     if (!data) return null;
     const submit = () => { const v = value.trim(); if (v) data.submit(v); onClose(); };
     return (
@@ -2205,9 +2249,14 @@ function CreditRow({ label, value }: { label: string; value: string }) {
 function CreditsDialog({ track, onClose }: { track: Track | null; onClose: () => void }) {
     const [credits, setCredits] = useState<backend.Credit[]>([]);
     const [loading, setLoading] = useState(false);
+    // A new track clears the old credits and shows the spinner (during render).
+    const [creditsTrack, setCreditsTrack] = useState<Track | null>(null);
+    if (creditsTrack !== track) {
+        setCreditsTrack(track);
+        if (track) { setCredits([]); setLoading(true); }
+    }
     useEffect(() => {
         if (!track) return;
-        setCredits([]); setLoading(true);
         GetTrackCredits(track.path).then(setCredits).catch(() => setCredits([])).finally(() => setLoading(false));
     }, [track]);
 

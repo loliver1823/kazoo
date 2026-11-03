@@ -4,7 +4,7 @@ import { Input } from "@/components/ui/input";
 import { InputWithContext } from "@/components/ui/input-with-context";
 import { CloudDownload, XCircle, Link, Search, ChevronDown, ArrowUpDown, Check, } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
-import { SearchSpotify, SearchSpotifyByType, SearchSpotifyProfiles, GetUserPlaylists, SearchQobuzTracks } from "../../wailsjs/go/main/App";
+import { SearchSpotify, SearchSpotifyByType, SearchSpotifyProfiles, GetUserPlaylists, SearchQobuzTracks, SearchQobuzArtists } from "../../wailsjs/go/main/App";
 import { BrowserOpenURL } from "../../wailsjs/runtime/runtime";
 import { useDownload } from "@/hooks/useDownload";
 import { openSpotifyPlaylistView } from "@/lib/page-links";
@@ -15,6 +15,7 @@ import { QualityBadge } from "@/components/QualityBadge";
 import { useTypingEffect } from "@/hooks/useTypingEffect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
+import { getSearchCache, setSearchCache, type ResultTab, type SearchSource } from "@/lib/search-cache";
 const FETCH_PLACEHOLDERS = [
     "https://open.spotify.com/track/...",
     "https://open.spotify.com/album/...",
@@ -29,7 +30,6 @@ const SEARCH_PLACEHOLDERS = [
     "Joji",
     "Die For You",
 ];
-type ResultTab = "tracks" | "albums" | "artists" | "playlists" | "profiles" | "podcasts" | "audiobooks";
 const SEARCH_LIMIT = 50;
 interface SearchBarProps {
     url: string;
@@ -43,35 +43,9 @@ interface SearchBarProps {
     onBrowseQobuzArtist?: (name: string) => void;
 }
 
-type SearchSource = "spotify" | "qobuz";
-
-// Search state survives page switches (e.g. opening a playlist and coming
-// back) — the component unmounts, so results are cached at module level.
-let searchCache: {
-    query: string;
-    lastSearchedQuery: string;
-    results: backend.SearchResponse | null;
-    profiles: backend.SpotifyProfile[];
-    profileView: { profile: backend.SpotifyProfile; items: backend.ProfilePlaylist[] | null } | null;
-    activeTab: ResultTab;
-    hasMore: Record<ResultTab, boolean>;
-    source: SearchSource;
-    qobuzTracks: backend.QobuzSearchTrack[];
-    qobuzArtists: backend.QobuzArtistHit[];
-} | null = null;
-
-// True when there are cached search results to return to — used by the
-// back button on fetched items to land on the results instead of fetch mode.
-export function hasCachedSearchResults(): boolean {
-    if (!searchCache)
-        return false;
-    const r = searchCache.results;
-    return !!(r && (r.tracks?.length || r.albums?.length || r.artists?.length || r.playlists?.length))
-        || searchCache.profiles.length > 0
-        || searchCache.qobuzTracks.length > 0;
-}
 
 export function SearchBar({ url, loading, onUrlChange, onFetch, onFetchUrl, searchMode, onSearchModeChange, onBrowseQobuzArtist, }: SearchBarProps) {
+    const searchCache = getSearchCache();
     const [searchQuery, setSearchQuery] = useState(searchCache?.query ?? "");
     const [searchResults, setSearchResults] = useState<backend.SearchResponse | null>(searchCache?.results ?? null);
     const [resultFilter, setResultFilter] = useState("");
@@ -128,7 +102,7 @@ export function SearchBar({ url, loading, onUrlChange, onFetch, onFetchUrl, sear
         return list;
     }, [qobuzTracks, resultFilter, qobuzSort]);
     useEffect(() => {
-        searchCache = { query: searchQuery, lastSearchedQuery, results: searchResults, profiles, profileView, activeTab, hasMore, source: searchSource, qobuzTracks, qobuzArtists };
+        setSearchCache({ query: searchQuery, lastSearchedQuery, results: searchResults, profiles, profileView, activeTab, hasMore, source: searchSource, qobuzTracks, qobuzArtists });
     }, [searchQuery, lastSearchedQuery, searchResults, profiles, profileView, activeTab, hasMore, searchSource, qobuzTracks, qobuzArtists]);
     const [showInvalidUrlDialog, setShowInvalidUrlDialog] = useState(false);
     const [invalidUrl, setInvalidUrl] = useState("");
@@ -152,7 +126,7 @@ export function SearchBar({ url, loading, onUrlChange, onFetch, onFetchUrl, sear
                 try {
                     const [r, arts] = await Promise.all([
                         SearchQobuzTracks(searchQuery),
-                        (window as any)["go"]["main"]["App"]["SearchQobuzArtists"](searchQuery).catch(() => []),
+                        SearchQobuzArtists(searchQuery).catch((): backend.QobuzArtistHit[] => []),
                     ]);
                     setQobuzTracks(r || []);
                     setQobuzArtists(arts || []);
