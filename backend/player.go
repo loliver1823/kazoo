@@ -249,35 +249,39 @@ func ensureCoverThumb(audioPath string, size int) string {
 		}
 	}
 
-	img, _, err := SafeDecode(data)
-	if err != nil {
-		// Undecodable, oversized, or truncated — refuse to serve.
-		return ""
-	}
-	b := img.Bounds()
-	wpx, hpx := b.Dx(), b.Dy()
-	if wpx > size || hpx > size {
-		scale := float64(size) / float64(wpx)
-		if hpx > wpx {
-			scale = float64(size) / float64(hpx)
-		}
-		nw, nh := int(float64(wpx)*scale+0.5), int(float64(hpx)*scale+0.5)
-		dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
-		xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
-		img = dst
-	}
+	// Decode, scale and encode while holding the decode slot, so the full-
+	// size pixels never outlive the concurrency bound. Undecodable,
+	// oversized, over-budget or truncated art is refused.
 	tmp := out + ".part"
-	f, err := os.Create(tmp)
+	_, _, err = withDecodedImage(data, func(img image.Image, _ string) error {
+		b := img.Bounds()
+		wpx, hpx := b.Dx(), b.Dy()
+		if wpx > size || hpx > size {
+			scale := float64(size) / float64(wpx)
+			if hpx > wpx {
+				scale = float64(size) / float64(hpx)
+			}
+			nw, nh := max(1, int(float64(wpx)*scale+0.5)), max(1, int(float64(hpx)*scale+0.5))
+			dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+			xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
+			img = dst
+		}
+		f, err := os.Create(tmp)
+		if err != nil {
+			return err
+		}
+		if err := jpeg.Encode(f, img, &jpeg.Options{Quality: 82}); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
+	})
 	if err != nil {
-		return ""
-	}
-	if err := jpeg.Encode(f, img, &jpeg.Options{Quality: 82}); err != nil {
-		f.Close()
 		os.Remove(tmp)
 		return ""
 	}
-	f.Close()
 	if os.Rename(tmp, out) != nil {
+		os.Remove(tmp)
 		return ""
 	}
 	return out

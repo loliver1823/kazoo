@@ -45,10 +45,9 @@ const (
 
 	// MaxImagePixels is the total pixel budget (width × height) the
 	// decoder will accept. Album art tops out around 3000×3000 (9 MP);
-	// 36 megapixels (≈ 144 MB at RGBA) provides headroom for oversized
-	// scans while keeping single-image memory bounded. With concurrent
-	// requests each allocating one decode buffer, 144 MB is manageable
-	// on any desktop — 10 concurrent decodes use under 1.5 GB.
+	// 36 MP leaves headroom for oversized scans. The pixel count alone does
+	// NOT bound decoder memory (bytes per pixel vary from 1 to ~24 by
+	// format); that is MaxImageDecodeBytes' job, see image_decode_budget.go.
 	MaxImagePixels int64 = 36_000_000
 )
 
@@ -97,9 +96,18 @@ func ImageFormatMIME(format string) string { return allowedImageFormats[format].
 func ImageFormatExt(format string) string { return allowedImageFormats[format].ext }
 
 // imageDataURL builds a data: URL whose MIME type comes from the validated
-// format, never from a file name or a sniffing heuristic.
+// format, never from a file name or a sniffing heuristic. The base64 text is
+// streamed into one pre-sized buffer, so the URL costs a single 4/3 x len
+// allocation (EncodeToString plus concatenation made three copies).
 func imageDataURL(format string, data []byte) string {
-	return "data:" + ImageFormatMIME(format) + ";base64," + base64.StdEncoding.EncodeToString(data)
+	prefix := "data:" + ImageFormatMIME(format) + ";base64,"
+	var sb strings.Builder
+	sb.Grow(len(prefix) + base64.StdEncoding.EncodedLen(len(data)))
+	sb.WriteString(prefix)
+	enc := base64.NewEncoder(base64.StdEncoding, &sb)
+	enc.Write(data) // writes to a strings.Builder cannot fail
+	enc.Close()
+	return sb.String()
 }
 
 // SafeDecodeConfig reads an image header and validates its format against
@@ -117,24 +125,28 @@ func SafeDecodeConfig(data []byte) (image.Config, string, error) {
 	if err := CheckImageConfig(cfg); err != nil {
 		return cfg, format, err
 	}
+	if err := checkDecodeBudget(data, cfg, format); err != nil {
+		return cfg, format, err
+	}
 	return cfg, format, nil
 }
 
-// SafeDecode fully decodes image bytes after validating the header
-// dimensions. A successful return means the image is complete, well-formed,
-// and within resource limits. This is the ONLY image.Decode wrapper that
-// should be used in the application — calling image.Decode directly bypasses
-// safety checks.
+// SafeDecode fully decodes image bytes after SafeDecodeConfig's checks. A
+// successful return means the image is complete, well-formed, and within
+// resource limits. The decode-concurrency slot is released when SafeDecode
+// returns, so code that keeps working with the pixels (resizing, encoding)
+// should use withDecodedImage instead, which holds the slot for that work.
+// Nothing in the application may call image.Decode directly.
 func SafeDecode(data []byte) (image.Image, string, error) {
-	_, format, err := SafeDecodeConfig(data)
+	var out image.Image
+	_, format, err := withDecodedImage(data, func(img image.Image, _ string) error {
+		out = img
+		return nil
+	})
 	if err != nil {
 		return nil, format, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, format, fmt.Errorf("image decode failed (truncated or corrupt): %w", err)
-	}
-	return img, format, nil
+	return out, format, nil
 }
 
 // SafeDecodeReader reads up to maxBytes from r into memory, then decodes
@@ -356,15 +368,8 @@ func ReadImageDataURL(path string) (string, error) {
 // config and format. Use this to gate persistence — never write image bytes
 // to a final destination without a successful call to this function.
 func ValidateImageBytes(data []byte) (image.Config, string, error) {
-	cfg, format, err := SafeDecodeConfig(data)
-	if err != nil {
-		return cfg, format, err
-	}
 	// Full decode proves the image is not truncated or corrupt.
-	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
-		return cfg, format, fmt.Errorf("image decode failed (truncated or corrupt): %w", err)
-	}
-	return cfg, format, nil
+	return withDecodedImage(data, nil)
 }
 
 // LimitedCopy copies from src to dst with a byte limit. Returns an error if

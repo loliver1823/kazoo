@@ -148,19 +148,19 @@ func ResizeImageForIcon(sourcePath string, iconSize int) (string, error) {
 		iconSize = 256
 	}
 
-	in, err := os.Open(sourcePath)
+	data, err := ReadLocalImageBytes(sourcePath, MaxImageFileBytes)
 	if err != nil {
-		return "", fmt.Errorf("failed to open source image: %w", err)
+		return "", fmt.Errorf("failed to read source image: %w", err)
 	}
-	defer in.Close()
 
-	srcImage, _, err := SafeDecodeReader(in, MaxImageFileBytes)
-	if err != nil {
+	// Scale while holding the decode slot (see withDecodedImage).
+	dst := image.NewRGBA(image.Rect(0, 0, iconSize, iconSize))
+	if _, _, err := withDecodedImage(data, func(srcImage image.Image, _ string) error {
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), srcImage, srcImage.Bounds(), xdraw.Over, nil)
+		return nil
+	}); err != nil {
 		return "", fmt.Errorf("failed to decode source image: %w", err)
 	}
-
-	dst := image.NewRGBA(image.Rect(0, 0, iconSize, iconSize))
-	xdraw.CatmullRom.Scale(dst, dst.Bounds(), srcImage, srcImage.Bounds(), xdraw.Over, nil)
 
 	tmpFile, err := os.CreateTemp("", "kazoo-resized-icon-*.png")
 	if err != nil {

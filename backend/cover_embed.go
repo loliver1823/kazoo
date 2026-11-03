@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"os"
 	"os/exec"
@@ -76,25 +77,29 @@ func loadImageBytes(source string) ([]byte, string, error) {
 // is rejected, and when declared is non-empty (an HTTP Content-Type) the
 // decoded format must match it.
 func toEmbeddable(data []byte, declared string) ([]byte, string, error) {
-	_, format, err := SafeDecode(data)
+	var transcoded []byte
+	_, format, err := withDecodedImage(data, func(img image.Image, format string) error {
+		if err := checkDeclaredFormat(declared, format); err != nil {
+			return err
+		}
+		if format == "jpeg" || format == "png" {
+			return nil
+		}
+		// WebP/GIF: encode the image decoded above; no second decode.
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
+			return err
+		}
+		transcoded = buf.Bytes()
+		return nil
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	if err := checkDeclaredFormat(declared, format); err != nil {
-		return nil, "", err
+	if transcoded != nil {
+		return transcoded, "image/jpeg", nil
 	}
-	switch format {
-	case "jpeg", "png":
-		return data, ImageFormatMIME(format), nil
-	default:
-		// Re-decode for the pixel data (SafeDecode already proved it's valid).
-		img, _, _ := SafeDecode(data)
-		var buf bytes.Buffer
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
-			return nil, "", err
-		}
-		return buf.Bytes(), "image/jpeg", nil
-	}
+	return data, ImageFormatMIME(format), nil
 }
 
 // GetImageInfo loads an image (path or URL) and returns its resolution, format,
