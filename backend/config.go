@@ -82,6 +82,7 @@ func SanitizeSettingsMap(settings map[string]interface{}) map[string]interface{}
 	sanitized["customTidalApi"] = customAPI
 	sanitized["downloader"] = sanitizeDownloaderValue(sanitized["downloader"])
 	sanitized["autoOrder"] = sanitizeAutoOrderValue(sanitized["autoOrder"])
+	applyLegacyFilenameFormat(sanitized)
 	applyNamingDefaults(sanitized)
 	applyFilenameDiscPrefixDefault(sanitized)
 
@@ -117,6 +118,45 @@ func applyNamingDefaults(settings map[string]interface{}) {
 			settings[key] = def
 		}
 	}
+}
+
+// legacyFilenamePresets maps the pre-template "filenameFormat" setting to
+// the preset (and template) that names files identically. The old
+// trackNumber flag prefixed "NN. ", which a template only does through
+// {track}, so it selects the numbered variant.
+var legacyFilenamePresets = map[string]struct {
+	plain, numbered       string
+	plainTpl, numberedTpl string
+}{
+	"title-artist": {"title-artist", "track-title-artist", "{title} - {artist}", "{track}. {title} - {artist}"},
+	"artist-title": {"artist-title", "track-artist-title", "{artist} - {title}", "{track}. {artist} - {title}"},
+	"title":        {"title", "track-title", "{title}", "{track}. {title}"},
+}
+
+// applyLegacyFilenameFormat migrates a config that still has only the old
+// "filenameFormat" key. It mirrors normalizeSettingsPayload in
+// frontend/src/lib/settings.ts (shared cases in
+// testdata/legacy_filename_migrations.json): the queue and organizer read
+// config.json directly, so without this they would name files by the
+// default template while Settings showed the user's legacy choice. A
+// stored filenamePreset means the migration already happened; an unknown
+// value is not guessed at and the default template applies.
+func applyLegacyFilenameFormat(settings map[string]interface{}) {
+	if _, migrated := settings["filenamePreset"]; migrated {
+		return
+	}
+	format, _ := settings["filenameFormat"].(string)
+	legacy, ok := legacyFilenamePresets[format]
+	if !ok {
+		return
+	}
+	if numbered, _ := settings["trackNumber"].(bool); numbered {
+		settings["filenamePreset"] = legacy.numbered
+		settings["filenameTemplate"] = legacy.numberedTpl
+		return
+	}
+	settings["filenamePreset"] = legacy.plain
+	settings["filenameTemplate"] = legacy.plainTpl
 }
 
 // Filename templates before and after the disc/track prefix became default.
