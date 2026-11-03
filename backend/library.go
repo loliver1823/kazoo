@@ -362,7 +362,14 @@ func commonDir(a, b string) string {
 			break
 		}
 	}
-	return strings.Join(out, sep)
+	common := strings.Join(out, sep)
+	// Two folders on different top-level directories of one drive share
+	// only "C:", which on Windows means "the current directory on C:" — the
+	// common root is the drive root, C:\.
+	if v := filepath.VolumeName(common); v != "" && v == common && len(v) == 2 && v[1] == ':' {
+		common += sep
+	}
+	return common
 }
 
 func tagFirst(m map[string][]string, key string) string {
