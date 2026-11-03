@@ -6,7 +6,6 @@ package backend
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"image/jpeg"
@@ -93,26 +92,25 @@ func toEmbeddable(data []byte) ([]byte, string, error) {
 }
 
 // GetImageInfo loads an image (path or URL) and returns its resolution, format,
-// and a data URL for preview. Dimensions are validated to reject oversized
-// or decompression-bomb images (AUD-004/AUD-019).
+// and a data URL for preview. The bytes are fully decoded (ValidateImageBytes)
+// before anything is returned, so a header-valid but truncated or corrupt
+// image is rejected instead of being sent to the WebView, and the data URL's
+// MIME type is the validated format's (AUD-004/AUD-019).
 func GetImageInfo(source string) (ImageInfo, error) {
-	var info ImageInfo
 	data, err := loadImageBytes(source)
 	if err != nil {
-		return info, err
+		return ImageInfo{}, err
 	}
-	cfg, format, err := SafeDecodeConfig(data)
+	cfg, format, err := ValidateImageBytes(data)
 	if err != nil {
-		return info, err
+		return ImageInfo{}, err
 	}
-	mime := "image/" + format
-	info = ImageInfo{
+	return ImageInfo{
 		Width:   cfg.Width,
 		Height:  cfg.Height,
 		Format:  strings.ToUpper(format),
-		DataURL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
-	}
-	return info, nil
+		DataURL: imageDataURL(format, data),
+	}, nil
 }
 
 // embedCoverBytes writes cover art into a single audio file (merge — other tags

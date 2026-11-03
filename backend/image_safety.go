@@ -7,6 +7,7 @@ package backend
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"image"
 	"io"
@@ -14,6 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	// Decoders for exactly the formats in allowedImageFormats.
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+
+	_ "golang.org/x/image/webp"
 )
 
 const imageHTTPTimeout = 30 * time.Second
@@ -61,12 +69,48 @@ func CheckImageConfig(cfg image.Config) error {
 	return nil
 }
 
-// SafeDecodeConfig reads an image header and validates its dimensions.
-// Returns the config and format string on success.
+// imageFormat is how Kazoo names and labels a decoded image format.
+type imageFormat struct {
+	ext  string // file extension for saved images
+	mime string // MIME type for data URLs, HTTP and tag frames
+}
+
+// allowedImageFormats maps the format names returned by image.DecodeConfig
+// to their extension and MIME type. It is also the allowlist: an image in
+// any other registered format is rejected by SafeDecodeConfig, so a format
+// name never reaches a file extension or MIME type unchecked.
+var allowedImageFormats = map[string]imageFormat{
+	"jpeg": {ext: ".jpg", mime: "image/jpeg"},
+	"png":  {ext: ".png", mime: "image/png"},
+	"webp": {ext: ".webp", mime: "image/webp"},
+	"gif":  {ext: ".gif", mime: "image/gif"},
+}
+
+// ImageFormatMIME returns the MIME type for a format name produced by the
+// validation functions in this file ("" for anything else).
+func ImageFormatMIME(format string) string { return allowedImageFormats[format].mime }
+
+// ImageFormatExt returns the file extension (with dot) for a validated
+// format name ("" for anything else).
+func ImageFormatExt(format string) string { return allowedImageFormats[format].ext }
+
+// imageDataURL builds a data: URL whose MIME type comes from the validated
+// format, never from a file name or a sniffing heuristic.
+func imageDataURL(format string, data []byte) string {
+	return "data:" + ImageFormatMIME(format) + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+// SafeDecodeConfig reads an image header and validates its format against
+// allowedImageFormats and its dimensions against the limits. Returns the
+// config and format string on success. It does NOT prove the image body is
+// complete; use ValidateImageBytes or SafeDecode before serving or storing.
 func SafeDecodeConfig(data []byte) (image.Config, string, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return cfg, format, fmt.Errorf("not a readable image: %w", err)
+	}
+	if _, ok := allowedImageFormats[format]; !ok {
+		return cfg, format, fmt.Errorf("unsupported image format %q", format)
 	}
 	if err := CheckImageConfig(cfg); err != nil {
 		return cfg, format, err
@@ -80,11 +124,8 @@ func SafeDecodeConfig(data []byte) (image.Config, string, error) {
 // should be used in the application — calling image.Decode directly bypasses
 // safety checks.
 func SafeDecode(data []byte) (image.Image, string, error) {
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	_, format, err := SafeDecodeConfig(data)
 	if err != nil {
-		return nil, "", fmt.Errorf("not a readable image: %w", err)
-	}
-	if err := CheckImageConfig(cfg); err != nil {
 		return nil, format, err
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
