@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"go.senan.xyz/taglib"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 )
 
 // --- Plex-style field locks --------------------------------------------------

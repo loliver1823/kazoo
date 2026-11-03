@@ -24,9 +24,9 @@ import (
 	"strings"
 	"sync"
 
-	"go.senan.xyz/taglib"
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 )
 
 // Codecs the embedded Chromium (WebView2) plays natively — everything else
@@ -533,7 +533,7 @@ func GetTrackWaveform(id int64) ([]float64, error) {
 		}
 		var sum float64
 		for i := start; i < end; i++ {
-			v := float64(int16(uint16(raw[2*i]) | uint16(raw[2*i+1])<<8)) / 32768.0
+			v := float64(int16(uint16(raw[2*i])|uint16(raw[2*i+1])<<8)) / 32768.0
 			sum += v * v
 		}
 		if end > start {

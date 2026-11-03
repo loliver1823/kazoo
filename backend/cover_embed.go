@@ -20,9 +20,9 @@ import (
 	"github.com/bogem/id3v2/v2"
 	"github.com/go-flac/flacpicture"
 	flac "github.com/go-flac/go-flac"
-	"go.senan.xyz/taglib"
 	_ "golang.org/x/image/webp"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 )
 
 type ImageInfo struct {

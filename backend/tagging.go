@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"go.senan.xyz/taglib"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 )
 
 func TagFile(filePath string, metadata Metadata, coverPath string) error {
