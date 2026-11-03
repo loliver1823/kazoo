@@ -494,6 +494,7 @@ export namespace backend {
 	    cooldown_secs: number;
 	    cooldown_message: string;
 	    paused: boolean;
+	    persist_error?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new DownloadQueueInfo(source);
@@ -514,6 +515,7 @@ export namespace backend {
 	        this.cooldown_secs = source["cooldown_secs"];
 	        this.cooldown_message = source["cooldown_message"];
 	        this.paused = source["paused"];
+	        this.persist_error = source["persist_error"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

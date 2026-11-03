@@ -347,7 +347,9 @@ func (a *App) startup(ctx context.Context) {
 	// The download queue survives restarts; mid-download items come back as
 	// queued. The backend runner then picks them up automatically — downloads
 	// no longer depend on the frontend staying open on any particular page.
-	backend.LoadDownloadQueue()
+	if err := backend.LoadDownloadQueue(); err != nil {
+		backend.Dbgf("Failed to restore download queue: %v\n", err)
+	}
 	go a.runDownloadQueue()
 	// Real-time library watching: OS file events → targeted scans → UI event.
 	if err := backend.StartLibraryWatcher(func(ch backend.WatchChange) {
@@ -364,6 +366,10 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	// Persist the final queue state; background saves are asynchronous.
+	if err := backend.FlushDownloadQueue(); err != nil {
+		backend.Dbgf("Failed to save download queue on exit: %v\n", err)
+	}
 	backend.CloseHistoryDB()
 	backend.CloseISRCCacheDB()
 }
@@ -1698,12 +1704,16 @@ func (a *App) GetDownloadQueueCounts() map[string]int {
 	return map[string]int{"queued": queued, "downloading": downloading}
 }
 
-func (a *App) ClearCompletedDownloads() {
-	backend.ClearDownloadQueue()
+// ClearCompletedDownloads drops finished rows. A failure to save the change
+// is returned, never reported as success.
+func (a *App) ClearCompletedDownloads() error {
+	return backend.ClearDownloadQueue()
 }
 
-func (a *App) ClearAllDownloads() {
-	backend.ClearAllDownloads()
+// ClearAllDownloads resets the queue. A failure to save the change is
+// returned, never reported as success.
+func (a *App) ClearAllDownloads() error {
+	return backend.ClearAllDownloads()
 }
 
 func (a *App) AddToDownloadQueue(spotifyID, trackName, artistName, albumName string) string {
@@ -1719,13 +1729,13 @@ func (a *App) SetQueuePaused(paused bool) {
 }
 
 // RemoveDownloadItems deletes queue rows by id.
-func (a *App) RemoveDownloadItems(ids []string) {
-	backend.RemoveDownloadItems(ids)
+func (a *App) RemoveDownloadItems(ids []string) error {
+	return backend.RemoveDownloadItems(ids)
 }
 
 // RequeueDownloadItems puts failed/skipped rows back to queued.
-func (a *App) RequeueDownloadItems(ids []string) {
-	backend.RequeueDownloadItems(ids)
+func (a *App) RequeueDownloadItems(ids []string) error {
+	return backend.RequeueDownloadItems(ids)
 }
 
 // GetQueueItemStatus returns a queue item's status ("" if removed).

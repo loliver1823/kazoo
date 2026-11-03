@@ -1,10 +1,7 @@
 package backend
 
 import (
-	"encoding/json"
 	"io"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,7 +82,6 @@ var (
 	downloadQueueLock   sync.RWMutex
 	queuePaused         bool
 	queuePausedLock     sync.RWMutex
-	queuePersistLock    sync.Mutex
 	currentItemID       string
 	currentItemLock     sync.RWMutex
 	totalDownloaded     float64
@@ -123,65 +119,9 @@ type DownloadQueueInfo struct {
 	CooldownMessage string `json:"cooldown_message"`
 	// Paused: downloads hold between tracks until resumed.
 	Paused bool `json:"paused"`
-}
-
-// --- Queue persistence ------------------------------------------------------
-// The queue survives app restarts: saved to queue.json on every state change,
-// restored at startup with any in-flight item parked back to "queued".
-
-func queueFilePath() string {
-	dir, err := EnsureAppDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "queue.json")
-}
-
-func persistQueue() {
-	path := queueFilePath()
-	if path == "" {
-		return
-	}
-	downloadQueueLock.RLock()
-	snapshot := make([]DownloadItem, len(downloadQueue))
-	copy(snapshot, downloadQueue)
-	downloadQueueLock.RUnlock()
-	data, err := json.Marshal(snapshot)
-	if err != nil {
-		return
-	}
-	queuePersistLock.Lock()
-	os.WriteFile(path, data, 0o644)
-	queuePersistLock.Unlock()
-}
-
-// LoadDownloadQueue restores the persisted queue at startup. Items that were
-// mid-download when the app closed go back to "queued".
-func LoadDownloadQueue() {
-	path := queueFilePath()
-	if path == "" {
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	var items []DownloadItem
-	if json.Unmarshal(data, &items) != nil {
-		return
-	}
-	for i := range items {
-		if items[i].Status == StatusDownloading {
-			items[i].Status = StatusQueued
-			items[i].Progress = 0
-			items[i].Speed = 0
-		} else {
-			items[i].Speed = 0
-		}
-	}
-	downloadQueueLock.Lock()
-	downloadQueue = items
-	downloadQueueLock.Unlock()
+	// PersistError: why queue.json may not match this view ("" when it
+	// does) — failed saves are reported, never shown as success.
+	PersistError string `json:"persist_error,omitempty"`
 }
 
 // SetQueuePaused pauses/resumes the download queue (takes effect between
@@ -212,8 +152,9 @@ func GetQueueItemStatus(id string) string {
 	return ""
 }
 
-// RemoveDownloadItems deletes the given items from the queue.
-func RemoveDownloadItems(ids []string) {
+// RemoveDownloadItems deletes the given items from the queue. The returned
+// error reports a failure to save the change.
+func RemoveDownloadItems(ids []string) error {
 	want := map[string]bool{}
 	for _, id := range ids {
 		want[id] = true
@@ -226,12 +167,14 @@ func RemoveDownloadItems(ids []string) {
 		}
 	}
 	downloadQueue = kept
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	persistQueue()
+	return FlushDownloadQueue()
 }
 
-// RequeueDownloadItems puts failed/skipped items back to "queued".
-func RequeueDownloadItems(ids []string) {
+// RequeueDownloadItems puts failed/skipped items back to "queued". The
+// returned error reports a failure to save the change.
+func RequeueDownloadItems(ids []string) error {
 	want := map[string]bool{}
 	for _, id := range ids {
 		want[id] = true
@@ -245,8 +188,9 @@ func RequeueDownloadItems(ids []string) {
 			downloadQueue[i].Speed = 0
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	persistQueue()
+	return FlushDownloadQueue()
 }
 
 func GetDownloadProgress() ProgressInfo {
@@ -492,6 +436,7 @@ func AddToQueue(id, trackName, artistName, albumName, spotifyID string) {
 	}
 
 	downloadQueue = append(downloadQueue, item)
+	markQueueChangedLocked()
 
 	sessionStartLock.Lock()
 	if sessionStartTime == 0 {
@@ -499,7 +444,7 @@ func AddToQueue(id, trackName, artistName, albumName, spotifyID string) {
 	}
 	sessionStartLock.Unlock()
 
-	go persistQueue()
+	requestQueuePersist()
 }
 
 // AddToQueueEx enqueues a metadata-rich item for the backend queue runner.
@@ -537,6 +482,7 @@ func AddToQueueEx(item DownloadItem) string {
 
 	downloadQueueLock.Lock()
 	downloadQueue = append(downloadQueue, item)
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
 
 	sessionStartLock.Lock()
@@ -545,7 +491,7 @@ func AddToQueueEx(item DownloadItem) string {
 	}
 	sessionStartLock.Unlock()
 
-	go persistQueue()
+	requestQueuePersist()
 	return item.ID
 }
 
@@ -583,6 +529,7 @@ func StartDownloadItem(id string) {
 			downloadQueue[i].Status = StatusDownloading
 			downloadQueue[i].StartTime = time.Now().Unix()
 			downloadQueue[i].Progress = 0
+			markQueueChangedLocked()
 			break
 		}
 	}
@@ -591,7 +538,7 @@ func StartDownloadItem(id string) {
 	currentItemID = id
 	currentItemLock.Unlock()
 
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func UpdateItemProgressEx(id string, progress, speed, totalMB float64) {
@@ -629,11 +576,12 @@ func CompleteDownloadItem(id, filePath string, finalSize float64) {
 			totalDownloadedLock.Lock()
 			totalDownloaded += finalSize
 			totalDownloadedLock.Unlock()
+			markQueueChangedLocked()
 			break
 		}
 	}
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func FailDownloadItem(id, errorMsg string) {
@@ -650,8 +598,9 @@ func FailDownloadItem(id, errorMsg string) {
 				break
 			}
 		}
+		markQueueChangedLocked()
 		downloadQueueLock.Unlock()
-		go persistQueue()
+		requestQueuePersist()
 		return
 	}
 
@@ -667,8 +616,9 @@ func FailDownloadItem(id, errorMsg string) {
 				break
 			}
 		}
+		markQueueChangedLocked()
 		downloadQueueLock.Unlock()
-		go persistQueue()
+		requestQueuePersist()
 		return
 	}
 
@@ -680,8 +630,9 @@ func FailDownloadItem(id, errorMsg string) {
 			break
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func SkipDownloadItem(id, filePath string) {
@@ -701,8 +652,9 @@ func SkipDownloadItemWithNote(id, filePath, note string) {
 			break
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func GetDownloadQueue() DownloadQueueInfo {
@@ -770,6 +722,7 @@ func GetDownloadQueue() DownloadQueueInfo {
 		CooldownSecs:     cdSecs,
 		CooldownMessage:  cdMessage,
 		Paused:           IsQueuePaused(),
+		PersistError:     QueuePersistError(),
 	}
 }
 
@@ -789,7 +742,9 @@ func GetDownloadQueueCounts() (queued int, downloading int) {
 	return
 }
 
-func ClearDownloadQueue() {
+// ClearDownloadQueue drops finished rows (completed, failed, skipped). The
+// returned error reports a failure to save the change.
+func ClearDownloadQueue() error {
 	downloadQueueLock.Lock()
 	newQueue := make([]DownloadItem, 0)
 	for _, item := range downloadQueue {
@@ -798,15 +753,18 @@ func ClearDownloadQueue() {
 		}
 	}
 	downloadQueue = newQueue
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	return FlushDownloadQueue()
 }
 
-func ClearAllDownloads() {
+// ClearAllDownloads empties the queue and resets the session counters. The
+// returned error reports a failure to save the change.
+func ClearAllDownloads() error {
 	downloadQueueLock.Lock()
 	downloadQueue = []DownloadItem{}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
 
 	totalDownloadedLock.Lock()
 	totalDownloaded = 0
@@ -822,6 +780,7 @@ func ClearAllDownloads() {
 
 	SetDownloadProgress(0)
 	SetDownloadSpeed(0)
+	return FlushDownloadQueue()
 }
 
 func CancelAllQueuedItems() {
@@ -833,8 +792,9 @@ func CancelAllQueuedItems() {
 			downloadQueue[i].ErrorMessage = "Cancelled"
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
-	go persistQueue()
+	requestQueuePersist()
 }
 
 func CancelQueuedAndDownloadingItems() {
@@ -846,7 +806,9 @@ func CancelQueuedAndDownloadingItems() {
 			downloadQueue[i].ErrorMessage = "Cancelled"
 		}
 	}
+	markQueueChangedLocked()
 	downloadQueueLock.Unlock()
+	requestQueuePersist()
 
 	currentItemLock.Lock()
 	currentItemID = ""

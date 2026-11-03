@@ -498,15 +498,13 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			a.ClearCompletedDownloads()
-			return nil, nil
+			return nil, a.ClearCompletedDownloads()
 		}),
 		"ClearAllDownloads": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			a.ClearAllDownloads()
-			return nil, nil
+			return nil, a.ClearAllDownloads()
 		}),
 		"SetQueuePaused": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 bool
@@ -521,16 +519,14 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			a.RemoveDownloadItems(a0)
-			return nil, nil
+			return nil, a.RemoveDownloadItems(a0)
 		}),
 		"RequeueDownloadItems": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 []string
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			a.RequeueDownloadItems(a0)
-			return nil, nil
+			return nil, a.RequeueDownloadItems(a0)
 		}),
 		"GetQueueItemStatus": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
