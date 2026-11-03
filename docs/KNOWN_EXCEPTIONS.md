@@ -74,7 +74,8 @@ built. Neither write happens outside tests, but both tests fail under
    `backend.CloseLibraryDB` (`backend/library.go:38`), run by test cleanup
    while that fire-and-forget scan is still going. `libDB` has no
    synchronization.
-2. `kazoo/backend` — `TestQueueDiskFailureIsReportedNotHidden`. Read of
+2. `kazoo/backend` — `TestQueueDiskFailureIsReportedNotHidden` (timing
+   dependent: reported in one of two full runs; race 1 in both). Read of
    `queueRetryDelay` in `scheduleQueueRetry` (`backend/queue_persist.go:106`)
    on the long-lived `queuePersister` goroutine (started once through
    `requestQueuePersist`, `queue_persist.go:80`, by an earlier test,
