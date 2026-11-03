@@ -18,6 +18,10 @@ type QobuzDownloader struct {
 	customURL   string
 	SourceURL   string
 	SourceLabel string
+	// ExpectedDurationSec is the requested track's length (Spotify, whole
+	// seconds; 0 = unknown). A text-search candidate further off than
+	// RecordingDurationTolerance is a different recording.
+	ExpectedDurationSec int
 }
 
 func (q *QobuzDownloader) SetCustomAPIURL(apiURL string) {
@@ -203,8 +207,7 @@ func scoreQobuzSearchCandidate(track QobuzTrack, spotifyTrackName string, spotif
 		score += 20
 	}
 
-	badKeywords := []string{"karaoke", "instrumental", "cover", "tribute", "as made famous by", "in the style of", "lullaby", "8 bit", "8-bit", "16 bit", "16-bit", "chill"}
-	for _, kw := range badKeywords {
+	for _, kw := range qobuzSubstituteKeywords {
 		if strings.Contains(titleHaystack, kw) && !strings.Contains(titleNeedle, kw) {
 			score -= 2000
 		}
@@ -336,49 +339,49 @@ func (q *QobuzDownloader) searchByISRC(isrc string, spotifyTrackName string, spo
 		return &trackResp, nil
 	}
 
-	queries := []string{strings.TrimSpace(isrc)}
-	if fallbackQuery := strings.TrimSpace(strings.Join([]string{spotifyTrackName, spotifyArtistName}, " ")); fallbackQuery != "" {
-		queries = append(queries, fallbackQuery)
-	}
-
+	isrc = strings.TrimSpace(isrc)
 	var lastErr error
-	for _, query := range queries {
-		if strings.TrimSpace(query) == "" {
-			continue
-		}
 
-		var searchResp qobuzPublicSearchResponse
-		if err := doQobuzSignedJSONRequest("track/search", url.Values{
-			"query": {strings.TrimSpace(query)},
-			"limit": {"10"},
-		}, &searchResp); err != nil {
-			lastErr = fmt.Errorf("failed to search Qobuz public API: %w", err)
-			continue
+	// The ISRC names one recording. Only a result carrying that exact ISRC
+	// counts: the search is full-text and returns other tracks too.
+	if isrc != "" {
+		items, err := searchQobuzTracks(isrc)
+		if err != nil {
+			lastErr = err
+		} else if t := pickQobuzISRCMatch(items, isrc, spotifyTrackName, spotifyArtistName, spotifyAlbumName); t != nil {
+			return t, nil
 		}
-
-		if searchResp.Tracks.Total == 0 || len(searchResp.Tracks.Items) == 0 {
-			lastErr = fmt.Errorf("track not found for query: %s", query)
-			continue
-		}
-
-		bestIndex := 0
-		bestScore := -1
-		for idx, candidate := range searchResp.Tracks.Items {
-			score := scoreQobuzSearchCandidate(candidate, spotifyTrackName, spotifyArtistName, spotifyAlbumName)
-			if idx == 0 || score > bestScore {
-				bestIndex = idx
-				bestScore = score
-			}
-		}
-
-		selected := searchResp.Tracks.Items[bestIndex]
-		return &selected, nil
 	}
 
-	if lastErr == nil {
-		lastErr = fmt.Errorf("track not found for ISRC: %s", isrc)
+	// Qobuz may carry the recording under a different ISRC, so search by
+	// name — but accept only a candidate that is verifiably the same
+	// recording (qobuzSameRecording). The best-scoring result of a name
+	// search used to be taken unconditionally; that filed studio takes under
+	// live tags and live takes on studio albums.
+	if strings.TrimSpace(spotifyTrackName) != "" && strings.TrimSpace(spotifyArtistName) != "" {
+		items, err := searchQobuzTracks(strings.TrimSpace(spotifyTrackName + " " + spotifyArtistName))
+		if err != nil {
+			lastErr = err
+		} else if t := pickQobuzTextMatch(items, spotifyTrackName, spotifyArtistName, spotifyAlbumName, q.ExpectedDurationSec); t != nil {
+			return t, nil
+		}
 	}
-	return nil, lastErr
+
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("track not found on Qobuz: no track with ISRC %s and no verified match for %q", isrc, strings.TrimSpace(spotifyTrackName+" - "+spotifyArtistName))
+}
+
+func searchQobuzTracks(query string) ([]QobuzTrack, error) {
+	var searchResp qobuzPublicSearchResponse
+	if err := doQobuzSignedJSONRequest("track/search", url.Values{
+		"query": {query},
+		"limit": {"10"},
+	}, &searchResp); err != nil {
+		return nil, fmt.Errorf("failed to search Qobuz public API: %w", err)
+	}
+	return searchResp.Tracks.Items, nil
 }
 
 func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFallback bool) (string, error) {
@@ -604,10 +607,7 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 		return "", err
 	}
 
-	matchedTitle := strings.TrimSpace(track.Title)
-	if v := strings.TrimSpace(track.Version); v != "" {
-		matchedTitle = matchedTitle + " (" + v + ")"
-	}
+	matchedTitle := qobuzFullTitle(*track)
 	q.SourceURL = fmt.Sprintf("https://open.qobuz.com/track/%d", track.ID)
 	q.SourceLabel = strings.TrimSpace(fmt.Sprintf("%s - %s", qobuzTrackDisplayArtist(*track), matchedTitle))
 

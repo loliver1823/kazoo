@@ -1431,6 +1431,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		if strings.HasPrefix(strings.TrimRight(strings.TrimSpace(req.QobuzAPIURL), "/"), "https://") {
 			downloader.SetCustomAPIURL(req.QobuzAPIURL)
 		}
+		downloader.ExpectedDurationSec = req.Duration
 		quality := req.AudioFormat
 		if quality == "" {
 			quality = "6"
