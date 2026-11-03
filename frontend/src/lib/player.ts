@@ -14,7 +14,8 @@ export type PlayerTrack = {
     duration: number; // seconds
     codec?: string;
     // Stable per-queue-entry identity (the same track can be queued twice) —
-    // assigned internally when enqueued; used for drag-reorder animation.
+    // assigned internally when enqueued; used for drag-reorder animation and
+    // as the key of the Previous history.
     uid?: number;
 };
 
@@ -25,7 +26,7 @@ function withUids(tracks: PlayerTrack[]): PlayerTrack[] {
 
 export type RepeatMode = "off" | "all" | "one";
 
-type PlayerState = {
+export type PlayerState = {
     queue: PlayerTrack[];
     index: number; // -1 = nothing loaded
     playing: boolean;
@@ -71,6 +72,11 @@ export function usePlayer(): PlayerState {
     );
 }
 
+// Current snapshot outside React (same object usePlayer returns).
+export function getPlayerState(): Readonly<PlayerState> {
+    return state;
+}
+
 // --- audio elements -------------------------------------------------------
 // Two elements: one plays, the other preloads the predicted next track so a
 // transition is an instant swap instead of a fresh network load + buffer.
@@ -87,7 +93,13 @@ let preloaded: { index: number; uid: number; failed: boolean } | null = null;
 // Shuffle's next pick is decided at preload time so the preload is what
 // actually plays.
 let shuffleNext: number | null = null;
-const history: number[] = []; // indexes played, for prev under shuffle
+// Playback history for Previous: the queue-entry uids that were playing before
+// the current one, oldest first. Uids (not indexes) so the history survives
+// reorder, removal and shuffle; entries are scrubbed when removed from the
+// queue. Only forward navigation (next / auto-advance / jumpTo) records here —
+// prev() consumes it and never re-pushes, so repeated Previous walks back.
+let history: number[] = [];
+const HISTORY_LIMIT = 500;
 
 for (const el of players) {
     el.preload = "auto";
@@ -142,6 +154,24 @@ function current(): PlayerTrack | null {
     return state.index >= 0 && state.index < state.queue.length ? state.queue[state.index] : null;
 }
 
+function uidOf(t: PlayerTrack): number {
+    return t.uid ?? -1;
+}
+
+function indexOfUid(uid: number): number {
+    return state.queue.findIndex((t) => uidOf(t) === uid);
+}
+
+// Record the current entry before an ordinary (forward) navigation to
+// targetIndex. Reloading the same entry is not a navigation step.
+function recordHistory(targetIndex: number) {
+    const cur = current();
+    const target = state.queue[targetIndex];
+    if (!cur || !target || uidOf(cur) === uidOf(target)) return;
+    history.push(uidOf(cur));
+    if (history.length > HISTORY_LIMIT) history.splice(0, history.length - HISTORY_LIMIT);
+}
+
 // Codecs the WebView decodes natively; anything else streams via transcode.
 const NATIVE_CODECS = new Set(["mp3", "flac", "wav", "ogg", "oga", "opus", "aac", "m4a", "webm", "mp4"]);
 
@@ -181,10 +211,11 @@ function preloadNext(from: number) {
     el.load();
 }
 
+// loadAndPlay switches playback to index. It never touches the Previous
+// history: callers that navigate forward call recordHistory() first.
 function loadAndPlay(index: number) {
     const t = state.queue[index];
     if (!t) return;
-    history.push(state.index);
     triedTranscode = false;
     shuffleNext = null;
 
@@ -227,7 +258,7 @@ if ("mediaSession" in navigator) {
 // Replace the queue with these tracks and start at startIndex.
 export function playQueue(tracks: PlayerTrack[], startIndex = 0) {
     if (!tracks.length) return;
-    history.length = 0;
+    history = [];
     state = { ...state, queue: withUids(tracks) };
     loadAndPlay(Math.max(0, Math.min(startIndex, tracks.length - 1)));
 }
@@ -276,27 +307,38 @@ export function next(fromEnded = false) {
         if (fromEnded) set({ playing: false });
         return;
     }
+    recordHistory(ni);
     loadAndPlay(ni);
 }
 
 export function prev() {
+    // Past the opening seconds, Previous restarts the current track.
     if (act().currentTime > 3) { act().currentTime = 0; return; }
-    const last = history.pop();
-    const back = last !== undefined && last >= 0 ? last : state.index - 1;
-    if (back >= 0 && back < state.queue.length) {
-        history.pop(); // loadAndPlay will re-push
-        loadAndPlay(back);
-    } else {
-        act().currentTime = 0;
+    const cur = current();
+    // Step back to the most recent history entry still in the queue. The
+    // entry is consumed, so pressing Previous again goes one further back.
+    while (history.length > 0) {
+        const uid = history.pop() as number;
+        if (cur && uid === uidOf(cur)) continue;
+        const back = indexOfUid(uid);
+        if (back >= 0) { loadAndPlay(back); return; }
     }
+    // No history (fresh queue): the entry before this one, else restart.
+    const back = state.index - 1;
+    if (back >= 0 && back < state.queue.length) loadAndPlay(back);
+    else act().currentTime = 0;
 }
 
 export function jumpTo(index: number) {
-    if (index >= 0 && index < state.queue.length) loadAndPlay(index);
+    if (index < 0 || index >= state.queue.length) return;
+    recordHistory(index);
+    loadAndPlay(index);
 }
 
 export function removeFromQueue(index: number) {
     if (index < 0 || index >= state.queue.length) return;
+    const removedUid = uidOf(state.queue[index]);
+    history = history.filter((uid) => uid !== removedUid);
     const q = state.queue.filter((_, i) => i !== index);
     if (index === state.index) {
         state = { ...state, queue: q };
@@ -319,7 +361,7 @@ function stop() {
     }
     preloaded = null;
     shuffleNext = null;
-    history.length = 0;
+    history = [];
     set({ queue: [], index: -1, playing: false, loading: false, position: 0, duration: 0 });
 }
 
