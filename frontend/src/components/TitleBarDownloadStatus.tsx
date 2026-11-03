@@ -6,11 +6,11 @@ import { Loader2, Pause, Timer } from "lucide-react";
 // controls: "3/12 Downloading… 2.4 MB/s" while working, plus the server's
 // scheduled-break countdown. Clicking opens the queue.
 export function TitleBarDownloadStatus() {
-    const info = useDownloadQueueData() as any;
+    const info = useDownloadQueueData();
     const breakInfo = useCommunityBreak();
     const items = info.queue || [];
-    const active = items.find((i: any) => i.status === "downloading");
-    const queued = items.filter((i: any) => i.status === "queued").length;
+    const active = items.find((i) => i.status === "downloading");
+    const queued = items.filter((i) => i.status === "queued").length;
 
     const onBreakNow = breakInfo.known && breakInfo.onBreak;
     // The countdown runs in both directions, so the time to the next break is
@@ -41,7 +41,7 @@ export function TitleBarDownloadStatus() {
     // Finished items persist across sessions — only count this session's.
     const sessionStart = info.session_start_time || 0;
     const sessionDone = sessionStart > 0
-        ? items.filter((i: any) =>
+        ? items.filter((i) =>
             (i.status === "completed" || i.status === "failed" || i.status === "skipped") &&
             (i.end_time || 0) >= sessionStart).length
         : 0;

@@ -30,11 +30,14 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         failed_count: 0,
         skipped_count: 0,
     }));
+    // Wall clock for the session timer, refreshed by each poll.
+    const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
     useEffect(() => {
         const fetchQueue = async () => {
             try {
                 const info = await GetDownloadQueue();
                 setQueueInfo(info);
+                setNowSecs(Math.floor(Date.now() / 1000));
             }
             catch (error) {
                 console.error("Failed to get download queue:", error);
@@ -111,8 +114,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     const formatDuration = (startTimestamp: number) => {
         if (startTimestamp === 0)
             return "—";
-        const now = Math.floor(Date.now() / 1000);
-        const durationSeconds = now - startTimestamp;
+        const durationSeconds = nowSecs - startTimestamp;
         const hours = Math.floor(durationSeconds / 3600);
         const minutes = Math.floor((durationSeconds % 3600) / 60);
         const seconds = durationSeconds % 60;
@@ -134,7 +136,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     // Active work first; in the unfiltered view, collapse the wall of
     // completed/skipped rows so queued and downloading items stay visible.
     const DONE_PREVIEW = 6;
-    const baseQueue = queueInfo.queue.filter((item: any) => {
+    const baseQueue = queueInfo.queue.filter((item) => {
         if (filterStatus === "all")
             return true;
         return item.status === filterStatus;
@@ -143,14 +145,14 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     let hiddenDone = 0;
     let filteredQueue = baseQueue;
     if (filterStatus === "all" && !showAllDone) {
-        const active = baseQueue.filter((i: any) => !isTerminalOk(i.status));
-        const done = baseQueue.filter((i: any) => isTerminalOk(i.status));
+        const active = baseQueue.filter((i) => !isTerminalOk(i.status));
+        const done = baseQueue.filter((i) => isTerminalOk(i.status));
         hiddenDone = Math.max(0, done.length - DONE_PREVIEW);
         filteredQueue = [...active, ...done.slice(0, DONE_PREVIEW)];
     } else if (filterStatus === "all") {
         filteredQueue = [
-            ...baseQueue.filter((i: any) => !isTerminalOk(i.status)),
-            ...baseQueue.filter((i: any) => isTerminalOk(i.status)),
+            ...baseQueue.filter((i) => !isTerminalOk(i.status)),
+            ...baseQueue.filter((i) => isTerminalOk(i.status)),
         ];
     }
 
@@ -158,7 +160,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const lastClickIdx = useRef(-1);
     const rowClick = (index: number, e: React.MouseEvent) => {
-        const ids = filteredQueue.map((i: any) => i.id);
+        const ids = filteredQueue.map((i) => i.id);
         const id = ids[index];
         setSelected((prev) => {
             if (e.shiftKey && lastClickIdx.current >= 0) {
@@ -178,8 +180,8 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     };
 
     const [retrying, setRetrying] = useState(false);
-    const selectedItems = queueInfo.queue.filter((i: any) => selected.has(i.id));
-    const retryable = selectedItems.filter((i: any) => i.status === "failed" || i.status === "skipped");
+    const selectedItems = queueInfo.queue.filter((i) => selected.has(i.id));
+    const retryable = selectedItems.filter((i) => i.status === "failed" || i.status === "skipped");
 
     // Failed/skipped items keep their metadata, so retry is just a requeue —
     // the backend runner picks them up again.
@@ -187,7 +189,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         if (!retryable.length || retrying) return;
         setRetrying(true);
         try {
-            await RequeueDownloadItems(retryable.map((i: any) => i.id));
+            await RequeueDownloadItems(retryable.map((i) => i.id));
             setSelected(new Set());
             const info = await GetDownloadQueue();
             setQueueInfo(info);
@@ -196,14 +198,14 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
     const removeSelected = async () => {
         if (!selectedItems.length) return;
-        await RemoveDownloadItems(selectedItems.map((i: any) => i.id));
+        await RemoveDownloadItems(selectedItems.map((i) => i.id));
         setSelected(new Set());
         const info = await GetDownloadQueue();
         setQueueInfo(info);
     };
 
     const togglePause = async () => {
-        await SetQueuePaused(!(queueInfo as any).paused);
+        await SetQueuePaused(!queueInfo.paused);
         const info = await GetDownloadQueue();
         setQueueInfo(info);
     };
@@ -213,9 +215,9 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           <h2 className="text-lg font-semibold hover:text-primary transition-colors cursor-pointer" title="Click to reset the queue" onClick={handleReset}>Download Queue</h2>
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="sm" className="h-7 text-xs gap-1.5" onClick={togglePause}
-              title={(queueInfo as any).paused ? "Resume downloads" : "Pause all downloads (current file finishes first)"}>
-              {(queueInfo as any).paused ? <Play className="h-3 w-3"/> : <Pause className="h-3 w-3"/>}
-              {(queueInfo as any).paused ? "Resume" : "Pause all"}
+              title={queueInfo.paused ? "Resume downloads" : "Pause all downloads (current file finishes first)"}>
+              {queueInfo.paused ? <Play className="h-3 w-3"/> : <Pause className="h-3 w-3"/>}
+              {queueInfo.paused ? "Resume" : "Pause all"}
             </Button>
             {(queueInfo.completed_count > 0 || queueInfo.failed_count > 0 || queueInfo.skipped_count > 0) && (<Button variant="ghost" size="sm" className="h-7 text-xs gap-1.5" onClick={handleClearHistory}>
               <Trash2 className="h-3 w-3"/>
@@ -256,7 +258,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         </div>
 
 
-        {(queueInfo as any).paused && (
+        {queueInfo.paused && (
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-sm text-blue-600 dark:text-blue-300">
             <Pause className="h-4 w-4 shrink-0"/>
             <span>Queue paused — downloads hold until you resume.</span>
@@ -278,12 +280,12 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           </div>
         )}
 
-        {(queueInfo as any).cooldown && (
+        {queueInfo.cooldown && (
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-300">
             <Timer className="h-4 w-4 shrink-0"/>
             <span>
               Servers are on a scheduled break — downloads will resume automatically in
-              {" "}~{Math.max(1, Math.ceil(((queueInfo as any).cooldown_secs || 0) / 60))} minute{Math.ceil(((queueInfo as any).cooldown_secs || 0) / 60) === 1 ? "" : "s"}.
+              {" "}~{Math.max(1, Math.ceil((queueInfo.cooldown_secs || 0) / 60))} minute{Math.ceil((queueInfo.cooldown_secs || 0) / 60) === 1 ? "" : "s"}.
             </span>
           </div>
         )}
@@ -325,7 +327,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           </div>) : filteredQueue.length === 0 ? (<div className="text-center py-12 text-muted-foreground">
              <p>No downloads with status "{filterStatus}"</p>
              <Button variant="link" onClick={() => setFilterStatus("all")}>Clear filter</Button>
-            </div>) : (filteredQueue.map((item: any, idx: number) => (<div key={item.id}
+            </div>) : (filteredQueue.map((item, idx: number) => (<div key={item.id}
             onClick={(e) => rowClick(idx, e)}
             className={`border rounded-lg p-3 transition-colors cursor-pointer select-none ${selected.has(item.id) ? "bg-accent ring-1 ring-primary" : "hover:bg-muted/30"}`}>
             <div className="flex items-start gap-3">
