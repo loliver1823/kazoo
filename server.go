@@ -11,7 +11,11 @@ package main
 //   - Host and Origin are validated against loopback on every route.
 //   - POST + application/json only on API; exact arity, strict JSON decoding.
 //   - Handler panics are recovered and logged safely.
-//   - The HTTP server has read, write, and idle timeouts.
+//   - The HTTP server has read-header, read, write, and idle timeouts and a
+//     header size cap; API bodies are capped (AUD-021).
+//   - Event sockets are capped in number, inbound frame size, and liveness
+//     (ping/pong), and each has a bounded outbound queue so one slow client
+//     cannot block broadcasting (AUD-020/AUD-021).
 //   - File-read, updater, process-control, and filesystem-mutation methods
 //     are excluded from the allowlist entirely.
 //   - Methods that accept raw filesystem paths are removed; only library IDs
@@ -22,6 +26,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -75,27 +80,43 @@ const (
 	wsSendQueueSize = 256
 	// wsWriteWait bounds every individual frame write.
 	wsWriteWait = 5 * time.Second
+	// AUD-021: a peer that answers no ping within wsPongWait is dead (sleep,
+	// network loss, a socket held open without reading) and is dropped.
+	// Browsers answer pings automatically.
+	wsPongWait   = 60 * time.Second
+	wsPingPeriod = 50 * time.Second // must be shorter than wsPongWait
+	// wsMaxClients caps concurrent event sockets (one per open tab).
+	wsMaxClients = 16
+	// wsReadLimit caps inbound frames; the shim never sends any.
+	wsReadLimit = 4096
 )
 
 // hubLimits holds the event hub's tunables. Production uses
 // defaultHubLimits; tests shrink them to exercise slow-client paths quickly.
 type hubLimits struct {
-	sendQueue int
-	writeWait time.Duration
+	sendQueue  int
+	writeWait  time.Duration
+	pongWait   time.Duration
+	pingPeriod time.Duration
+	maxClients int
 }
 
 func defaultHubLimits() hubLimits {
 	return hubLimits{
-		sendQueue: wsSendQueueSize,
-		writeWait: wsWriteWait,
+		sendQueue:  wsSendQueueSize,
+		writeWait:  wsWriteWait,
+		pongWait:   wsPongWait,
+		pingPeriod: wsPingPeriod,
+		maxClients: wsMaxClients,
 	}
 }
 
 type eventHub struct {
 	limits hubLimits
 
-	mu      sync.Mutex
-	clients map[*wsClient]struct{}
+	mu       sync.Mutex
+	clients  map[*wsClient]struct{}
+	reserved int // slots claimed by handshakes in progress
 }
 
 // wsClient is one connected event socket.
@@ -149,8 +170,27 @@ func (h *eventHub) broadcast(payload []byte) {
 	}
 }
 
-// register adds an upgraded connection to the hub and starts its writer and
-// reader goroutines.
+// reserve claims a connection slot before the WebSocket handshake so the
+// client cap holds under concurrent handshakes. A successful reservation is
+// consumed by register or returned with release.
+func (h *eventHub) reserve() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.clients)+h.reserved >= h.limits.maxClients {
+		return false
+	}
+	h.reserved++
+	return true
+}
+
+func (h *eventHub) release() {
+	h.mu.Lock()
+	h.reserved--
+	h.mu.Unlock()
+}
+
+// register turns a reservation into a connected client and starts its
+// writer and reader goroutines.
 func (h *eventHub) register(conn *websocket.Conn) *wsClient {
 	c := &wsClient{
 		hub:  h,
@@ -159,6 +199,7 @@ func (h *eventHub) register(conn *websocket.Conn) *wsClient {
 		done: make(chan struct{}),
 	}
 	h.mu.Lock()
+	h.reserved--
 	h.clients[c] = struct{}{}
 	h.mu.Unlock()
 	go c.writeLoop()
@@ -190,9 +231,11 @@ func (c *wsClient) close() {
 	})
 }
 
-// writeLoop is the only goroutine that writes data frames to the
+// writeLoop is the only goroutine that writes data frames and pings to the
 // connection, so writes are serialized per connection without a shared lock.
 func (c *wsClient) writeLoop() {
+	ping := time.NewTicker(c.hub.limits.pingPeriod)
+	defer ping.Stop()
 	defer c.close()
 	for {
 		select {
@@ -201,17 +244,26 @@ func (c *wsClient) writeLoop() {
 			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
 				return
 			}
+		case <-ping.C:
+			if err := c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(c.hub.limits.writeWait)); err != nil {
+				return
+			}
 		case <-c.done:
 			return
 		}
 	}
 }
 
-// readLoop discards inbound frames (the shim sends none) and detects
-// disconnects.
+// readLoop discards inbound frames (the shim sends none), enforces the
+// inbound frame size limit, and drops peers that stop answering pings.
 func (c *wsClient) readLoop() {
 	defer c.close()
-	c.conn.SetReadLimit(4096)
+	pongWait := c.hub.limits.pongWait
+	c.conn.SetReadLimit(wsReadLimit)
+	c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
 	for {
 		if _, _, err := c.conn.ReadMessage(); err != nil {
 			return
@@ -287,7 +339,24 @@ const (
 	httpReadTimeout       = 60 * time.Second
 	httpWriteTimeout      = 5 * time.Minute
 	httpIdleTimeout       = 120 * time.Second
+	// httpMaxHeaderBytes caps request line + headers (net/http's default is
+	// 1 MiB). The browser sends one session cookie; 64 KiB is ample.
+	httpMaxHeaderBytes = 64 << 10
 )
+
+// newServeHTTPServer returns the serve-mode http.Server with every resource
+// limit applied. StartServe and the slow-client tests share it.
+func newServeHTTPServer(authority string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              authority,
+		Handler:           handler,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+	}
+}
 
 // ---------------------------------------------------------------------------
 // Global middleware: Host validation + cookie authentication
@@ -1852,7 +1921,13 @@ func (a *App) serveAPI(allowlist map[string]apiHandler, cfg serveConfig) http.Ha
 		defer body.Close()
 		raw, err := io.ReadAll(body)
 		if err != nil {
-			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			} else {
+				// Truncated or too-slow body (ReadTimeout).
+				http.Error(w, "failed to read request body", http.StatusBadRequest)
+			}
 			return
 		}
 
@@ -1890,8 +1965,14 @@ func (a *App) serveEvents(cfg serveConfig, hub *eventHub) http.HandlerFunc {
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		// AUD-021: cap concurrent event sockets before upgrading.
+		if !hub.reserve() {
+			http.Error(w, "too many event connections", http.StatusServiceUnavailable)
+			return
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
+			hub.release()
 			return
 		}
 		hub.register(conn)
@@ -2056,14 +2137,7 @@ func (a *App) StartServe(addr string) error {
 		return err
 	}
 
-	server := &http.Server{
-		Addr:              authority,
-		Handler:           result.Handler,
-		ReadHeaderTimeout: httpReadHeaderTimeout,
-		ReadTimeout:       httpReadTimeout,
-		WriteTimeout:      httpWriteTimeout,
-		IdleTimeout:       httpIdleTimeout,
-	}
+	server := newServeHTTPServer(authority, result.Handler)
 
 	backend.Dbgf("serve mode listening on %s\n", addr)
 	// The launch secret appears on exactly one structured line; the serving
