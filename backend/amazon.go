@@ -425,12 +425,15 @@ func (a *AmazonDownloader) DownloadByURL(amazonURL, outputDir, quality, filename
 	coverPath := ""
 
 	if spotifyCoverURL != "" {
-		coverPath = filePath + ".cover.jpg"
+		// The saved extension follows the validated format (.cover.jpg,
+		// .cover.png, ...); use the returned path.
 		coverClient := NewCoverClient()
-		if err := coverClient.DownloadCoverToPath(spotifyCoverURL, coverPath, embedMaxQualityCover); err != nil {
+		saved, err := coverClient.DownloadCoverToPath(spotifyCoverURL, filePath+".cover.jpg", embedMaxQualityCover)
+		if err != nil {
 			Dbgf("Warning: Failed to download Spotify cover: %v\n", err)
 			coverPath = ""
 		} else {
+			coverPath = saved
 			defer os.Remove(coverPath)
 			Dbgln("Spotify cover downloaded")
 		}

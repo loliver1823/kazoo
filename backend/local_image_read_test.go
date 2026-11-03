@@ -119,7 +119,7 @@ func TestDownloadAndValidateImage_DeclaredLengthOverLimitRejected(t *testing.T) 
 	defer ts.Close()
 
 	dir := t.TempDir()
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, filepath.Join(dir, "cover.jpg"))
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, filepath.Join(dir, "cover.jpg"))
 	if err == nil || !strings.Contains(err.Error(), "byte limit") {
 		t.Fatalf("err = %v, want declared-length rejection", err)
 	}

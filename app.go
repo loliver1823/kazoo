@@ -1553,9 +1553,9 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 	} else {
 		if req.SaveCover && req.CoverURL != "" {
 			coverStem := strings.TrimSuffix(filename, filepath.Ext(filename))
-			coverPath := coverStem + ".jpg"
 			coverClient := backend.NewCoverClient()
-			if coverErr := coverClient.DownloadCoverToPath(req.CoverURL, coverPath, req.EmbedMaxQualityCover); coverErr != nil {
+			// Saved as <stem>.jpg/.png/.webp/.gif to match the validated format.
+			if coverPath, coverErr := coverClient.DownloadCoverToPath(req.CoverURL, coverStem+".jpg", req.EmbedMaxQualityCover); coverErr != nil {
 				backend.Dbgf("Warning: failed to save cover art: %v\n", coverErr)
 			} else {
 				backend.Dbgf("Cover art saved: %s\n", coverPath)
@@ -2885,29 +2885,11 @@ func (a *App) SelectImageVideo() ([]string, error) {
 	return backend.SelectImageVideoDialog(a.ctx)
 }
 
+// ReadImageAsBase64 returns a local image as a data URL for previews. The
+// read is bounded, the image is fully validated, and the MIME type is the
+// validated format's rather than the file extension's (AUD-004/AUD-019).
 func (a *App) ReadImageAsBase64(filePath string) (string, error) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", err
-	}
-
-	ext := strings.ToLower(filepath.Ext(filePath))
-	var mimeType string
-	switch ext {
-	case ".jpg", ".jpeg":
-		mimeType = "image/jpeg"
-	case ".png":
-		mimeType = "image/png"
-	case ".gif":
-		mimeType = "image/gif"
-	case ".webp":
-		mimeType = "image/webp"
-	default:
-		mimeType = "image/jpeg"
-	}
-
-	encoded := base64.StdEncoding.EncodeToString(content)
-	return fmt.Sprintf("data:%s;base64,%s", mimeType, encoded), nil
+	return backend.ReadImageDataURL(filePath)
 }
 
 type CheckFileExistenceRequest struct {

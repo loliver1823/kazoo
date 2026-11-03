@@ -38,7 +38,7 @@ func TestDownloadAndValidateImage_RejectsOversizedHTTP(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "cover.jpg")
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err == nil {
 		t.Fatal("expected error for oversized HTTP response, got nil")
 	}
@@ -62,7 +62,7 @@ func TestDownloadAndValidateImage_RejectsMalformedHTTP(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "cover.jpg")
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err == nil {
 		t.Fatal("expected error for non-image HTTP response")
 	}
@@ -85,7 +85,7 @@ func TestDownloadAndValidateImage_RejectsTruncatedJPEG(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "cover.jpg")
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err == nil {
 		t.Fatal("expected error for truncated JPEG")
 	}
@@ -108,7 +108,7 @@ func TestDownloadAndValidateImage_RejectsDimensionBomb(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "cover.jpg")
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err == nil {
 		t.Fatal("expected error for dimension bomb")
 	}
@@ -132,7 +132,7 @@ func TestDownloadAndValidateImage_PreservesExistingOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err == nil {
 		t.Fatal("expected error for invalid download")
 	}
@@ -158,7 +158,7 @@ func TestDownloadAndValidateImage_StagingCleanup(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "staging-test.jpg")
 
-	_ = DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, _ = DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 
 	// Check that no temp files remain in the directory.
 	entries, _ := os.ReadDir(dir)
@@ -181,7 +181,7 @@ func TestDownloadAndValidateImage_SuccessWritesValidImage(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "good.jpg")
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err != nil {
 		t.Fatalf("unexpected error for valid image: %v", err)
 	}
@@ -268,7 +268,7 @@ func TestValidateImageBytes_RejectsTruncatedPNG(t *testing.T) {
 func TestToEmbeddable_RejectsTruncatedJPEG(t *testing.T) {
 	valid := makeJPEG(200, 200)
 	truncated := valid[:len(valid)/2]
-	_, _, err := toEmbeddable(truncated)
+	_, _, err := toEmbeddable(truncated, "")
 	if err == nil {
 		t.Fatal("expected error for truncated JPEG in toEmbeddable")
 	}
@@ -278,7 +278,7 @@ func TestToEmbeddable_RejectsTruncatedJPEG(t *testing.T) {
 // a PNG header claiming dimensions beyond MaxImageDimension.
 func TestToEmbeddable_RejectsDimensionBomb(t *testing.T) {
 	bomb := makePNGHeader(20000, 20000)
-	_, _, err := toEmbeddable(bomb)
+	_, _, err := toEmbeddable(bomb, "")
 	if err == nil {
 		t.Fatal("expected error for dimension bomb in toEmbeddable")
 	}
@@ -390,7 +390,7 @@ func TestLoadImageBytes_RejectsOversizedHTTP(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := loadImageBytes(ts.URL)
+	_, _, err := loadImageBytes(ts.URL)
 	if err == nil {
 		t.Fatal("expected error for oversized HTTP in loadImageBytes")
 	}
@@ -405,7 +405,7 @@ func TestLoadImageBytes_AcceptsValidHTTP(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	data, err := loadImageBytes(ts.URL)
+	data, _, err := loadImageBytes(ts.URL)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -450,7 +450,7 @@ func TestEmbedFolderCover_RejectsOversizedSidecar(t *testing.T) {
 func TestToEmbeddable_FullDecodesJPEG(t *testing.T) {
 	// A valid JPEG passes.
 	valid := makeJPEG(100, 100)
-	out, mime, err := toEmbeddable(valid)
+	out, mime, err := toEmbeddable(valid, "")
 	if err != nil {
 		t.Fatalf("valid JPEG rejected: %v", err)
 	}
@@ -466,7 +466,7 @@ func TestToEmbeddable_FullDecodesJPEG(t *testing.T) {
 // PNG before accepting it.
 func TestToEmbeddable_FullDecodesPNG(t *testing.T) {
 	valid := makePNG(100, 100)
-	out, mime, err := toEmbeddable(valid)
+	out, mime, err := toEmbeddable(valid, "")
 	if err != nil {
 		t.Fatalf("valid PNG rejected: %v", err)
 	}
@@ -599,7 +599,7 @@ func TestDownloadAndValidateImage_HTTP404(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "cover.jpg")
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err == nil {
 		t.Fatal("expected error for HTTP 404")
 	}
@@ -619,7 +619,7 @@ func TestDownloadAndValidateImage_HTTP500(t *testing.T) {
 	dir := t.TempDir()
 	finalPath := filepath.Join(dir, "cover.jpg")
 
-	err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
+	_, err := DownloadAndValidateImage(ts.Client(), ts.URL, finalPath)
 	if err == nil {
 		t.Fatal("expected error for HTTP 500")
 	}
@@ -646,7 +646,7 @@ func TestCoverClient_DownloadCoverToPath_ValidImage(t *testing.T) {
 	dir := t.TempDir()
 	outPath := filepath.Join(dir, "cover.jpg")
 
-	if err := client.DownloadCoverToPath(ts.URL, outPath, false); err != nil {
+	if _, err := client.DownloadCoverToPath(ts.URL, outPath, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -671,7 +671,7 @@ func TestCoverClient_DownloadCoverToPath_Malformed(t *testing.T) {
 	dir := t.TempDir()
 	outPath := filepath.Join(dir, "cover.jpg")
 
-	if err := client.DownloadCoverToPath(ts.URL, outPath, false); err == nil {
+	if _, err := client.DownloadCoverToPath(ts.URL, outPath, false); err == nil {
 		t.Fatal("expected error for malformed image via CoverClient")
 	}
 	if _, statErr := os.Stat(outPath); statErr == nil {

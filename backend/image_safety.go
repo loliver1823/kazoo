@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	// Decoders for exactly the formats in allowedImageFormats.
@@ -165,26 +167,134 @@ func readAllLimited(r io.Reader, maxBytes, sizeHint int64) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// ReadImageBytes reads image bytes from an HTTP URL, local path, or raw
-// byte slice, enforcing the byte limit. For HTTP sources it rejects (not
-// truncates) responses that exceed the limit by reading maxBytes+1.
+// ReadImageBytes reads image bytes from an HTTP URL or a local path,
+// enforcing the byte limit (rejecting, not truncating) and, for HTTP, the
+// Content-Type policy in checkImageContentType. The bytes are not decoded;
+// callers must validate them, and should use readImageSource instead when
+// they can also check the declared format against the decoded one.
 func ReadImageBytes(source string, maxBytes int64) ([]byte, error) {
-	if isHTTP(source) {
-		client := &http.Client{Timeout: imageHTTPTimeout}
-		resp, err := client.Get(source)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
-		}
-		if resp.ContentLength > maxBytes {
-			return nil, fmt.Errorf("declared length %d exceeds %d byte limit", resp.ContentLength, maxBytes)
-		}
-		return readAllLimited(resp.Body, maxBytes, resp.ContentLength)
+	data, _, err := readImageSource(source, maxBytes)
+	return data, err
+}
+
+// readImageSource reads an image from an HTTP(S) URL or a local path under
+// maxBytes. For HTTP it also returns the format the server declared in
+// Content-Type ("" when absent or generic); pass that to
+// checkDeclaredFormat once the bytes are decoded.
+func readImageSource(source string, maxBytes int64) (data []byte, declared string, err error) {
+	if !isHTTP(source) {
+		data, err = ReadLocalImageBytes(source, maxBytes)
+		return data, "", err
 	}
-	return ReadLocalImageBytes(source, maxBytes)
+	client := &http.Client{Timeout: imageHTTPTimeout}
+	resp, err := client.Get(source)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
+	}
+	if declared, err = checkImageContentType(resp.Header.Get("Content-Type")); err != nil {
+		return nil, "", err
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, "", fmt.Errorf("declared length %d exceeds %d byte limit", resp.ContentLength, maxBytes)
+	}
+	data, err = readAllLimited(resp.Body, maxBytes, resp.ContentLength)
+	return data, declared, err
+}
+
+// HTTP Content-Type policy for every image Kazoo downloads (AUD-019). It is
+// applied to the response headers before the body is read:
+//
+//   - no Content-Type: allowed; the bytes alone decide the format;
+//   - application/octet-stream or binary/octet-stream: allowed, same as
+//     absent (object stores and some CDNs default to these);
+//   - image/jpeg (aliases image/jpg, image/pjpeg), image/png (alias
+//     image/x-png), image/webp, image/gif: allowed, and the decoded format
+//     must then equal the declared one (checkDeclaredFormat), so a server
+//     cannot label one format as another;
+//   - anything else - text/html error pages, JSON, image/svg+xml,
+//     image/tiff, image/bmp, multipart, or an unparsable header: rejected.
+//
+// Whatever the header says, the stored extension and every MIME type Kazoo
+// emits come from the decoded format, never from the header.
+var declaredImageTypes = map[string]string{
+	"image/jpeg":  "jpeg",
+	"image/jpg":   "jpeg",
+	"image/pjpeg": "jpeg",
+	"image/png":   "png",
+	"image/x-png": "png",
+	"image/webp":  "webp",
+	"image/gif":   "gif",
+}
+
+var genericBinaryTypes = map[string]bool{
+	"application/octet-stream": true,
+	"binary/octet-stream":      true,
+}
+
+// checkImageContentType applies the policy above to a Content-Type header
+// value and returns the declared format ("" when none is declared).
+func checkImageContentType(header string) (string, error) {
+	if strings.TrimSpace(header) == "" {
+		return "", nil
+	}
+	mediaType, _, err := mime.ParseMediaType(header)
+	if err != nil {
+		return "", fmt.Errorf("unparsable content type %q: %w", header, err)
+	}
+	if genericBinaryTypes[mediaType] {
+		return "", nil
+	}
+	if format, ok := declaredImageTypes[mediaType]; ok {
+		return format, nil
+	}
+	return "", fmt.Errorf("content type %q is not an accepted image type", mediaType)
+}
+
+// checkDeclaredFormat rejects bytes whose decoded format differs from the
+// format the server declared. declared == "" means nothing was declared.
+func checkDeclaredFormat(declared, decoded string) error {
+	if declared != "" && declared != decoded {
+		return fmt.Errorf("server declared %s but the data is %s", ImageFormatMIME(declared), ImageFormatMIME(decoded))
+	}
+	return nil
+}
+
+// imageExtFormats maps every extension Kazoo saves or recognises to its
+// format; ".jpeg" is accepted as an existing JPEG extension.
+var imageExtFormats = map[string]string{
+	".jpg":  "jpeg",
+	".jpeg": "jpeg",
+	".png":  "png",
+	".webp": "webp",
+	".gif":  "gif",
+}
+
+// pathForFormat returns path with its extension changed to match format.
+// An extension that already names the format (".jpg" or ".jpeg" for JPEG)
+// is kept, so callers that pass the right name see it unchanged.
+func pathForFormat(path, format string) string {
+	ext := filepath.Ext(path)
+	if imageExtFormats[strings.ToLower(ext)] == format {
+		return path
+	}
+	return strings.TrimSuffix(path, ext) + ImageFormatExt(format)
+}
+
+// existingImageFile returns the first non-empty regular file named base plus
+// any image extension Kazoo may have saved it under (base has no extension),
+// or "" if there is none.
+func existingImageFile(base string) string {
+	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp", ".gif"} {
+		p := base + ext
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			return p
+		}
+	}
+	return ""
 }
 
 // afterLocalImageOpen, when non-nil, runs after ReadLocalImageBytes has
@@ -226,6 +336,21 @@ func ReadLocalImageBytes(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+// ReadImageDataURL reads a local image through ReadLocalImageBytes, fully
+// validates it, and returns it as a data URL whose MIME type is the
+// validated format's. Nothing is returned for an invalid image.
+func ReadImageDataURL(path string) (string, error) {
+	data, err := ReadLocalImageBytes(path, MaxImageFileBytes)
+	if err != nil {
+		return "", err
+	}
+	_, format, err := ValidateImageBytes(data)
+	if err != nil {
+		return "", err
+	}
+	return imageDataURL(format, data), nil
+}
+
 // ValidateImageBytes fully decodes data to confirm it is a complete,
 // well-formed image within dimension and pixel limits. Returns the decoded
 // config and format. Use this to gate persistence — never write image bytes
@@ -253,31 +378,46 @@ func LimitedCopy(dst io.Writer, src io.Reader, maxBytes int64) (int64, error) {
 }
 
 // DownloadAndValidateImage downloads an image from a URL into memory
-// (bounded by MaxImageDownloadBytes), validates those exact bytes (format
-// magic, full decode, dimension checks), writes them to a staging file and
-// atomically renames it to finalPath. Nothing is re-read from disk, so the
-// bytes installed are the bytes that were validated. On any failure the
-// staging file is removed and any existing finalPath is preserved.
-func DownloadAndValidateImage(httpClient *http.Client, url, finalPath string) error {
+// (bounded by MaxImageDownloadBytes, Content-Type policy applied before the
+// body is read), validates those exact bytes (format allowlist, full decode,
+// dimension checks, declared-vs-decoded format), and installs them
+// atomically. The format is preserved: the file is written at finalPath
+// with its extension changed to match the decoded format (pathForFormat),
+// and that path is returned. Nothing is re-read from disk, so the bytes
+// installed are the bytes that were validated. On any failure no file is
+// left behind and any existing file is preserved.
+func DownloadAndValidateImage(httpClient *http.Client, url, finalPath string) (string, error) {
 	resp, err := httpClient.Get(url)
 	if err != nil {
-		return fmt.Errorf("download failed: %w", err)
+		return "", fmt.Errorf("download failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
+	}
+	declared, err := checkImageContentType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		return "", fmt.Errorf("download failed: %w", err)
 	}
 	if resp.ContentLength > MaxImageDownloadBytes {
-		return fmt.Errorf("download failed: declared length %d exceeds %d byte limit", resp.ContentLength, MaxImageDownloadBytes)
+		return "", fmt.Errorf("download failed: declared length %d exceeds %d byte limit", resp.ContentLength, MaxImageDownloadBytes)
 	}
 	data, err := readAllLimited(resp.Body, MaxImageDownloadBytes, resp.ContentLength)
 	if err != nil {
-		return fmt.Errorf("download failed: %w", err)
+		return "", fmt.Errorf("download failed: %w", err)
 	}
-	if _, _, err := ValidateImageBytes(data); err != nil {
-		return fmt.Errorf("downloaded image is invalid: %w", err)
+	_, format, err := ValidateImageBytes(data)
+	if err != nil {
+		return "", fmt.Errorf("downloaded image is invalid: %w", err)
 	}
-	return installFileAtomic(finalPath, data)
+	if err := checkDeclaredFormat(declared, format); err != nil {
+		return "", fmt.Errorf("downloaded image is invalid: %w", err)
+	}
+	dest := pathForFormat(finalPath, format)
+	if err := installFileAtomic(dest, data); err != nil {
+		return "", err
+	}
+	return dest, nil
 }
 
 // installFileAtomic writes data to a staging file beside finalPath and

@@ -145,20 +145,15 @@ func writeTagImage(filePath string, coverPath string) error {
 	if len(imgData) == 0 {
 		return fmt.Errorf("cover image is empty")
 	}
-	// Validate the image is complete and within dimension limits (AUD-004/AUD-019).
-	if _, _, verr := ValidateImageBytes(imgData); verr != nil {
+	// Fully decode (complete, within limits) and apply the embedding format
+	// policy: JPEG/PNG kept as-is, WebP/GIF transcoded to JPEG. The MIME type
+	// written to the tag is the validated format's (AUD-004/AUD-019).
+	embData, mimeType, verr := toEmbeddable(imgData, "")
+	if verr != nil {
 		return fmt.Errorf("cover image invalid: %w", verr)
 	}
 
-	mimeType := http.DetectContentType(imgData)
-	if idx := strings.Index(mimeType, ";"); idx >= 0 {
-		mimeType = mimeType[:idx]
-	}
-	if mimeType == "application/octet-stream" {
-		mimeType = ""
-	}
-
-	if err := taglib.WriteImageOptions(norm.NFC.String(filePath), imgData, 0, "Front Cover", "Cover", mimeType); err != nil {
+	if err := taglib.WriteImageOptions(norm.NFC.String(filePath), embData, 0, "Front Cover", "Cover", mimeType); err != nil {
 		return fmt.Errorf("failed to write image: %w", err)
 	}
 	return nil

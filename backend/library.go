@@ -8,7 +8,6 @@ package backend
 
 import (
 	"database/sql"
-	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"os"
@@ -2289,25 +2288,18 @@ func GetEmbeddedCover(path string) (string, error) {
 	data, err := readEmbeddedImage(path)
 	url := ""
 	if err == nil && len(data) > 0 && int64(len(data)) <= MaxImageFileBytes {
-		// Validate the embedded image before serving it (AUD-004/AUD-019).
-		if _, _, verr := ValidateImageBytes(data); verr == nil {
-			mime := "image/jpeg"
-			if imageExtensionFromBytes(data) == ".png" {
-				mime = "image/png"
-			}
-			url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+		// Validate the embedded image before serving it; the data URL's MIME
+		// type is the validated format's (AUD-004/AUD-019).
+		if _, format, verr := ValidateImageBytes(data); verr == nil {
+			url = imageDataURL(format, data)
 		}
 	}
 	if url == "" {
 		if cover := folderCoverPath(path); cover != "" {
 			// no embedded art — fall back to a sidecar cover.jpg/folder.jpg
 			if fdata, ferr := ReadLocalImageBytes(cover, MaxImageFileBytes); ferr == nil && len(fdata) > 0 {
-				if _, _, verr := ValidateImageBytes(fdata); verr == nil {
-					mime := "image/jpeg"
-					if imageExtensionFromBytes(fdata) == ".png" {
-						mime = "image/png"
-					}
-					url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(fdata)
+				if _, format, verr := ValidateImageBytes(fdata); verr == nil {
+					url = imageDataURL(format, fdata)
 				}
 			}
 		}
