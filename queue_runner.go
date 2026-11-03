@@ -226,14 +226,14 @@ func ensureCooldownClock(msg string) {
 
 // backfillItemMetadata fills gaps from a single-track Spotify fetch so the
 // folder template and tags always have album artist / release date / number.
-func (a *App) backfillItemMetadata(item *backend.DownloadItem) {
+func (a *App) backfillItemMetadata(parent context.Context, item *backend.DownloadItem) {
 	if item.SpotifyID == "" {
 		return
 	}
 	if item.ReleaseDate != "" && item.TrackNo > 0 && item.AlbumArtist != "" && item.Category != "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	data, err := backend.GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+item.SpotifyID, false, 0, ", ", nil)
 	if err != nil {
@@ -362,12 +362,15 @@ func (a *App) runDownloadQueue() {
 			time.Sleep(time.Duration(sleep) * time.Second)
 			continue
 		}
-		item, ok := backend.ClaimNextQueued()
+		item, ctx, end, ok := backend.ClaimNextQueued()
 		if !ok {
 			time.Sleep(1200 * time.Millisecond)
 			continue
 		}
-		a.processQueueItem(item)
+		a.processQueueItem(ctx, item)
+		// Only now is the item's flow over: a removal waiting on it may
+		// drop the row.
+		end()
 	}
 }
 
@@ -386,7 +389,10 @@ func firstLine(s string) string {
 	return s
 }
 
-func (a *App) processQueueItem(item backend.DownloadItem) {
+// processQueueItem runs one claimed item. ctx is cancelled when the row is
+// removed (see backend/download_cancel.go); the flow then stops without
+// producing or reporting a file.
+func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	// Phase timings: "preparing" stalls are invisible without them.
 	// KAZOO_DEBUG=1 to see where an item's startup latency goes.
 	phaseStart := time.Now()
@@ -396,6 +402,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		backend.Dbgf("queue[%s] %s: %dms (total %dms)\n", item.TrackName, name,
 			now.Sub(lastPhase).Milliseconds(), now.Sub(phaseStart).Milliseconds())
 		lastPhase = now
+	}
+
+	if ctx.Err() != nil {
+		return // removed before it started
 	}
 
 	// Cross-album recording dedup: if this exact recording (same ISRC) is
@@ -411,7 +421,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			if isrc == "" && item.SpotifyID != "" {
 				isrc = backend.ResolveTrackISRC(item.SpotifyID)
 			}
-			if t := backend.FindTrackByISRC(isrc); t != nil {
+			if t := backend.FindTrackByISRC(isrc); t != nil && ctx.Err() == nil {
 				// Record the membership first: it carries this album's
 				// track/disc position, which the copy is retagged from.
 				backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
@@ -436,8 +446,11 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	}
 	phase("dedup-check")
 	rs := a.loadRunnerSettings()
-	a.backfillItemMetadata(&item)
+	a.backfillItemMetadata(ctx, &item)
 	phase("metadata-backfill")
+	if ctx.Err() != nil {
+		return // removed while preparing; nothing was produced
+	}
 
 	displayArtist := item.ArtistName
 	if displayArtist == "" {
@@ -639,6 +652,8 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			probed = true
 		case <-time.After(12 * time.Second):
 			backend.Dbgln("badge-source probe timed out, using source order")
+		case <-ctx.Done():
+			return // removed while probing
 		}
 		phase("badge-probe")
 		if probed && probe.err == nil && probe.q.Found && probe.q.Source != "" {

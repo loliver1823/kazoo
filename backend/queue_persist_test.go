@@ -53,6 +53,15 @@ func resetQueueState() {
 	queueWriteErr = nil
 	queueLoadErr = nil
 	queueStatusMu.Unlock()
+	totalDownloadedLock.Lock()
+	totalDownloaded = 0
+	totalDownloadedLock.Unlock()
+	sessionStartLock.Lock()
+	sessionStartTime = 0
+	sessionStartLock.Unlock()
+	currentItemLock.Lock()
+	currentItemID = ""
+	currentItemLock.Unlock()
 }
 
 func readQueueJSON(t *testing.T, path string) []DownloadItem {

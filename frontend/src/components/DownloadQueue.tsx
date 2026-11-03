@@ -205,6 +205,9 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
     const removeSelected = async () => {
         if (!selectedItems.length) return;
+        // An active download is cancelled and removed once it has stopped;
+        // the call returns when that has happened.
+        if (selectedItems.some((i: any) => i.status === "downloading")) toast.info("Stopping the download before removing it…");
         try {
             await RemoveDownloadItems(selectedItems.map((i: any) => i.id));
             setSelected(new Set());

@@ -132,6 +132,10 @@ func hermeticHome(t *testing.T, configJSON string) string {
 	// Isolate KAZOO_DEFAULT_MUSIC_DIR so an externally-set value
 	// cannot leak a real path into the authority roots.
 	t.Setenv("KAZOO_DEFAULT_MUSIC_DIR", filepath.Join(tmpHome, "Music"))
+	// Queue saves run in the background: settle them while this home is
+	// still the redirected one, so none races the temp-dir removal or lands
+	// in the real profile after the variables are restored.
+	t.Cleanup(func() { _ = backend.FlushDownloadQueue() })
 	return tmpHome
 }
 

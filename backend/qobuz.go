@@ -474,7 +474,7 @@ func (q *QobuzDownloader) DownloadFile(url, filepath string) error {
 		Timeout: 5 * time.Minute,
 	}
 
-	req, err := NewRequestWithDefaultHeaders(http.MethodGet, url, nil)
+	req, err := newDownloadRequest(url)
 	if err != nil {
 		return fmt.Errorf("failed to create download request: %w", err)
 	}
