@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"kazoo/backend"
 	"strings"
@@ -833,6 +834,16 @@ func postAPI(t *testing.T, client *http.Client, base, method, body string) *http
 	return resp
 }
 
+// hostPath picks the Windows form of a test path on Windows and the POSIX
+// form elsewhere, so path-safety cases exercise the host's own absolute and
+// traversal syntax (a backslash is an ordinary filename character on POSIX).
+func hostPath(windows, posix string) string {
+	if runtime.GOOS == "windows" {
+		return windows
+	}
+	return posix
+}
+
 // mustJSON returns s as a JSON-encoded string literal for embedding in test payloads.
 func mustJSON(t *testing.T, s string) string {
 	t.Helper()
@@ -1166,7 +1177,8 @@ func TestCheckFilesExistenceAbsoluteRelativePathRejected(t *testing.T) {
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[` + mustJSON(t, musicDir) + `,"",` +
-		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"C:\\Windows\\System32"}]]`
+		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":` +
+		mustJSON(t, hostPath(`C:\Windows\System32`, "/etc")) + `}]]`
 	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
@@ -1180,7 +1192,8 @@ func TestCheckFilesExistenceTraversalRelativePathRejected(t *testing.T) {
 	client := bootstrap(t, ts, result.LaunchSecret)
 
 	body := `[` + mustJSON(t, musicDir) + `,"",` +
-		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":"..\\..\\Windows"}]]`
+		`[{"spotify_id":"x","track_name":"a","artist_name":"b","relative_path":` +
+		mustJSON(t, hostPath(`..\..\Windows`, "../../etc")) + `}]]`
 	resp := postAPI(t, client, ts.URL, "CheckFilesExistence", body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
@@ -1355,7 +1368,7 @@ func TestValidateRelativePathAcceptsNormal(t *testing.T) {
 }
 
 func TestValidateRelativePathRejectsAbsolute(t *testing.T) {
-	for _, p := range []string{`C:\Windows`, `D:\Data`} {
+	for _, p := range []string{hostPath(`C:\Windows`, "/windows"), hostPath(`D:\Data`, "/data")} {
 		if err := validateRelativePath(p); err == nil {
 			t.Fatalf("validateRelativePath(%q) accepted absolute path", p)
 		}
@@ -1380,24 +1393,24 @@ func TestPathValidatorRejectsEmptyDotRelative(t *testing.T) {
 }
 
 func TestPathValidatorAcceptsContained(t *testing.T) {
-	validate := pathValidator([]string{`C:\Music`})
-	if err := validate(`C:\Music\test.flac`); err != nil {
+	validate := pathValidator([]string{hostPath(`C:\Music`, "/music")})
+	if err := validate(hostPath(`C:\Music\test.flac`, "/music/test.flac")); err != nil {
 		t.Fatalf("contained path rejected: %v", err)
 	}
 }
 
 func TestPathValidatorRejectsOutside(t *testing.T) {
-	validate := pathValidator([]string{`C:\Music`})
-	if err := validate(`C:\Windows\System32`); err == nil {
+	validate := pathValidator([]string{hostPath(`C:\Music`, "/music")})
+	if err := validate(hostPath(`C:\Windows\System32`, "/windows/system32")); err == nil {
 		t.Fatal("outside path accepted")
 	}
 }
 
 func TestPathValidatorFrozenCopy(t *testing.T) {
-	roots := []string{`C:\Music`}
+	roots := []string{hostPath(`C:\Music`, "/music")}
 	validate := pathValidator(roots)
-	roots[0] = `C:\Windows`
-	if err := validate(`C:\Music\test.flac`); err != nil {
+	roots[0] = hostPath(`C:\Windows`, "/windows")
+	if err := validate(hostPath(`C:\Music\test.flac`, "/music/test.flac")); err != nil {
 		t.Fatalf("mutation affected frozen roots: %v", err)
 	}
 }
