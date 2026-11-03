@@ -36,7 +36,7 @@ import (
 	"sync"
 	"time"
 
-	"go.senan.xyz/taglib"
+	"kazoo/backend/internal/taglib"
 )
 
 const (

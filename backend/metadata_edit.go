@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"go.senan.xyz/taglib"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 )
 
 type TrackMeta struct {
 	Path        string `json:"path"`
 	Title       string `json:"title"`
-	Artist      string `json:"artist"`      // "; " separated for multiple
+	Artist      string `json:"artist"` // "; " separated for multiple
 	AlbumArtist string `json:"albumArtist"`
 	Album       string `json:"album"`
 	Genre       string `json:"genre"`
