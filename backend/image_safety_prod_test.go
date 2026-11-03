@@ -1002,3 +1002,22 @@ func TestCoverClient_DownloadCoverAndHeader_RejectHostileResponses(t *testing.T)
 		})
 	}
 }
+
+// TestEmbedFolderCover_MalformedFLACReturnsError: go-flac panics on a FLAC
+// with no audio frames; EmbedFolderCover (reached from the library scan)
+// must return an error and leave the file alone instead of crashing.
+func TestEmbedFolderCover_MalformedFLACReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	p := audioFixture(t, dir, "normal.flac") // valid metadata, zero frames
+	if err := os.WriteFile(filepath.Join(dir, "cover.png"), makePNG(8, 8), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := mustRead(t, p)
+	embedded, err := EmbedFolderCover(p)
+	if err == nil || embedded {
+		t.Fatalf("EmbedFolderCover = (%v, %v), want an error", embedded, err)
+	}
+	if !bytes.Equal(before, mustRead(t, p)) {
+		t.Fatal("FLAC modified despite the parse failure")
+	}
+}

@@ -140,7 +140,15 @@ func embedCoverBytes(filePath string, imgData []byte, mime string) error {
 	}
 }
 
-func embedCoverFlac(filePath string, imgData []byte, mime string) error {
+func embedCoverFlac(filePath string, imgData []byte, mime string) (err error) {
+	// go-flac panics on some malformed input (a FLAC with no audio frames
+	// indexes an empty slice); the library scan reaches this through
+	// EmbedFolderCover, so turn that into an error instead of a crash.
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("parse FLAC %q: %v", filePath, r)
+		}
+	}()
 	f, err := flac.ParseFile(filePath)
 	if err != nil {
 		return err
