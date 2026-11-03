@@ -690,3 +690,101 @@ func TestTidalCommunityFallback(t *testing.T) {
 		t.Fatalf("both failures must be reported: %v", err)
 	}
 }
+
+// Removing or cancelling the queue row aborts a zarz request that is already
+// in flight, not just the next retry (AUD-009 cancellation contract).
+func TestCancellingTheDownloadAbortsAZarzRequestInFlight(t *testing.T) {
+	f := newFakeZarz(t)
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	f.dl = func(w http.ResponseWriter, _ int) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(10 * time.Second):
+		}
+		qobuzOK(w, 1)
+	}
+	useFakeZarz(t, f)
+	t.Cleanup(func() { close(release) }) // runs before the server closes
+
+	const itemID = "zarz-inflight"
+	_, endItem := BeginItemDownload(itemID)
+	done := make(chan error, 1)
+	go func() {
+		defer endItem()
+		_, err := NewQobuzDownloader().getQobuzZarzDownloadURL(1, "27")
+		done <- err
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the download request never reached the gateway")
+	}
+
+	start := time.Now()
+	stopped := cancelItemDownload(itemID)
+	select {
+	case err := <-done:
+		if !IsDownloadCancelledError(err) {
+			t.Fatalf("error = %v, want a cancellation", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("took %v to abort; the request was not bound to the download", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelling the download did not abort the zarz request")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the download flow never reported that it stopped")
+	}
+}
+
+// A verification waiting on the user ends when its download is cancelled,
+// and its callback listener closes with it.
+func TestCancellingTheDownloadEndsAPendingVerification(t *testing.T) {
+	f := newFakeZarz(t)
+	f.dl = qobuzOK
+	browser, _ := useFakeZarz(t, f)
+	browser.ignore = true
+
+	const itemID = "zarz-verify"
+	_, endItem := BeginItemDownload(itemID)
+	done := make(chan error, 1)
+	go func() {
+		defer endItem()
+		_, err := NewQobuzDownloader().getQobuzZarzDownloadURL(1, "27")
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for browser.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if browser.count() == 0 {
+		t.Fatal("no challenge was opened")
+	}
+
+	stopped := cancelItemDownload(itemID)
+	select {
+	case err := <-done:
+		if !IsDownloadCancelledError(err) {
+			t.Fatalf("error = %v, want a cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelling the download did not end the verification wait")
+	}
+	<-stopped
+
+	browser.mu.Lock()
+	page, _ := url.Parse(browser.opened[0])
+	browser.mu.Unlock()
+	if resp, err := http.Get(page.Query().Get("cb") + "&grant=late"); err == nil {
+		resp.Body.Close()
+		t.Fatal("the callback listener outlived the cancelled verification")
+	}
+	if len(f.exchangeBodies) != 0 || len(f.tickets) != 0 {
+		t.Fatalf("a cancelled verification went on to exchange %d / ticket %d", len(f.exchangeBodies), len(f.tickets))
+	}
+}

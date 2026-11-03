@@ -202,7 +202,9 @@ func doCommunityRequest(client *http.Client, service string, reqFn func() (*http
 			return nil, err
 		}
 
-		resp, err := client.Do(req)
+		// Bound to the executing download: removing or cancelling its queue
+		// row aborts the request in flight.
+		resp, err := client.Do(req.WithContext(ActiveDownloadContext()))
 		if err != nil {
 			return nil, err
 		}

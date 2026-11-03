@@ -324,6 +324,9 @@ func (s *signedSession) invalidate(used *signedSessionRecord) {
 	}
 }
 
+// httpClient carries the session's own requests (bootstrap, exchange,
+// refresh). Each request is bound to the executing download's context, so
+// removing or cancelling that queue row aborts it at once.
 func (s *signedSession) httpClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second}
 }
@@ -419,7 +422,7 @@ func (s *signedSession) bootstrap(record *signedSessionRecord) (*signedSessionBo
 	query.Set("platform", s.cfg.platform)
 	bootstrapURL.RawQuery = query.Encode()
 
-	req, err := http.NewRequest(http.MethodGet, bootstrapURL.String(), nil)
+	req, err := http.NewRequestWithContext(ActiveDownloadContext(), http.MethodGet, bootstrapURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +500,7 @@ func (s *signedSession) exchange(record *signedSessionRecord, grant string) (*si
 	// A 429 here is retried twice, waiting Retry-After clamped to 1–300 s
 	// (exchange.rs exchange_owned).
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequest(http.MethodPost, s.endpoint("/session/exchange"), bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ActiveDownloadContext(), http.MethodPost, s.endpoint("/session/exchange"), bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
 		}
@@ -536,7 +539,7 @@ func (s *signedSession) exchange(record *signedSessionRecord, grant string) (*si
 func (s *signedSession) refreshLocked(record *signedSessionRecord) {
 	s.lastRefresh = time.Now()
 	payload, _ := json.Marshal(map[string]string{"install_id": record.InstallID})
-	req, err := http.NewRequest(http.MethodPost, s.endpoint(s.cfg.refreshPath), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ActiveDownloadContext(), http.MethodPost, s.endpoint(s.cfg.refreshPath), bytes.NewReader(payload))
 	if err != nil {
 		return
 	}

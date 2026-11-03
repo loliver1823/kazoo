@@ -194,7 +194,9 @@ func (s *signedSession) send(client *http.Client, method, path string, body []by
 		if body != nil {
 			reader = bytes.NewReader(body)
 		}
-		req, err := http.NewRequest(method, s.endpoint(path), reader)
+		// Bound to the executing download: removing or cancelling its queue
+		// row aborts the request in flight, not just the next retry.
+		req, err := http.NewRequestWithContext(ActiveDownloadContext(), method, s.endpoint(path), reader)
 		if err != nil {
 			return nil, err
 		}
@@ -207,7 +209,9 @@ func (s *signedSession) send(client *http.Client, method, path string, body []by
 			req.Header.Set(name, value)
 		}
 		if err := s.sign(req, record); err != nil {
-			return nil, fmt.Errorf("failed to sign zarz request: %w", err)
+			// Nothing unsigned is ever sent (AUD-029), and no quality tier
+			// would sign any better.
+			return nil, &signedSessionError{name: "zarz", err: fmt.Errorf("failed to sign zarz request: %w", err)}
 		}
 		resp, err := client.Do(req)
 		if err != nil {
