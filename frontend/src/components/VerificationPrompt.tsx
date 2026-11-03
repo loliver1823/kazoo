@@ -67,7 +67,9 @@ export function VerificationPrompt() {
 
     return (
         <Dialog open={target !== null} onOpenChange={(open) => { if (!open) setTarget(null); }}>
-            <DialogContent className="sm:max-w-md">
+            {/* A stray click outside must not lose the prompt: the check keeps
+                waiting and nothing else reopens it. X and Escape still close. */}
+            <DialogContent className="sm:max-w-md" onInteractOutside={(e) => e.preventDefault()}>
                 <DialogHeader>
                     <DialogTitle>One-time download verification</DialogTitle>
                     <DialogDescription>

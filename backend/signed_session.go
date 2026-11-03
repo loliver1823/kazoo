@@ -326,8 +326,9 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	// a while instead of each opening another browser tab.
 	if !s.verifyFailedAt.IsZero() {
 		if wait := s.verifyCooldownLocked() - time.Since(s.verifyFailedAt); wait > 0 {
+			// Callers wrap this as "<name> verification failed: …".
 			return nil, &signedSessionError{name: s.cfg.name, err: fmt.Errorf(
-				"%s verification was not completed; asking again in %d min", s.cfg.name, int(wait.Minutes())+1)}
+				"browser check not completed; asking again in %d min", int(wait.Minutes())+1)}
 		}
 	}
 	if err := s.establishLocked(record); err != nil {
