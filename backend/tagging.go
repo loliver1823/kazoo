@@ -260,16 +260,14 @@ func shouldRetryM4ARewriteWithMP4(output string) bool {
 }
 
 func extractCoverArtWithTagLib(filePath string) (string, error) {
-	imgData, err := taglib.ReadImage(norm.NFC.String(filePath))
+	// Bounded before any copy into Go memory (AUD-004/AUD-019); an
+	// oversized picture comes back as taglib.ErrImageTooLarge.
+	imgData, err := readEmbeddedImage(filePath)
 	if err != nil {
 		return "", err
 	}
 	if len(imgData) == 0 {
 		return "", fmt.Errorf("no cover art found")
-	}
-	// Reject oversized embedded art (AUD-004/AUD-019).
-	if int64(len(imgData)) > MaxImageFileBytes {
-		return "", fmt.Errorf("embedded cover art exceeds %d byte limit", MaxImageFileBytes)
 	}
 	// Validate the image is complete and within dimension limits.
 	if _, _, verr := ValidateImageBytes(imgData); verr != nil {

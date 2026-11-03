@@ -7,6 +7,7 @@ package backend
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image/jpeg"
 	"os"
@@ -205,8 +206,14 @@ func replaceFile(src, dst string) error {
 // EmbedFolderCover embeds a sidecar folder cover into a file that has no embedded
 // art. Returns true if it embedded one.
 func EmbedFolderCover(filePath string) (bool, error) {
-	if existing, _ := taglibReadImageSafe(filePath); len(existing) > 0 {
+	existing, err := readEmbeddedImage(filePath)
+	if errors.Is(err, taglib.ErrImageTooLarge) || len(existing) > 0 {
+		// The file already carries art (even if too large for us to use);
+		// never overwrite it.
 		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read embedded art: %w", err)
 	}
 	cover := folderCoverPath(filePath)
 	if cover == "" {
@@ -270,11 +277,19 @@ func EmbedCoverFromSource(trackIDs []int64, source string) (int, error) {
 	return count, nil
 }
 
-func taglibReadImageSafe(path string) (data []byte, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("read image panic: %v", r)
-		}
-	}()
-	return taglib.ReadImage(norm.NFC.String(path))
+// readEmbeddedImage returns the first picture embedded in an audio file
+// (empty if there is none). It is the only way the backend reads embedded
+// art, and it is max-aware end to end (AUD-004/AUD-019):
+//   - TagLib parses the file inside a WASM instance whose linear memory is
+//     capped at taglib.MaxModuleMemoryBytes, with at most
+//     taglib.MaxConcurrentModules instances live, so a hostile picture fails
+//     inside the module instead of growing it without bound;
+//   - the picture length is compared with MaxImageFileBytes before anything
+//     is copied into Go memory (taglib.ErrImageTooLarge otherwise);
+//   - host-glue panics come back as errors.
+//
+// The bytes are NOT validated as an image; callers must still run
+// ValidateImageBytes / SafeDecode before serving or persisting them.
+func readEmbeddedImage(path string) ([]byte, error) {
+	return taglib.ReadImageMax(norm.NFC.String(path), 0, int(MaxImageFileBytes))
 }

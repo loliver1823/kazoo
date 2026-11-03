@@ -1,14 +1,40 @@
+// Package taglib is a fork of go.senan.xyz/taglib v0.11.1 (LGPL-2.1, see
+// LICENSE in this directory). taglib.wasm and taglib.cpp are unmodified
+// upstream files; only this Go host file differs.
+//
+// Modifications by the Kazoo authors (2026-11-03), made so that reading
+// untrusted audio files cannot exhaust process memory (audit AUD-004/AUD-019):
+//
+//   - Every WASM instance runs in a runtime whose linear memory is capped at
+//     MaxModuleMemoryBytes (upstream: wazero default of 4 GiB). TagLib parses
+//     all embedded pictures when it opens a file, so this cap bounds the
+//     in-WASM allocation for every operation, not only image reads. An
+//     allocation beyond the cap fails inside the module and surfaces as an
+//     error from the call.
+//   - At most MaxConcurrentModules instances are live at once, so the total
+//     WASM memory is bounded by MaxConcurrentModules × MaxModuleMemoryBytes.
+//   - ReadImage/ReadImageOptions are replaced by ReadImageMax, which checks
+//     the picture length reported by the module against a caller-supplied
+//     maximum before copying anything into Go memory.
+//   - Panics in the host glue (failed module malloc, memory read errors,
+//     module close errors) are returned as errors instead of crashing the
+//     process.
+//   - PeakModuleMemory reports the largest linear memory seen at module
+//     close, used by tests to substantiate the cap.
 package taglib
 
 import (
 	"bytes"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -17,11 +43,51 @@ import (
 )
 
 //go:embed taglib.wasm
-var binary []byte // WASM blob. To override, go build -ldflags="-X 'go.senan.xyz/taglib.binaryPath=/path/to/taglib.wasm'"
+var binary []byte // WASM blob. To override, go build -ldflags="-X 'kazoo/backend/internal/taglib.binaryPath=/path/to/taglib.wasm'"
 var binaryPath string
 
 var ErrInvalidFile = fmt.Errorf("invalid file")
 var ErrSavingFile = fmt.Errorf("can't save file")
+
+// ErrImageTooLarge is returned by ReadImageMax when the embedded picture is
+// larger than the caller's limit. Nothing is copied into Go memory.
+var ErrImageTooLarge = errors.New("embedded image exceeds size limit")
+
+const (
+	// wasmPageSize is the WebAssembly linear-memory page size.
+	wasmPageSize = 64 << 10
+
+	// MaxModuleMemoryBytes caps the linear memory of each TagLib instance.
+	// The embedded binary declares no maximum (min 2 pages), so upstream
+	// inherits wazero's 4 GiB default. Measured peaks (taglib_bounds_test.go,
+	// TestModuleMemory_LegitimateLargeImagesFitUnderCap) for a 30 MiB
+	// picture, the largest Kazoo accepts: ~90 MiB to read it back, ~180 MiB
+	// to write it into an M4A, ~240 MiB to replace an existing 30 MiB APIC
+	// in an MP3. 512 MiB keeps 2x headroom over the worst legitimate case.
+	MaxModuleMemoryBytes = 512 << 20
+
+	// MaxConcurrentModules bounds the number of live instances, so the
+	// worst-case total WASM memory is MaxConcurrentModules ×
+	// MaxModuleMemoryBytes (1 GiB).
+	MaxConcurrentModules = 2
+)
+
+// moduleSlots is a counting semaphore over live module instances.
+var moduleSlots = make(chan struct{}, MaxConcurrentModules)
+
+// peakModuleMemory is the largest linear-memory size observed at close.
+var peakModuleMemory atomic.Uint64
+
+// PeakModuleMemory returns the largest linear memory, in bytes, that any
+// TagLib instance reached so far in this process (observed at close).
+func PeakModuleMemory() uint64 { return peakModuleMemory.Load() }
+
+// recoverErr converts a panic raised by the host glue into an error.
+func recoverErr(err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("taglib: %v", r)
+	}
+}
 
 // These constants define normalized tag keys used by TagLib's [property mapping].
 // When using [ReadTags], the library will map format-specific metadata to these standardized keys.
@@ -135,8 +201,8 @@ const (
 )
 
 // ReadTags reads all metadata tags from an audio file at the given path.
-func ReadTags(path string) (map[string][]string, error) {
-	var err error
+func ReadTags(path string) (_ map[string][]string, err error) {
+	defer recoverErr(&err)
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("make path abs %w", err)
@@ -193,8 +259,8 @@ type ImageDesc struct {
 }
 
 // ReadProperties reads the audio properties from a file at the given path.
-func ReadProperties(path string) (Properties, error) {
-	var err error
+func ReadProperties(path string) (_ Properties, err error) {
+	defer recoverErr(&err)
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return Properties{}, fmt.Errorf("make path abs %w", err)
@@ -243,8 +309,8 @@ const (
 )
 
 // WriteTags writes the metadata key-values pairs to path. The behavior can be controlled with [WriteOption].
-func WriteTags(path string, tags map[string][]string, opts WriteOption) error {
-	var err error
+func WriteTags(path string, tags map[string][]string, opts WriteOption) (err error) {
+	defer recoverErr(&err)
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return fmt.Errorf("make path abs %w", err)
@@ -272,11 +338,6 @@ func WriteTags(path string, tags map[string][]string, opts WriteOption) error {
 	return nil
 }
 
-// ReadImage reads the first embedded image from path. Returns empty byte slice if no images exist.
-func ReadImage(path string) ([]byte, error) {
-	return ReadImageOptions(path, 0)
-}
-
 // WriteImage writes image as an embedded "Front Cover" at index 0 with auto-detected MIME type.
 // Set image to nil to clear the image at that index.
 func WriteImage(path string, image []byte) error {
@@ -287,10 +348,19 @@ func WriteImage(path string, image []byte) error {
 	return WriteImageOptions(path, image, 0, "Front Cover", "Added by go-taglib", mimeType)
 }
 
-// ReadImageOptions reads the embedded image at the specified index from path.
-// Index 0 is the first image. Returns empty byte slice if index is out of range.
-func ReadImageOptions(path string, index int) ([]byte, error) {
-	var err error
+// ReadImageMax reads the embedded image at index (0 = first) from path.
+// Returns an empty slice if the file has no image at that index. If the
+// picture is longer than maxBytes it returns ErrImageTooLarge without
+// copying the picture into Go memory. The in-module allocation that TagLib
+// makes while parsing the file is bounded by MaxModuleMemoryBytes; a file
+// whose metadata does not fit fails with an error.
+//
+// This replaces upstream's unbounded ReadImage/ReadImageOptions.
+func ReadImageMax(path string, index int, maxBytes int) (_ []byte, err error) {
+	defer recoverErr(&err)
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("negative image limit %d", maxBytes)
+	}
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("make path abs %w", err)
@@ -302,19 +372,24 @@ func ReadImageOptions(path string, index int) ([]byte, error) {
 	}
 	defer mod.close()
 
-	var img wasmBytes
+	img := boundedBytes{max: uint32(min(int64(maxBytes), math.MaxUint32))}
 	if err := mod.call("taglib_file_read_image", &img, wasmString(wasmPath(path)), wasmInt(index)); err != nil {
 		return nil, fmt.Errorf("call: %w", err)
 	}
-
-	return img, nil
+	if img.tooLarge {
+		return nil, fmt.Errorf("%w: %d bytes > %d", ErrImageTooLarge, img.size, maxBytes)
+	}
+	if img.data == nil {
+		return []byte{}, nil
+	}
+	return img.data, nil
 }
 
 // WriteImageOptions writes an image with custom metadata.
 // Index specifies which image slot to write to (0 = first image).
 // Set image to nil to clear the image at that index.
-func WriteImageOptions(path string, image []byte, index int, imageType, description, mimeType string) error {
-	var err error
+func WriteImageOptions(path string, image []byte, index int, imageType, description, mimeType string) (err error) {
+	defer recoverErr(&err)
 	path, err = filepath.Abs(path)
 	if err != nil {
 		return fmt.Errorf("make path abs %w", err)
@@ -341,7 +416,15 @@ type rc struct {
 	wazero.CompiledModule
 }
 
-var getRuntimeOnce = sync.OnceValues(func() (rc, error) {
+// getRuntime returns the process-wide runtime. It is a variable only so
+// tests in this package can substitute a runtime with a smaller cap.
+var getRuntime = sync.OnceValues(func() (rc, error) {
+	return newRuntime(MaxModuleMemoryBytes / wasmPageSize)
+})
+
+// newRuntime builds a runtime whose module memories may not exceed
+// memoryLimitPages pages.
+func newRuntime(memoryLimitPages uint32) (rc, error) {
 	ctx := context.Background()
 
 	cacheDir := filepath.Join(os.TempDir(), "go-taglib-wasm")
@@ -352,7 +435,8 @@ var getRuntimeOnce = sync.OnceValues(func() (rc, error) {
 
 	runtime := wazero.NewRuntimeWithConfig(ctx,
 		wazero.NewRuntimeConfig().
-			WithCompilationCache(compilationCache),
+			WithCompilationCache(compilationCache).
+			WithMemoryLimitPages(memoryLimitPages),
 	)
 	wasi_snapshot_preview1.MustInstantiate(ctx, runtime)
 
@@ -371,7 +455,6 @@ var getRuntimeOnce = sync.OnceValues(func() (rc, error) {
 		if err != nil {
 			return rc{}, fmt.Errorf("read custom binary path: %w", err)
 		}
-		clear(binary)
 	}
 
 	compiled, err := runtime.CompileModule(ctx, bin)
@@ -383,7 +466,7 @@ var getRuntimeOnce = sync.OnceValues(func() (rc, error) {
 		Runtime:        runtime,
 		CompiledModule: compiled,
 	}, nil
-})
+}
 
 type module struct {
 	mod api.Module
@@ -392,10 +475,20 @@ type module struct {
 func newModule(dir string) (module, error)   { return newModuleOpt(dir, false) }
 func newModuleRO(dir string) (module, error) { return newModuleOpt(dir, true) }
 func newModuleOpt(dir string, readOnly bool) (module, error) {
-	rt, err := getRuntimeOnce()
+	rt, err := getRuntime()
 	if err != nil {
 		return module{}, fmt.Errorf("get runtime once: %w", err)
 	}
+
+	// Hold a slot for the lifetime of the instance. On success ownership
+	// passes to module.close; on any error or panic it is released here.
+	moduleSlots <- struct{}{}
+	owned := true
+	defer func() {
+		if owned {
+			<-moduleSlots
+		}
+	}()
 
 	fsConfig := wazero.NewFSConfig()
 	if readOnly {
@@ -416,6 +509,7 @@ func newModuleOpt(dir string, readOnly bool) (module, error) {
 		return module{}, err
 	}
 
+	owned = false
 	return module{
 		mod: mod,
 	}, nil
@@ -496,9 +590,19 @@ func (b wasmBytes) encode(m *module) uint64 {
 	}
 	return uint64(ptr)
 }
-func (b *wasmBytes) decode(m *module, val uint64) {
+
+// boundedBytes decodes a ByteData result, refusing to copy more than max
+// bytes into Go memory.
+type boundedBytes struct {
+	max      uint32
+	data     []byte
+	size     uint32
+	tooLarge bool
+}
+
+func (b *boundedBytes) decode(m *module, val uint64) {
 	if val != 0 {
-		*b = readBytes(m, uint32(val))
+		b.data, b.size, b.tooLarge = readBytesMax(m, uint32(val), b.max)
 	}
 }
 
@@ -570,10 +674,20 @@ func (m *module) call(name string, dest wasmResult, args ...wasmArg) error {
 	return nil
 }
 
+// close releases the instance and its slot. A Close error is not fatal: the
+// instance is unusable either way and its memory is reclaimed by the GC.
 func (m *module) close() {
-	if err := m.mod.Close(context.Background()); err != nil {
-		panic(err)
+	defer func() { <-moduleSlots }()
+	if mem := m.mod.Memory(); mem != nil {
+		size := uint64(mem.Size())
+		for {
+			cur := peakModuleMemory.Load()
+			if size <= cur || peakModuleMemory.CompareAndSwap(cur, size) {
+				break
+			}
+		}
 	}
+	_ = m.mod.Close(context.Background())
 }
 
 func readStrings(m *module, ptr uint32) []string {
@@ -616,15 +730,18 @@ func readString(m *module, ptr uint32) string {
 	}
 }
 
-func readBytes(m *module, ptr uint32) []byte {
-	ret := []byte{} // non nil so call knows if it's just empty
-
+// readBytesMax reads a ByteData{length, data} struct at ptr. If length
+// exceeds limit it returns tooLarge without allocating or copying.
+func readBytesMax(m *module, ptr uint32, limit uint32) (data []byte, size uint32, tooLarge bool) {
 	size, ok := m.mod.Memory().ReadUint32Le(ptr)
 	if !ok {
 		panic("memory error")
 	}
 	if size == 0 {
-		return ret
+		return []byte{}, 0, false // non nil so call knows if it's just empty
+	}
+	if size > limit {
+		return nil, size, true
 	}
 
 	loc, _ := m.mod.Memory().ReadUint32Le(ptr + 4)
@@ -634,10 +751,10 @@ func readBytes(m *module, ptr uint32) []byte {
 	}
 
 	// copy the data, "this returns a view of the underlying memory, not a copy" per api.Memory.Read docs
-	ret = make([]byte, size)
-	copy(ret, b)
+	data = make([]byte, size)
+	copy(data, b)
 
-	return ret
+	return data, size, false
 }
 
 // WASI uses POSIXy paths, even on Windows

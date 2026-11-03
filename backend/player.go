@@ -25,8 +25,6 @@ import (
 	"sync"
 
 	xdraw "golang.org/x/image/draw"
-	"golang.org/x/text/unicode/norm"
-	"kazoo/backend/internal/taglib"
 )
 
 // Codecs the embedded Chromium (WebView2) plays natively — everything else
@@ -229,17 +227,16 @@ func ensureCoverThumb(audioPath string, size int) string {
 		return out
 	}
 
-	data, err := taglib.ReadImage(norm.NFC.String(audioPath))
+	// Embedded art is read max-aware (readEmbeddedImage); if it is missing,
+	// unreadable or over MaxImageFileBytes, fall back to a folder cover.
+	data, err := readEmbeddedImage(audioPath)
 	if err != nil || len(data) == 0 {
+		data = nil
 		if cover := folderCoverPath(audioPath); cover != "" {
 			data, _ = ReadLocalImageBytes(cover, MaxImageFileBytes)
 		}
 	}
-	if len(data) == 0 {
-		return ""
-	}
-	// Enforce byte-size limit on embedded art (taglib returns the full blob).
-	if int64(len(data)) > MaxImageFileBytes {
+	if len(data) == 0 || int64(len(data)) > MaxImageFileBytes {
 		return ""
 	}
 	// Drop stale thumbs for this file (older mtimes / other sizes stay valid

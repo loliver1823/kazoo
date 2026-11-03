@@ -2286,7 +2286,7 @@ func GetEmbeddedCover(path string) (string, error) {
 	}
 	coverMu.Unlock()
 
-	data, err := taglib.ReadImage(norm.NFC.String(path))
+	data, err := readEmbeddedImage(path)
 	url := ""
 	if err == nil && len(data) > 0 && int64(len(data)) <= MaxImageFileBytes {
 		// Validate the embedded image before serving it (AUD-004/AUD-019).
