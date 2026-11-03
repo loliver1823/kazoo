@@ -1,8 +1,7 @@
 packages:
   - '.'
+# esbuild's postinstall fetches/validates its native binary; nothing else
+# needs a build script (sharp ships prebuilt @img packages).
 allowBuilds:
-  esbuild: set this to true or false
-onlyBuiltDependencies:
-  - esbuild
-  - sharp
+  esbuild: true
 verifyDepsBeforeRun: false
