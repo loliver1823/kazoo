@@ -97,14 +97,31 @@ func SafeDecode(data []byte) (image.Image, string, error) {
 // SafeDecodeReader reads up to maxBytes from r into memory, then decodes
 // with dimension checks. Useful when the source is a file or other reader.
 func SafeDecodeReader(r io.Reader, maxBytes int64) (image.Image, string, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	data, err := readAllLimited(r, maxBytes, 0)
 	if err != nil {
 		return nil, "", err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, "", fmt.Errorf("image exceeds %d byte limit", maxBytes)
-	}
 	return SafeDecode(data)
+}
+
+// readAllLimited reads r to EOF but never more than maxBytes+1 bytes, and
+// rejects (does not truncate) a stream longer than maxBytes. The bound comes
+// from the LimitReader alone; sizeHint (e.g. a Stat size) only pre-sizes the
+// buffer and is clamped to the limit, so a source that lies about or changes
+// its size cannot make this allocate more than the limit allows.
+func readAllLimited(r io.Reader, maxBytes, sizeHint int64) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("negative byte limit %d", maxBytes)
+	}
+	hint := min(max(sizeHint, 0), maxBytes) + 1
+	buf := bytes.NewBuffer(make([]byte, 0, hint+bytes.MinRead))
+	if _, err := buf.ReadFrom(io.LimitReader(r, maxBytes+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > maxBytes {
+		return nil, fmt.Errorf("image exceeds %d byte limit", maxBytes)
+	}
+	return buf.Bytes(), nil
 }
 
 // ReadImageBytes reads image bytes from an HTTP URL, local path, or raw
@@ -121,30 +138,51 @@ func ReadImageBytes(source string, maxBytes int64) ([]byte, error) {
 		if resp.StatusCode != 200 {
 			return nil, fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
 		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		if err != nil {
-			return nil, err
+		if resp.ContentLength > maxBytes {
+			return nil, fmt.Errorf("declared length %d exceeds %d byte limit", resp.ContentLength, maxBytes)
 		}
-		if int64(len(data)) > maxBytes {
-			return nil, fmt.Errorf("image exceeds %d byte limit", maxBytes)
-		}
-		return data, nil
+		return readAllLimited(resp.Body, maxBytes, resp.ContentLength)
 	}
 	return ReadLocalImageBytes(source, maxBytes)
 }
 
-// ReadLocalImageBytes reads a local file with a byte-size cap. The file
-// size is checked before reading so oversized files fail fast without
-// partial allocation.
+// afterLocalImageOpen, when non-nil, runs after ReadLocalImageBytes has
+// opened and stat'ed the file and before it reads. Tests use it to grow the
+// file in that window; it is always nil in production.
+var afterLocalImageOpen func(path string)
+
+// ReadLocalImageBytes reads a local image file with a byte cap, using one
+// descriptor for everything: the file is opened once, Stat is taken from
+// that descriptor (only regular files are accepted, so devices and FIFOs
+// cannot stream forever), and the bytes are read from the same descriptor
+// through io.LimitReader(maxBytes+1). A file that grows after it is opened,
+// or that reports a misleading size, is therefore still read at most
+// maxBytes+1 bytes and rejected if longer. The Stat size is only an early
+// reject and a buffer-size hint, never the bound.
 func ReadLocalImageBytes(path string, maxBytes int64) ([]byte, error) {
-	fi, err := os.Stat(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("image path %q is not a regular file", path)
 	}
 	if fi.Size() > maxBytes {
 		return nil, fmt.Errorf("image file %q exceeds %d byte limit", path, maxBytes)
 	}
-	return os.ReadFile(path)
+	if afterLocalImageOpen != nil {
+		afterLocalImageOpen(path)
+	}
+	data, err := readAllLimited(f, maxBytes, fi.Size())
+	if err != nil {
+		return nil, fmt.Errorf("image file %q: %w", path, err)
+	}
+	return data, nil
 }
 
 // ValidateImageBytes fully decodes data to confirm it is a complete,
@@ -173,22 +211,13 @@ func LimitedCopy(dst io.Writer, src io.Reader, maxBytes int64) (int64, error) {
 	return n, err
 }
 
-// DownloadAndValidateImage downloads an image from a URL to a staging file,
-// validates it (byte limit, format magic, full decode, dimension checks),
-// and atomically renames it to finalPath on success. On any failure, the
+// DownloadAndValidateImage downloads an image from a URL into memory
+// (bounded by MaxImageDownloadBytes), validates those exact bytes (format
+// magic, full decode, dimension checks), writes them to a staging file and
+// atomically renames it to finalPath. Nothing is re-read from disk, so the
+// bytes installed are the bytes that were validated. On any failure the
 // staging file is removed and any existing finalPath is preserved.
 func DownloadAndValidateImage(httpClient *http.Client, url, finalPath string) error {
-	dir := filepath.Dir(finalPath)
-	staging, err := os.CreateTemp(dir, ".kazoo-img-*.tmp")
-	if err != nil {
-		return fmt.Errorf("failed to create staging file: %w", err)
-	}
-	stagingPath := staging.Name()
-	defer func() {
-		staging.Close()
-		os.Remove(stagingPath) // no-op if already renamed
-	}()
-
 	resp, err := httpClient.Get(url)
 	if err != nil {
 		return fmt.Errorf("download failed: %w", err)
@@ -197,25 +226,44 @@ func DownloadAndValidateImage(httpClient *http.Client, url, finalPath string) er
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
 	}
-
-	if _, err := LimitedCopy(staging, resp.Body, MaxImageDownloadBytes); err != nil {
-		return err
+	if resp.ContentLength > MaxImageDownloadBytes {
+		return fmt.Errorf("download failed: declared length %d exceeds %d byte limit", resp.ContentLength, MaxImageDownloadBytes)
 	}
-	staging.Close()
-
-	// Re-read the staged file for validation.
-	data, err := os.ReadFile(stagingPath)
+	data, err := readAllLimited(resp.Body, MaxImageDownloadBytes, resp.ContentLength)
 	if err != nil {
-		return fmt.Errorf("failed to read staged image: %w", err)
+		return fmt.Errorf("download failed: %w", err)
 	}
 	if _, _, err := ValidateImageBytes(data); err != nil {
 		return fmt.Errorf("downloaded image is invalid: %w", err)
 	}
+	return installFileAtomic(finalPath, data)
+}
 
-	// Atomic replace.
+// installFileAtomic writes data to a staging file beside finalPath and
+// renames it into place. The staging file is removed on every failure path.
+func installFileAtomic(finalPath string, data []byte) error {
+	staging, err := os.CreateTemp(filepath.Dir(finalPath), ".kazoo-img-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create staging file: %w", err)
+	}
+	stagingPath := staging.Name()
+	installed := false
+	defer func() {
+		staging.Close()
+		if !installed {
+			os.Remove(stagingPath)
+		}
+	}()
+	if _, err := staging.Write(data); err != nil {
+		return fmt.Errorf("failed to write staging file: %w", err)
+	}
+	if err := staging.Close(); err != nil {
+		return fmt.Errorf("failed to write staging file: %w", err)
+	}
 	if err := os.Rename(stagingPath, finalPath); err != nil {
 		return fmt.Errorf("failed to install image: %w", err)
 	}
+	installed = true
 	return nil
 }
 
