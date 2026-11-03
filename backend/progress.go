@@ -64,6 +64,14 @@ type DownloadItem struct {
 	// like the playlist's covers, lyrics and M3U (see resolveItemOutputDir).
 	PlaylistName  string `json:"playlist_name,omitempty"`
 	PlaylistOwner string `json:"playlist_owner,omitempty"`
+
+	// Source is the service that delivered the file. When auto mode had to
+	// fall back from the quality badge's source (AUD-006), FallbackFrom
+	// names that source and FallbackReason says why it could not deliver,
+	// so the queue shows where the file really came from.
+	Source         string `json:"source,omitempty"`
+	FallbackFrom   string `json:"fallback_from,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
 }
 
 var (
@@ -707,6 +715,23 @@ func FailDownloadItem(id, errorMsg string) {
 
 func SkipDownloadItem(id, filePath string) {
 	SkipDownloadItemWithNote(id, filePath, "")
+}
+
+// SetItemDelivery records which source delivered an item and, after an auto
+// fallback, which badge source could not and why (AUD-006).
+func SetItemDelivery(id, source, fallbackFrom, fallbackReason string) {
+	downloadQueueLock.Lock()
+	for i := range downloadQueue {
+		if downloadQueue[i].ID == id {
+			downloadQueue[i].Source = source
+			downloadQueue[i].FallbackFrom = fallbackFrom
+			downloadQueue[i].FallbackReason = fallbackReason
+			break
+		}
+	}
+	markQueueChangedLocked()
+	downloadQueueLock.Unlock()
+	requestQueuePersist()
 }
 
 // SkipDownloadItemWithNote marks an item skipped with an explanation shown in

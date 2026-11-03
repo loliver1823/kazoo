@@ -442,6 +442,9 @@ export namespace backend {
 	    apply_folder?: boolean;
 	    playlist_name?: string;
 	    playlist_owner?: string;
+	    source?: string;
+	    fallback_from?: string;
+	    fallback_reason?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new DownloadItem(source);
@@ -482,6 +485,9 @@ export namespace backend {
 	        this.apply_folder = source["apply_folder"];
 	        this.playlist_name = source["playlist_name"];
 	        this.playlist_owner = source["playlist_owner"];
+	        this.source = source["source"];
+	        this.fallback_from = source["fallback_from"];
+	        this.fallback_reason = source["fallback_reason"];
 	    }
 	}
 	export class DownloadQueueInfo {

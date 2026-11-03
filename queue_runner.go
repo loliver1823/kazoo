@@ -134,6 +134,21 @@ func isExplicitSourcePin(itemService, itemISRC, configuredDownloader string) boo
 	return itemService == "" && configuredDownloader != "auto"
 }
 
+// deliveryNote says how a successful download relates to the quality badge
+// (AUD-006: auto mode falls back, but says so). preferred is the badge's
+// source ("" when there was no badge), delivered the source that produced
+// the file, badgeErr why the badge source could not deliver. A fallback
+// returns the badge source and that reason; otherwise both are empty.
+func deliveryNote(preferred, delivered, badgeErr string) (fallbackFrom, reason string) {
+	if preferred == "" || strings.EqualFold(preferred, delivered) {
+		return "", ""
+	}
+	if strings.TrimSpace(badgeErr) == "" {
+		badgeErr = "not available from that source"
+	}
+	return strings.ToLower(preferred), badgeErr
+}
+
 // buildSourceOrder puts the preferred source (the one the quality badge
 // showed) first, then the configured order with that source removed so
 // nothing is attempted twice. Best quality leads; the rest are the safety
@@ -660,6 +675,9 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	explicitPin := isExplicitSourcePin(item.Service, item.ISRC, rs.downloader)
 	if explicitPin && service != "auto" {
 		resp := tryService(service, "")
+		if resp.Success && !resp.AlreadyExists {
+			backend.SetItemDelivery(item.ID, strings.ToLower(service), "", "")
+		}
 		finish(resp, resp.Error, 1)
 		return
 	}
@@ -725,6 +743,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	order := buildSourceOrder(preferred, rs.autoOrder)
 
 	lastErr := ""
+	badgeErr := "" // why the badge's source could not deliver (AUD-006)
 	tried := 0
 	var lastResp DownloadResponse
 	for _, svc := range order {
@@ -745,6 +764,9 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 				}
 			}
 			if serviceURL == "" && item.SpotifyID == "" {
+				if strings.EqualFold(svc, preferred) {
+					badgeErr = "no link to that source for this track"
+				}
 				continue // nothing to resolve from
 			}
 		}
@@ -752,12 +774,22 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		resp := tryService(svc, serviceURL)
 		lastResp = resp
 		if resp.Success || resp.Cancelled {
+			if resp.Success && !resp.AlreadyExists {
+				fallbackFrom, reason := deliveryNote(preferred, svc, badgeErr)
+				if fallbackFrom != "" {
+					phase("fallback:" + fallbackFrom + "->" + svc)
+				}
+				backend.SetItemDelivery(item.ID, svc, fallbackFrom, reason)
+			}
 			finish(resp, "", tried)
 			return
 		}
 		lastErr = resp.Error
 		if lastErr == "" {
 			lastErr = resp.Message
+		}
+		if strings.EqualFold(svc, preferred) {
+			badgeErr = firstLine(lastErr)
 		}
 		if isCooldownError(lastErr) {
 			// Park it and let the runner loop wait the break out.

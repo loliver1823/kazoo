@@ -9,6 +9,14 @@ import { backend } from "../../wailsjs/go/models";
 
 // Show paths library-relative — the full path is noise (and shows up in
 // screenshots); it stays available as a hover tooltip.
+const SOURCE_LABELS: Record<string, string> = { tidal: "Tidal", qobuz: "Qobuz", amazon: "Amazon" };
+
+// Display name for a download source ("tidal" → "Tidal").
+function sourceLabel(source: string): string {
+    const key = source.trim().toLowerCase();
+    return SOURCE_LABELS[key] || (key ? key[0].toUpperCase() + key.slice(1) : "another source");
+}
+
 function compactPath(p: string): string {
     if (!p) return "";
     const parts = p.split(/[\\/]/).filter(Boolean);
@@ -407,6 +415,12 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
                 {item.status === "completed" && (<div className="flex items-center gap-3 mt-1.5 text-xs text-muted-foreground">
                   <span className="font-mono">{item.progress.toFixed(2)} MB</span>
+                  {item.source && (<span>via {sourceLabel(item.source)}</span>)}
+                </div>)}
+
+                {item.status === "completed" && item.fallback_from && (<div className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" title={item.fallback_reason || undefined}>
+                  {sourceLabel(item.fallback_from)} (the quality badge's source) couldn't deliver
+                  {item.fallback_reason ? `: ${item.fallback_reason}` : ""}. Downloaded from {sourceLabel(item.source || "")} instead.
                 </div>)}
 
 
