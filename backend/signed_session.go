@@ -45,8 +45,11 @@ const (
 	// A failed refresh is not retried on every request.
 	signedSessionRefreshBackoff = 5 * time.Minute
 	// A verification that was not completed is not reopened for this long;
-	// downloads use other sources meanwhile.
-	signedSessionVerifyCooldown = 10 * time.Minute
+	// downloads use other sources meanwhile. Each further unfinished one in
+	// a row doubles it, up to the cap, so an unattended queue opens a tab
+	// about once an hour rather than every quarter hour.
+	signedSessionVerifyCooldown    = 10 * time.Minute
+	signedSessionVerifyCooldownMax = time.Hour
 	// Bodies the session endpoints return are small JSON objects.
 	signedSessionMaxBody = 64 * 1024
 )
@@ -94,7 +97,24 @@ type signedSession struct {
 	lastRefresh time.Time
 	// verifyFailedAt starts the cooldown after a verification that was not
 	// completed (timed out, refused, or the server failed); zero otherwise.
+	// verifyFailures counts those in a row.
 	verifyFailedAt time.Time
+	verifyFailures int
+}
+
+// verifyCooldownLocked is how long the current run of unfinished
+// verifications keeps the next one from opening.
+func (s *signedSession) verifyCooldownLocked() time.Duration {
+	cooldown := signedSessionVerifyCooldown
+	for i := 1; i < s.verifyFailures && cooldown < signedSessionVerifyCooldownMax; i++ {
+		cooldown *= 2
+	}
+	return min(cooldown, signedSessionVerifyCooldownMax)
+}
+
+// verifySucceededLocked ends the cooldown.
+func (s *signedSession) verifySucceededLocked() {
+	s.verifyFailedAt, s.verifyFailures = time.Time{}, 0
 }
 
 type signedSessionRecord struct {
@@ -305,7 +325,7 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	// behind it (and the rest of the queue) fall back to other sources for
 	// a while instead of each opening another browser tab.
 	if !s.verifyFailedAt.IsZero() {
-		if wait := signedSessionVerifyCooldown - time.Since(s.verifyFailedAt); wait > 0 {
+		if wait := s.verifyCooldownLocked() - time.Since(s.verifyFailedAt); wait > 0 {
 			return nil, &signedSessionError{name: s.cfg.name, err: fmt.Errorf(
 				"%s verification was not completed; asking again in %d min", s.cfg.name, int(wait.Minutes())+1)}
 		}
@@ -313,11 +333,12 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	if err := s.establishLocked(record); err != nil {
 		if !errors.Is(err, ErrDownloadCancelled) {
 			s.verifyFailedAt = time.Now()
-			notifyVerificationFailed(s.cfg.name, err)
+			s.verifyFailures++
+			notifyVerificationFailed(s.cfg.name, err, s.verifyCooldownLocked())
 		}
 		return nil, &signedSessionError{name: s.cfg.name, err: err}
 	}
-	s.verifyFailedAt = time.Time{}
+	s.verifySucceededLocked()
 	return record, nil
 }
 

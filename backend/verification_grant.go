@@ -169,7 +169,7 @@ func (s *signedSession) redeemGrant(grant string) error {
 	if err := s.saveLocked(record); err != nil {
 		return err
 	}
-	s.verifyFailedAt = time.Time{}
+	s.verifySucceededLocked()
 	Dbgf("%s verification complete (pasted grant)\n", s.cfg.name)
 	notifyVerified()
 	return nil
@@ -188,13 +188,13 @@ func SetCommunityVerificationFailedHandler(failed func(string)) {
 	verificationFailedMu.Unlock()
 }
 
-func notifyVerificationFailed(name string, err error) {
+func notifyVerificationFailed(name string, err error, cooldown time.Duration) {
 	verificationFailedMu.RLock()
 	failed := verificationFailedHandler
 	verificationFailedMu.RUnlock()
 	if failed != nil {
 		failed(fmt.Sprintf("%s verification was not completed (%v). Other sources are used meanwhile; Kazoo asks again in %d minutes.",
-			name, err, int(signedSessionVerifyCooldown.Minutes())))
+			name, err, int(cooldown.Minutes())))
 	}
 }
 

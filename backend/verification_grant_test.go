@@ -144,7 +144,7 @@ func TestPastedGrantAfterTheWaitEnded(t *testing.T) {
 	verifyLastAt = time.Now()
 	verifyMu.Unlock()
 	zarzSession.mu.Lock()
-	zarzSession.verifyFailedAt = time.Now()
+	zarzSession.verifyFailedAt, zarzSession.verifyFailures = time.Now(), 2
 	zarzSession.mu.Unlock()
 	if err := SubmitVerificationGrant("grant=grant-late-paste"); err != nil {
 		t.Fatalf("late paste: %v", err)
@@ -153,7 +153,7 @@ func TestPastedGrantAfterTheWaitEnded(t *testing.T) {
 		t.Fatal("no usable session after the late paste")
 	}
 	zarzSession.mu.Lock()
-	cooling := !zarzSession.verifyFailedAt.IsZero()
+	cooling := !zarzSession.verifyFailedAt.IsZero() || zarzSession.verifyFailures != 0
 	zarzSession.mu.Unlock()
 	if cooling {
 		t.Fatal("a pasted grant must end the cooldown")
@@ -171,8 +171,8 @@ func TestUnfinishedVerificationIsNotReopenedPerTrack(t *testing.T) {
 	f := newFakeZarz(t)
 	f.bootstrapStatus = http.StatusInternalServerError
 	useFakeZarz(t, f)
-	var failures []string
-	SetCommunityVerificationFailedHandler(func(message string) { failures = append(failures, message) })
+	var notices []string
+	SetCommunityVerificationFailedHandler(func(message string) { notices = append(notices, message) })
 
 	if _, err := zarzSession.ensure(); err == nil {
 		t.Fatal("expected the first verification to fail")
@@ -184,12 +184,34 @@ func TestUnfinishedVerificationIsNotReopenedPerTrack(t *testing.T) {
 	if len(f.bootstrapQueries) != 1 {
 		t.Fatalf("bootstraps = %d, want 1 during the cooldown", len(f.bootstrapQueries))
 	}
-	if len(failures) != 1 {
-		t.Fatalf("failure notices = %d, want 1", len(failures))
+	if len(notices) != 1 {
+		t.Fatalf("failure notices = %d, want 1", len(notices))
 	}
 
+	// A second unfinished verification in a row doubles the cooldown.
 	zarzSession.mu.Lock()
 	zarzSession.verifyFailedAt = time.Now().Add(-signedSessionVerifyCooldown - time.Second)
+	zarzSession.mu.Unlock()
+	if _, err := zarzSession.ensure(); err == nil {
+		t.Fatal("expected the second verification to fail")
+	}
+	zarzSession.mu.Lock()
+	inRow, cooldown := zarzSession.verifyFailures, zarzSession.verifyCooldownLocked()
+	zarzSession.verifyFailedAt = time.Now().Add(-signedSessionVerifyCooldown - time.Second)
+	zarzSession.mu.Unlock()
+	if inRow != 2 || cooldown != 2*signedSessionVerifyCooldown {
+		t.Fatalf("after two unfinished verifications: in a row %d, cooldown %v", inRow, cooldown)
+	}
+	if _, err := zarzSession.ensure(); err == nil || !strings.Contains(err.Error(), "asking again") {
+		t.Fatalf("ten minutes into a doubled cooldown: err = %v", err)
+	}
+	if len(f.bootstrapQueries) != 2 {
+		t.Fatalf("bootstraps = %d, want 2", len(f.bootstrapQueries))
+	}
+
+	// After the cooldown it asks again, and success resets the count.
+	zarzSession.mu.Lock()
+	zarzSession.verifyFailedAt = time.Now().Add(-2*signedSessionVerifyCooldown - time.Second)
 	zarzSession.mu.Unlock()
 	f.mu.Lock()
 	f.bootstrapStatus, f.bootstrapSession = 0, true
@@ -197,7 +219,28 @@ func TestUnfinishedVerificationIsNotReopenedPerTrack(t *testing.T) {
 	if _, err := zarzSession.ensure(); err != nil {
 		t.Fatalf("after the cooldown: %v", err)
 	}
-	if len(f.bootstrapQueries) != 2 {
+	if len(f.bootstrapQueries) != 3 {
 		t.Fatalf("bootstraps = %d, want a new verification after the cooldown", len(f.bootstrapQueries))
+	}
+	zarzSession.mu.Lock()
+	inRow = zarzSession.verifyFailures
+	zarzSession.mu.Unlock()
+	if inRow != 0 {
+		t.Fatalf("unfinished in a row = %d after a verified session, want 0", inRow)
+	}
+}
+
+func TestVerifyCooldownDoublesUpToTheCap(t *testing.T) {
+	s := &signedSession{}
+	want := []time.Duration{10 * time.Minute, 10 * time.Minute, 20 * time.Minute, 40 * time.Minute, time.Hour, time.Hour, time.Hour}
+	for failures, w := range want {
+		s.verifyFailures = failures
+		if got := s.verifyCooldownLocked(); got != w {
+			t.Errorf("after %d failures: cooldown %v, want %v", failures, got, w)
+		}
+	}
+	s.verifyFailures = 1000
+	if got := s.verifyCooldownLocked(); got != time.Hour {
+		t.Errorf("after 1000 failures: cooldown %v, want the cap", got)
 	}
 }
