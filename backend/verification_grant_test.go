@@ -1,9 +1,11 @@
 package backend
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -120,6 +122,76 @@ func TestPastedGrantFinishesAWaitingVerification(t *testing.T) {
 	}
 	if !zarzSession.hasUsableSession() {
 		t.Fatal("no usable session after the paste")
+	}
+}
+
+// The zarz page cannot call Kazoo back (the server keeps only mornye://
+// callbacks), but once the user passes the check the page embeds the grant.
+// The waiting verification must collect it from there, with no paste.
+func TestVerificationCollectsTheGrantFromTheSolvedPage(t *testing.T) {
+	resetVerificationState(t)
+	oldInterval := challengePagePollInterval
+	challengePagePollInterval = 20 * time.Millisecond
+	t.Cleanup(func() { challengePagePollInterval = oldInterval })
+
+	f := newFakeZarz(t)
+	var mu sync.Mutex
+	solved, pageViews := false, 0
+	f.srv.Config.Handler.(*http.ServeMux).HandleFunc("/v2/challenge", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		pageViews++
+		if r.URL.Query().Get("id") != "chl_test" {
+			http.NotFound(w, r)
+			return
+		}
+		grant, used := "", ""
+		if solved {
+			grant, used = "grant-from-page", "1"
+		}
+		fmt.Fprintf(w, "<script>\nvar challengeId = %q;\nvar callbackUrl = \"\";\nvar challengeUsed = %q === \"1\";\nvar redeliverGrant = %q;\n</script>", "chl_test", used, grant)
+	})
+	browser, _ := useFakeZarz(t, f)
+	browser.ignore = true // the page never calls the localhost callback
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := zarzSession.ensure()
+		done <- err
+	}()
+	waitUntil(t, "the page to be watched", func() bool { mu.Lock(); defer mu.Unlock(); return pageViews >= 2 })
+	select {
+	case err := <-done:
+		t.Fatalf("verification ended before the check was passed: %v", err)
+	default:
+	}
+
+	mu.Lock()
+	solved = true // the user passes the check in the browser
+	mu.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("verification failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the grant on the solved page was not collected")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.exchangeBodies) != 1 || f.exchangeBodies[0]["grant"] != "grant-from-page" {
+		t.Fatalf("exchanges = %v, want the page's grant once", f.exchangeBodies)
+	}
+
+	// Polling stops with the verification.
+	mu.Lock()
+	views := pageViews
+	mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if pageViews != views {
+		t.Fatalf("the page was polled %d more times after the verification ended", pageViews-views)
 	}
 }
 

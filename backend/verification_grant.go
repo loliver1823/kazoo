@@ -1,24 +1,92 @@
 package backend
 
-// Pasting a verification grant back into Kazoo.
+// Getting a verification grant back into Kazoo when the challenge page
+// cannot call the localhost callback.
 //
-// A challenge page is meant to hand its grant back to the localhost callback
-// that establishLocked opens. The zarz page did not, in the 2026-11-03
-// test run: it finished at "Copy this link and paste it into Mornye", the
-// paste-in fallback Mornye itself relies on (its own callback is the
-// mornye:// scheme). SubmitVerificationGrant is Kazoo's version of that
-// fallback: the user pastes what the page shows (the bare grant, "grant=…",
-// or the whole link) and it completes the verification that is waiting.
+// The zarz server keeps only mornye:// callbacks (Mornye's own scheme) and
+// renders any other cb as empty, so its page never returns to Kazoo; in the
+// 2026-11-03 test run it finished at "Copy this link and paste it into
+// Mornye". Two ways back, both for the verification that is waiting:
+//   - pollChallengePage reads the grant off the challenge page once the user
+//     has passed the check (the page's self-heal path embeds it), so nothing
+//     needs to be copied;
+//   - SubmitVerificationGrant takes what the user pastes (the bare grant,
+//     "grant=…", or the whole link), the fallback Mornye itself relies on.
 
 import (
+	"context"
 	"crypto/hmac"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+// How often a waiting verification looks at its challenge page. The page's
+// own script polls the server every 1.5 s while it waits.
+var challengePagePollInterval = 4 * time.Second
+
+var redeliverGrantPattern = regexp.MustCompile(`var redeliverGrant = "([^"\\]*)"`)
+
+// pollChallengePage watches the challenge page for the grant until it
+// appears or stop is called (the verification ended).
+func (s *signedSession) pollChallengePage(pageURL string, grants chan<- string) (stop func()) {
+	ctx, cancel := context.WithCancel(ActiveDownloadContext())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(challengePagePollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			if grant := s.grantFromChallengePage(ctx, pageURL); grant != "" {
+				Dbgf("%s verification: check passed, grant collected from the page\n", s.cfg.name)
+				select {
+				case grants <- grant:
+				default:
+				}
+				return
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// grantFromChallengePage returns the grant a solved challenge's page
+// embeds, or "" while the check is still open (or the page is unreachable).
+func (s *signedSession) grantFromChallengePage(ctx context.Context, pageURL string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("User-Agent", communityUserAgent())
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	m := redeliverGrantPattern.FindSubmatch(body)
+	if m == nil || !grantTokenPattern.Match(m[1]) {
+		return ""
+	}
+	return string(m[1])
+}
 
 // A pasted grant is exchanged even after the verification that asked for it
 // gave up waiting, as long as it is this recent; the server decides whether

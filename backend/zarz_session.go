@@ -74,6 +74,7 @@ func newZarzSession() *signedSession {
 		refreshPath:     "/session/refresh",
 		textRollingKey:  true,
 		scoped:          true,
+		grantFromPage:   true,
 		onCleared: func() {
 			resetCommunityPaceFor(zarzQobuzService, zarzAmazonService, zarzTidalService)
 		},

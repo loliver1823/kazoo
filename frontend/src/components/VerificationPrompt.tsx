@@ -7,9 +7,9 @@ import { BrowserOpenURL, EventsOff, EventsOn } from "../../wailsjs/runtime/runti
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 
 // Community download verification. The backend opens the check in the
-// browser and waits for the page to hand its result back. Some pages stop at
-// "copy this link" instead (the zarz page does), so this prompt takes the
-// pasted link and finishes the verification from it.
+// browser and collects the result itself (from the callback, or for zarz
+// from the solved challenge page). The paste field is the fallback for a
+// page that stops at "copy this link" without Kazoo picking it up.
 export function VerificationPrompt() {
     const [target, setTarget] = useState<string | null>(null);
     const [pasted, setPasted] = useState("");
@@ -73,7 +73,7 @@ export function VerificationPrompt() {
                 <DialogHeader>
                     <DialogTitle>One-time download verification</DialogTitle>
                     <DialogDescription>
-                        Complete the quick check in your browser. If the page says to copy a link, click Copy link and paste it here.
+                        Complete the quick check in your browser; downloads continue by themselves once it passes. If Kazoo doesn't pick it up and the page offers a link to copy, paste it here.
                     </DialogDescription>
                 </DialogHeader>
                 <form

@@ -88,6 +88,12 @@ type signedSessionConfig struct {
 	scoped bool
 	// onCleared runs after credentials are dropped.
 	onCleared func()
+	// grantFromPage collects the grant from the challenge page itself once
+	// the user has passed the check. The zarz server keeps only mornye://
+	// callbacks (measured 2026-11-03: it renders any other cb as empty), so
+	// its page can never call Kazoo back; a solved challenge's page carries
+	// the grant for whoever holds the link (its self-heal "redeliverGrant").
+	grantFromPage bool
 }
 
 type signedSession struct {
@@ -438,6 +444,10 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 
 	Dbgf("%s verification required — opening %s\n", s.cfg.name, challengeURL.Host)
 	openBrowser(challengeURL.String())
+	if s.cfg.grantFromPage {
+		stopPolling := s.pollChallengePage(challengeURL.String(), pending.grants)
+		defer stopPolling()
+	}
 
 	grant, err := waitForSessionGrant(grants, pending.grants, signedSessionVerifyTimeout)
 	if err != nil {
