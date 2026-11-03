@@ -238,7 +238,11 @@ func (t *TidalDownloader) GetDownloadURL(trackID int64, quality string) (string,
 	Dbgln("Fetching URL...")
 	if strings.TrimSpace(t.apiURL) == "" {
 		Dbgln("No custom Tidal instance configured, using community tdl-a endpoint")
-		return t.getTidalCommunityDownloadURL(trackID, quality)
+		return tidalCommunityWithFallback(
+			func() (string, error) { return t.getTidalCommunityDownloadURL(trackID, quality) },
+			func() (string, error) { return t.getTidalZarzDownloadURL(trackID, quality) },
+			zarzSession.hasUsableSession,
+		)
 	}
 
 	url := fmt.Sprintf("%s/track/?id=%d&quality=%s", t.apiURL, trackID, quality)

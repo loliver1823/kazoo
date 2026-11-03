@@ -410,22 +410,24 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 	}
 
 	downloadFunc := func(qual string) (string, error) {
-		url, err := q.getQobuzCommunityDownloadURL(trackID, qual)
+		url, err := q.getQobuzZarzDownloadURL(trackID, qual)
 		if err == nil {
-			Dbgf("Success (community qbz-a)\n")
+			Dbgf("Success (zarz qbz)\n")
 			return url, nil
 		}
-		if !IsDownloadCancelledError(err) && !IsCommunityCooldownError(err) {
-			Dbgf("Community qbz-a failed: %v\n", err)
+		if !IsDownloadCancelledError(err) {
+			Dbgf("zarz qbz failed: %v\n", err)
 		}
 		return "", err
 	}
 
-	// A scheduled break or a cancellation is not a quality problem: stepping
-	// down and asking again only spends another request to be refused the
-	// same way, and makes the log read as though hi-res were unavailable.
+	// No verified session, a rate limit Kazoo gave up waiting out, or a
+	// cancellation is not a quality problem: stepping down and asking again
+	// only spends another request to be refused the same way (or another
+	// verification prompt), and makes the log read as though hi-res were
+	// unavailable.
 	fatal := func(err error) bool {
-		return IsDownloadCancelledError(err) || IsCommunityCooldownError(err)
+		return isZarzTerminal(err) || IsCommunityCooldownError(err)
 	}
 
 	url, err := downloadFunc(qualityCode)

@@ -1,7 +1,6 @@
 package backend
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,56 +9,59 @@ import (
 	"strings"
 )
 
-func mapQobuzQualityToCommunity(quality string) string {
+// mapQobuzQualityToZarz maps Kazoo's Qobuz format ids to the zarz quality
+// names (qobuz-web mapMusicDLQuality).
+func mapQobuzQualityToZarz(quality string) string {
 	switch strings.TrimSpace(quality) {
-	case "27", "7":
-		return "24"
+	case "27":
+		return "hi-res-max"
+	case "7":
+		return "hi-res"
 	default:
-		return "16"
+		return "cd"
 	}
 }
 
-func (q *QobuzDownloader) getQobuzCommunityDownloadURL(trackID int64, quality string) (string, error) {
-	payload, err := json.Marshal(map[string]string{
-		"id":      fmt.Sprintf("%d", trackID),
-		"quality": mapQobuzQualityToCommunity(quality),
+// qobuzZarzTrackURL is the track reference the zarz /dl/qbz route hashes
+// for its ticket check, so the ticket must be minted for the same string.
+func qobuzZarzTrackURL(trackID int64) string {
+	return fmt.Sprintf("https://open.qobuz.com/track/%d", trackID)
+}
+
+func (q *QobuzDownloader) getQobuzZarzDownloadURL(trackID int64, quality string) (string, error) {
+	trackURL := qobuzZarzTrackURL(trackID)
+	payload, err := json.Marshal(struct {
+		Quality    string `json:"quality"`
+		UploadToR2 bool   `json:"upload_to_r2"`
+		ID         string `json:"id"`
+		Type       string `json:"type"`
+		URL        string `json:"url"`
+	}{
+		Quality: mapQobuzQualityToZarz(quality),
+		ID:      fmt.Sprintf("%d", trackID),
+		Type:    "track",
+		URL:     trackURL,
 	})
 	if err != nil {
 		return "", err
 	}
 
-	resp, err := doCommunityRequest(q.client, "Qobuz", func() (*http.Request, error) {
-		req, err := NewRequestWithDefaultHeaders(http.MethodPost, GetQobuzCommunityDownloadURL(), bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		if err := setCommunityRequestHeaders(req); err != nil {
-			return nil, err
-		}
-		return req, nil
-	})
+	resp, err := zarzProviderRequest(q.client, zarzQobuzService, "qbz", trackURL, "/dl/qbz", payload)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.Status != http.StatusOK {
 		// The server explains itself in the body ("not available in this
-		// region", a quality complaint, …). Dropping it left a bare status
-		// code that says nothing about which side the problem is on.
-		return "", fmt.Errorf("qobuz community API returned status %d: %s",
-			resp.StatusCode, previewQobuzResponseBody(body, 200))
+		// region", a quality complaint, …); keep it in the message.
+		return "", zarzStatusError("qobuz zarz API", resp)
+	}
+	if message := zarzPayloadError(resp.Body); message != "" {
+		return "", fmt.Errorf("qobuz zarz API error: %s", message)
 	}
 
-	downloadURL := extractQobuzStreamingURL(body)
+	downloadURL := extractQobuzStreamingURL(resp.Body)
 	if downloadURL == "" {
-		return "", fmt.Errorf("no streamable URL in qobuz community response")
+		return "", fmt.Errorf("no streamable URL in qobuz zarz response: %s", previewQobuzResponseBody(resp.Body, 200))
 	}
 	return downloadURL, nil
 }
