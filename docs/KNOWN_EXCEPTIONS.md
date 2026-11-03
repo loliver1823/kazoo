@@ -57,6 +57,37 @@ and this is the only advisory `pnpm audit --prod` reports.
 
 ---
 
+## Open: data races reported by `go test -race` — not accepted
+
+Found 2026-11-03 on `aud/quality` (go1.26.10, linux/amd64, `go test -race
+-count=1 ./...`, i.e. the `gates-go` linux-amd64 leg). Every other package
+and test passed. Until both are fixed that gate fails, so no release can be
+built. Neither write happens outside tests, but both tests fail under
+`-race`.
+
+1. `kazoo` — `TestEnsureLibraryFolderRejectsArbitraryRoot`. Read of the
+   package-level `libDB` in `backend.deleteTrackRows`
+   (`backend/library_integrity.go:274`), reached from
+   `backend.ScanLibraryFolder` (`backend/library.go:894`) on the scan
+   goroutine that `App.EnsureLibraryFolder` starts (`app.go:516-517`, via the
+   serve-mode handler, `server.go:868`). The racing write is `libDB = nil` in
+   `backend.CloseLibraryDB` (`backend/library.go:38`), run by test cleanup
+   while that fire-and-forget scan is still going. `libDB` has no
+   synchronization.
+2. `kazoo/backend` — `TestQueueDiskFailureIsReportedNotHidden`. Read of
+   `queueRetryDelay` in `scheduleQueueRetry` (`backend/queue_persist.go:106`)
+   on the long-lived `queuePersister` goroutine (started once through
+   `requestQueuePersist`, `queue_persist.go:80`, by an earlier test,
+   `TestRemoveActiveWaitsForTermination`). The racing write is the restore
+   of `queueRetryDelay` in the `isolateQueue` cleanup
+   (`backend/queue_persist_test.go:39`).
+
+Possible fixes: give the scan goroutine a way to be awaited (or guard
+`libDB`) before tests close the database; set and read `queueRetryDelay`
+under `queueStatusMu` (or make it atomic).
+
+---
+
 ## Vendored Code
 
 ### go-taglib fork — `backend/internal/taglib` (LGPL-2.1)
