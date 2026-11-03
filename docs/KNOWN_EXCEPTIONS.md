@@ -57,13 +57,20 @@ and this is the only advisory `pnpm audit --prod` reports.
 
 ---
 
-## Open: data races reported by `go test -race` — not accepted
+## Closed: data races reported by `go test -race`
 
 Found 2026-11-03 on `aud/quality` (go1.26.10, linux/amd64, `go test -race
--count=1 ./...`, i.e. the `gates-go` linux-amd64 leg). Every other package
-and test passed. Until both are fixed that gate fails, so no release can be
-built. Neither write happens outside tests, but both tests fail under
-`-race`.
+-count=1 ./...`, i.e. the `gates-go` linux-amd64 leg); fixed the same day in
+f29764f. Two full `-race` runs on linux/amd64 afterwards: no race reported,
+every package passes. Neither write happened outside tests.
+
+Fixes: `App.libraryWork` tracks the background library jobs (the
+`EnsureLibraryFolder` scan, watcher refreshes, imports of fresh downloads)
+and the hermetic server harness waits for it before `CloseLibraryDB`;
+`queueRetryDelay` is read under `queueStatusMu` and tests change it through
+`setQueueRetryDelay`.
+
+The races, as found:
 
 1. `kazoo` — `TestEnsureLibraryFolderRejectsArbitraryRoot`. Read of the
    package-level `libDB` in `backend.deleteTrackRows`
@@ -82,10 +89,6 @@ built. Neither write happens outside tests, but both tests fail under
    `TestRemoveActiveWaitsForTermination`). The racing write is the restore
    of `queueRetryDelay` in the `isolateQueue` cleanup
    (`backend/queue_persist_test.go:39`).
-
-Possible fixes: give the scan goroutine a way to be awaited (or guard
-`libDB`) before tests close the database; set and read `queueRetryDelay`
-under `queueStatusMu` (or make it atomic).
 
 ---
 
