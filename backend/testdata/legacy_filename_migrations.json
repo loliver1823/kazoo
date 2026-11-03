@@ -1,0 +1,68 @@
+[
+  {
+    "name": "legacy title-artist keeps title first",
+    "input": {"filenameFormat": "title-artist"},
+    "filenamePreset": "title-artist",
+    "filenameTemplate": "{title} - {artist}"
+  },
+  {
+    "name": "legacy title-artist with track numbers",
+    "input": {"filenameFormat": "title-artist", "trackNumber": true},
+    "filenamePreset": "track-title-artist",
+    "filenameTemplate": "{track}. {title} - {artist}"
+  },
+  {
+    "name": "legacy artist-title lands on the old default, which the disc-prefix migration upgrades",
+    "input": {"filenameFormat": "artist-title"},
+    "filenamePreset": "disc-track-title",
+    "filenameTemplate": "{disc}-{track}. {title}"
+  },
+  {
+    "name": "legacy artist-title with track numbers",
+    "input": {"filenameFormat": "artist-title", "trackNumber": true},
+    "filenamePreset": "track-artist-title",
+    "filenameTemplate": "{track}. {artist} - {title}"
+  },
+  {
+    "name": "legacy title",
+    "input": {"filenameFormat": "title"},
+    "filenamePreset": "title",
+    "filenameTemplate": "{title}"
+  },
+  {
+    "name": "legacy title with track numbers",
+    "input": {"filenameFormat": "title", "trackNumber": true},
+    "filenamePreset": "track-title",
+    "filenameTemplate": "{track}. {title}"
+  },
+  {
+    "name": "unknown legacy value is not guessed at: the current default applies",
+    "input": {"filenameFormat": "title-album"},
+    "filenamePreset": "disc-track-title",
+    "filenameTemplate": "{disc}-{track}. {title}"
+  },
+  {
+    "name": "non-string legacy value is ignored",
+    "input": {"filenameFormat": 7},
+    "filenamePreset": "disc-track-title",
+    "filenameTemplate": "{disc}-{track}. {title}"
+  },
+  {
+    "name": "already migrated: a stored preset wins over a leftover legacy key",
+    "input": {"filenameFormat": "title-artist", "filenamePreset": "custom", "filenameTemplate": "{isrc} - {title}"},
+    "filenamePreset": "custom",
+    "filenameTemplate": "{isrc} - {title}"
+  },
+  {
+    "name": "already migrated: a deliberate Artist - Title survives once the flag is saved",
+    "input": {"filenamePreset": "artist-title", "filenameTemplate": "{artist} - {title}", "filenameDiscPrefixMigrated": true},
+    "filenamePreset": "artist-title",
+    "filenameTemplate": "{artist} - {title}"
+  },
+  {
+    "name": "current default is left as it is",
+    "input": {"filenamePreset": "disc-track-title", "filenameTemplate": "{disc}-{track}. {title}", "filenameDiscPrefixMigrated": true},
+    "filenamePreset": "disc-track-title",
+    "filenameTemplate": "{disc}-{track}. {title}"
+  }
+]

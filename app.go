@@ -393,6 +393,16 @@ func (a *App) PurgeArtistArt(name string) {
 	backend.PurgeArtistArt(name)
 }
 
+// albumRefDownloadItem is the queue item a fresh download into the ref's
+// album would carry, for deriving its folder. A download has the full
+// release date, so {date} in a folder template needs it too, not a year.
+func albumRefDownloadItem(ref *backend.AlbumRef) backend.DownloadItem {
+	return backend.DownloadItem{
+		AlbumName: ref.Album, AlbumArtist: ref.AlbumArtist,
+		ReleaseDate: ref.ReleaseDateOrYear(), TrackNo: ref.TrackNo, ApplyFolder: true,
+	}
+}
+
 // MaterializeAlbumRef turns a linked (borrowed) album track into a real
 // file: the recording is already on disk under another album, so it's
 // copied into this album's folder and retagged — nothing is re-downloaded.
@@ -404,14 +414,7 @@ func (a *App) MaterializeAlbumRef(albumID string, trackID int64) (string, error)
 	}
 	// Fallback folder for albums with no real files yet — derived exactly
 	// like the queue runner would for a download into this album.
-	releaseDate := ""
-	if ref.Year > 0 {
-		releaseDate = fmt.Sprintf("%d", ref.Year)
-	}
-	item := backend.DownloadItem{
-		AlbumName: ref.Album, AlbumArtist: ref.AlbumArtist,
-		ReleaseDate: releaseDate, TrackNo: ref.TrackNo, ApplyFolder: true,
-	}
+	item := albumRefDownloadItem(ref)
 	fallbackDir, _ := resolveItemOutputDir(rs, &item, ref.AlbumArtist, ref.AlbumArtist)
 	path, err := backend.MaterializeAlbumRef(albumID, trackID, fallbackDir, rs.downloadPath, rs.filenameTemplate, rs.trackNumber)
 	if err != nil {
@@ -862,7 +865,7 @@ func (a *App) MatchSpotifyPlaylist(url string) (backend.PlaylistMatchResult, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
-	data, err := backend.GetFilteredSpotifyData(ctx, url, false, time.Second, ", ", nil)
+	data, err := backend.GetFilteredSpotifyData(ctx, url, false, time.Second, backend.ArtistFieldSeparator, nil)
 	if err != nil {
 		return result, err
 	}
@@ -876,19 +879,7 @@ func (a *App) MatchSpotifyPlaylist(url string) (backend.PlaylistMatchResult, err
 	}
 	refs := make([]backend.SpotifyTrackRef, 0, len(payload.TrackList))
 	for _, t := range payload.TrackList {
-		var artists []string
-		for _, a := range strings.Split(t.Artists, ",") {
-			if a = strings.TrimSpace(a); a != "" {
-				artists = append(artists, a)
-			}
-		}
-		refs = append(refs, backend.SpotifyTrackRef{
-			SpotifyID:   t.SpotifyID,
-			Name:        t.Name,
-			ArtistNames: artists,
-			Album:       t.AlbumName,
-			DurationMs:  int64(t.DurationMS),
-		})
+		refs = append(refs, backend.SpotifyTrackRefFromPlaylistTrack(t))
 	}
 	matches, err := backend.MatchPlaylistTracks(refs)
 	if err != nil {
@@ -1107,7 +1098,9 @@ func (a *App) GetSpotifyMetadata(req SpotifyMetadataRequest) (string, error) {
 	settings, err := a.LoadSettings()
 	separator := req.Separator
 	if separator == "" {
-		separator = ", "
+		// Same fallback as downloads and the frontend default: these strings
+		// are split again downstream, and only ";" splits an artist field.
+		separator = backend.ArtistFieldSeparator
 		if err == nil && settings != nil {
 			if sep, ok := settings["separator"].(string); ok {
 				if sep == "semicolon" {
@@ -3193,26 +3186,10 @@ func (a *App) GetFontsPath() (string, error) {
 	return filepath.Join(dir, "fonts.json"), nil
 }
 
+// SaveSettings persists settings atomically and returns any failure, so the
+// UI keeps its unsaved changes and reports the error instead of success.
 func (a *App) SaveSettings(settings map[string]interface{}) error {
-	configPath, err := a.GetConfigPath()
-	if err != nil {
-		return err
-	}
-	settings = backend.SanitizeSettingsMap(settings)
-
-	dir := filepath.Dir(configPath)
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return err
-		}
-	}
-
-	data, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return os.WriteFile(configPath, data, 0644)
+	return backend.SaveConfigSettings(settings)
 }
 
 func (a *App) SaveFonts(fonts []map[string]interface{}) error {
@@ -3233,30 +3210,15 @@ func (a *App) SaveFonts(fonts []map[string]interface{}) error {
 		return err
 	}
 
-	return os.WriteFile(fontsPath, data, 0644)
+	return backend.WriteFileAtomic(fontsPath, data, 0644)
 }
 
+// LoadSettings reads config.json the same way the queue and organizer do
+// (backend.LoadConfigSettings, which tolerates a BOM), so the UI can never
+// fail to read a file the backend accepts and then fall back to — and save
+// over it with — its stale local cache. A missing file is (nil, nil).
 func (a *App) LoadSettings() (map[string]interface{}, error) {
-	configPath, err := a.GetConfigPath()
-	if err != nil {
-		return nil, err
-	}
-
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		return nil, nil
-	}
-
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, err
-	}
-
-	var settings map[string]interface{}
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return nil, err
-	}
-
-	return backend.SanitizeSettingsMap(settings), nil
+	return backend.LoadConfigSettings()
 }
 
 func (a *App) LoadFonts() ([]map[string]interface{}, error) {

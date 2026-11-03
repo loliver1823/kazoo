@@ -10,7 +10,7 @@ import { backend } from "../../wailsjs/go/models";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import { playQueue, toPlayerTrack } from "@/lib/player";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { plural } from "@/lib/utils";
+import { joinArtistField, plural } from "@/lib/utils";
 import { useDownload } from "@/hooks/useDownload";
 import type { TrackMetadata } from "@/types/api";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "@/components/ui/context-menu";
@@ -140,7 +140,7 @@ export function PlaylistSyncPage() {
     const refToTrackMeta = (m: Match): TrackMetadata => ({
         spotify_id: m.ref.spotifyId,
         name: m.ref.name,
-        artists: (m.ref.artistNames || []).join(", "),
+        artists: joinArtistField(m.ref.artistNames || []),
         album_name: m.ref.album,
         duration_ms: m.ref.durationMs,
     } as unknown as TrackMetadata);
@@ -148,7 +148,7 @@ export function PlaylistSyncPage() {
     const downloadOne = (m: Match) => {
         // Clicking while something downloads enqueues it (shared chain).
         handleDownloadTrack(
-            m.ref.spotifyId, m.ref.name, (m.ref.artistNames || []).join(", "), m.ref.album,
+            m.ref.spotifyId, m.ref.name, joinArtistField(m.ref.artistNames || []), m.ref.album,
             m.ref.spotifyId, detail?.playlist.name, m.ref.durationMs,
         );
     };

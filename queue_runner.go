@@ -106,11 +106,10 @@ func (a *App) loadRunnerSettings() runnerSettings {
 // firstArtist returns the primary (first) credited artist. Only ";" splits a
 // multi-artist field — real band names contain commas ("Chunk! No, Captain
 // Chunk!"), ampersands and slashes, so splitting on those mangles them.
+// It is backend.GetFirstArtist, so folders (here) and file names (the
+// downloaders) can never pick different primary artists.
 func firstArtist(artists string) string {
-	if i := strings.Index(artists, ";"); i >= 0 {
-		return strings.TrimSpace(artists[:i])
-	}
-	return strings.TrimSpace(artists)
+	return backend.GetFirstArtist(artists)
 }
 
 // isExplicitSourcePin reports whether the source was chosen outright, in
@@ -235,7 +234,9 @@ func (a *App) backfillItemMetadata(item *backend.DownloadItem) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	data, err := backend.GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+item.SpotifyID, false, 0, ", ", nil)
+	// Semicolon-joined: these strings feed firstArtist (folders) and the tag
+	// writer, both of which split on ";" only.
+	data, err := backend.GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+item.SpotifyID, false, 0, backend.ArtistFieldSeparator, nil)
 	if err != nil {
 		return
 	}
