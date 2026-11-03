@@ -18,23 +18,23 @@ import (
 // closing the app mid-batch is safe, and restarts resume automatically.
 
 type runnerSettings struct {
-	downloader              string
-	autoOrder               []string
-	downloadPath            string
-	folderTemplate          string
-	filenameTemplate        string
-	albumFilenameTemplate   string
-	useSeparateAlbumFile    bool
-	trackNumber             bool
-	useFirstArtistOnly      bool
-	useSingleGenre          bool
-	embedGenre              bool
-	embedLyrics             bool
-	embedMaxQualityCover    bool
-	saveCover               bool
-	autoDownloadLyrics      bool
-	customTidalAPI          string
-	customQobuzAPI          string
+	downloader            string
+	autoOrder             []string
+	downloadPath          string
+	folderTemplate        string
+	filenameTemplate      string
+	albumFilenameTemplate string
+	useSeparateAlbumFile  bool
+	trackNumber           bool
+	useFirstArtistOnly    bool
+	useSingleGenre        bool
+	embedGenre            bool
+	embedLyrics           bool
+	embedMaxQualityCover  bool
+	saveCover             bool
+	autoDownloadLyrics    bool
+	customTidalAPI        string
+	customQobuzAPI        string
 }
 
 func settingsString(m map[string]interface{}, key, def string) string {
@@ -71,15 +71,19 @@ func sanitizeOrder(order string) []string {
 func (a *App) loadRunnerSettings() runnerSettings {
 	m, err := a.LoadSettings()
 	if err != nil || m == nil {
-		m = map[string]interface{}{}
+		// Sanitizing an empty map fills the naming defaults, so a missing or
+		// unreadable config still files downloads into the library layout.
+		m = backend.SanitizeSettingsMap(map[string]interface{}{})
 	}
 	rs := runnerSettings{
-		downloader:            settingsString(m, "downloader", "auto"),
-		autoOrder:             sanitizeOrder(settingsString(m, "autoOrder", "tidal-qobuz-amazon")),
-		downloadPath:          settingsString(m, "downloadPath", ""),
+		downloader:   settingsString(m, "downloader", "auto"),
+		autoOrder:    sanitizeOrder(settingsString(m, "autoOrder", "tidal-qobuz-amazon")),
+		downloadPath: settingsString(m, "downloadPath", ""),
+		// Absent keys were filled by SanitizeSettingsMap; a stored "" is a
+		// deliberate "no subfolder" and must not be replaced by the default.
 		folderTemplate:        settingsString(m, "folderTemplate", ""),
-		filenameTemplate:      settingsString(m, "filenameTemplate", "{title}"),
-		albumFilenameTemplate: settingsString(m, "albumFilenameTemplate", ""),
+		filenameTemplate:      settingsString(m, "filenameTemplate", backend.DefaultFilenameTemplate),
+		albumFilenameTemplate: settingsString(m, "albumFilenameTemplate", backend.DefaultAlbumFilenameTemplate),
 		useSeparateAlbumFile:  settingsBool(m, "useSeparateAlbumFilename", false),
 		trackNumber:           settingsBool(m, "trackNumber", false),
 		useFirstArtistOnly:    settingsBool(m, "useFirstArtistOnly", false),

@@ -81,9 +81,41 @@ func SanitizeSettingsMap(settings map[string]interface{}) map[string]interface{}
 	sanitized["customTidalApi"] = customAPI
 	sanitized["downloader"] = sanitizeDownloaderValue(sanitized["downloader"])
 	sanitized["autoOrder"] = sanitizeAutoOrderValue(sanitized["autoOrder"])
+	applyNamingDefaults(sanitized)
 	applyFilenameDiscPrefixDefault(sanitized)
 
 	return sanitized
+}
+
+// The library layout: <Album Artist>/[Year] Album/<disc>-<track>. Title,
+// where {disc} renders only for multi-disc releases (so single-disc albums
+// read "01. Title"). Mirrored by DEFAULT_SETTINGS in
+// frontend/src/lib/settings.ts — keep the two in step.
+const (
+	DefaultFolderTemplate        = "{album_artist}/[{year}] {album}"
+	DefaultFilenameTemplate      = discPrefixFilenameTemplate
+	DefaultAlbumFilenameTemplate = discPrefixAlbumTemplate
+)
+
+// applyNamingDefaults fills naming templates that were never set.
+//
+// The download queue and the library organizer read config.json directly,
+// not the frontend's normalized copy. Without this, a config that lacks
+// these keys — a partial file, or one written before they existed — makes
+// the queue file downloads loose at the download root as "{title}" while
+// Settings shows the default template. Only an absent key is filled: an
+// empty string is a deliberate "no subfolder" and is left alone.
+func applyNamingDefaults(settings map[string]interface{}) {
+	defaults := map[string]string{
+		"folderTemplate":        DefaultFolderTemplate,
+		"filenameTemplate":      DefaultFilenameTemplate,
+		"albumFilenameTemplate": DefaultAlbumFilenameTemplate,
+	}
+	for key, def := range defaults {
+		if _, ok := settings[key].(string); !ok {
+			settings[key] = def
+		}
+	}
 }
 
 // Filename templates before and after the disc/track prefix became default.

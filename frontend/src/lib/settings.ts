@@ -205,6 +205,8 @@ export const DEFAULT_SETTINGS: Settings = {
     fontFamily: "google-sans",
     customFonts: [],
     folderPreset: "none",
+    // Library layout. Mirrored by DefaultFolderTemplate / DefaultFilenameTemplate
+    // in backend/config.go, which the queue and organizer read — keep in step.
     folderTemplate: "{album_artist}/[{year}] {album}",
     filenamePreset: "disc-track-title",
     filenameTemplate: "{disc}-{track}. {title}",
