@@ -457,12 +457,9 @@ func ensureWaveformTable() {
 	if libDB == nil {
 		return
 	}
-	libDB.Exec(`CREATE TABLE IF NOT EXISTS waveforms (
-		track_id INTEGER PRIMARY KEY,
-		mtime INTEGER NOT NULL,
-		ver INTEGER NOT NULL DEFAULT 0,
-		peaks TEXT NOT NULL
-	)`)
+	// Normally created by InitLibraryDB; same definition, so the waveform
+	// cache is cascade-deleted with its track.
+	libDB.Exec("CREATE TABLE IF NOT EXISTS waveforms (" + waveformsCols + ")")
 	libDB.Exec("ALTER TABLE waveforms ADD COLUMN ver INTEGER NOT NULL DEFAULT 0")
 }
 
