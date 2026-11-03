@@ -1,0 +1,762 @@
+package backend
+
+// Signed-session client shared by the community download backends.
+//
+// Both backends speak one protocol family: a bootstrap call, a Turnstile
+// challenge the user completes in their own browser, a grant that comes back
+// to a localhost callback, a grant -> session exchange, then HMAC-signed
+// requests keyed by a rolling key that changes every time window. What
+// differs per backend (scheme label, header prefix, identity, refresh
+// support, how the challenge URL is built) lives in signedSessionConfig, so
+// the spotbye session (community_session.go) and the zarz session
+// (zarz_session.go) run the same code.
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// A session this close to expiry is treated as gone, so a request is
+	// never signed with credentials that lapse while it is in flight.
+	signedSessionSkew = 5 * time.Minute
+	// How long a challenge waits for the user. The zarz challenge itself
+	// expires after 300 s (bootstrap "expires_in").
+	signedSessionVerifyTimeout = 5 * time.Minute
+	// Refresh once the session has this little left (protocol.rs refresh_due).
+	signedSessionRefreshWindow = time.Hour
+	// A failed refresh is not retried on every request.
+	signedSessionRefreshBackoff = 5 * time.Minute
+	// Bodies the session endpoints return are small JSON objects.
+	signedSessionMaxBody = 64 * 1024
+)
+
+type signedSessionConfig struct {
+	// name labels logs and errors ("community", "zarz").
+	name string
+	// fileName is the session record inside dir.
+	fileName string
+	// dir resolves the directory holding the record (the app dir).
+	dir func() (string, error)
+	// baseURL is where /bootstrap and /session/* live.
+	baseURL    func() string
+	appVersion func() string
+	platform   string
+	// schemeLabel is the first line of the signing input; headerPrefix
+	// prefixes Session, Timestamp, Nonce, Body-SHA256, Signature,
+	// App-Version and Platform.
+	schemeLabel   string
+	headerPrefix  string
+	windowSeconds int64
+	// challengePath turns a bare challenge_id into the server's hosted
+	// challenge page (<base><challengePath>?id=…&cb=…). Empty means the
+	// bootstrap must return the challenge URL itself.
+	challengePath string
+	// callbackVersion, when set, is sent to the challenge page inside the
+	// callback URL as cb_version.
+	callbackVersion string
+	// refreshPath enables proactive refresh of a session close to expiry.
+	refreshPath string
+	// textRollingKey keys the request signature with the base64url text of
+	// the rolling HMAC rather than its raw 32 bytes.
+	textRollingKey bool
+	// scoped binds the stored session to baseURL, appVersion and platform:
+	// a session minted for another identity is dropped, not replayed.
+	scoped bool
+	// onCleared runs after credentials are dropped.
+	onCleared func()
+}
+
+type signedSession struct {
+	cfg signedSessionConfig
+
+	mu          sync.Mutex
+	lastRefresh time.Time
+}
+
+type signedSessionRecord struct {
+	InstallID     string `json:"install_id"`
+	SessionID     string `json:"session_id,omitempty"`
+	SessionSecret string `json:"session_secret,omitempty"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	BaseURL       string `json:"base_url,omitempty"`
+	AppVersion    string `json:"app_version,omitempty"`
+	Platform      string `json:"platform,omitempty"`
+}
+
+// signedSessionCredentials is the session part of bootstrap, exchange and
+// refresh responses.
+type signedSessionCredentials struct {
+	SessionID     string `json:"session_id"`
+	SessionSecret string `json:"session_secret"`
+	ExpiresAt     string `json:"expires_at"`
+}
+
+func (c signedSessionCredentials) complete() bool {
+	return c.SessionID != "" && c.SessionSecret != "" && c.ExpiresAt != ""
+}
+
+// signedSessionError means no session could be established: the bootstrap
+// failed, the user did not finish the challenge, or the exchange was
+// refused. Retrying the same download at a lower quality cannot fix it.
+type signedSessionError struct {
+	name string
+	err  error
+}
+
+func (e *signedSessionError) Error() string { return e.err.Error() }
+func (e *signedSessionError) Unwrap() error { return e.err }
+
+// IsSignedSessionError reports whether err means a community backend could
+// not establish a verified session.
+func IsSignedSessionError(err error) bool {
+	var target *signedSessionError
+	return errors.As(err, &target)
+}
+
+var (
+	communityBrowserMu        sync.RWMutex
+	communityBrowserOpen      func(string)
+	communityWindowForeground func()
+)
+
+// SetCommunityVerificationHandlers wires how a verification challenge URL is
+// opened (Wails BrowserOpenURL, OS shell, plus a frontend event in serve
+// mode) and how the app window is brought back after the user completes it.
+// Every signed-session backend shares these handlers.
+func SetCommunityVerificationHandlers(openBrowser func(string), foreground func()) {
+	communityBrowserMu.Lock()
+	communityBrowserOpen = openBrowser
+	communityWindowForeground = foreground
+	communityBrowserMu.Unlock()
+}
+
+func (s *signedSession) path() (string, error) {
+	dirFn := s.cfg.dir
+	if dirFn == nil {
+		dirFn = EnsureAppDir
+	}
+	dir, err := dirFn()
+	if err != nil {
+		return "", err
+	}
+	_ = os.Chmod(dir, 0700)
+	return filepath.Join(dir, s.cfg.fileName), nil
+}
+
+func (s *signedSession) loadLocked() (*signedSessionRecord, error) {
+	path, err := s.path()
+	if err != nil {
+		return nil, err
+	}
+	record := &signedSessionRecord{}
+	if data, readErr := os.ReadFile(path); readErr == nil {
+		_ = json.Unmarshal(data, record)
+	}
+	changed := false
+	if strings.TrimSpace(record.InstallID) == "" {
+		// AUD-029: no entropy, no install ID — and nothing is written, so
+		// a predictable ID can never be persisted.
+		installID, err := communityRandomHex(16)
+		if err != nil {
+			return nil, err
+		}
+		record.InstallID = installID
+		changed = true
+	}
+	if s.cfg.scoped {
+		base, version, platform := strings.TrimSpace(s.cfg.baseURL()), s.cfg.appVersion(), s.cfg.platform
+		if record.BaseURL != base || record.AppVersion != version || record.Platform != platform {
+			if record.BaseURL != "" || record.AppVersion != "" || record.Platform != "" {
+				Dbgf("%s session was issued for %s %s; it will be verified again\n", s.cfg.name, record.AppVersion, record.Platform)
+				record.clearCredentials()
+			}
+			record.BaseURL, record.AppVersion, record.Platform = base, version, platform
+			changed = true
+		}
+	}
+	if changed {
+		if err := s.saveLocked(record); err != nil {
+			return nil, err
+		}
+	}
+	return record, nil
+}
+
+func (s *signedSession) saveLocked(record *signedSessionRecord) error {
+	path, err := s.path()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return err
+	}
+	tempPath := path + ".tmp"
+	if err := os.WriteFile(tempPath, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return os.Chmod(path, 0600)
+}
+
+func (r *signedSessionRecord) clearCredentials() {
+	r.SessionID = ""
+	r.SessionSecret = ""
+	r.ExpiresAt = ""
+}
+
+func (r *signedSessionRecord) apply(c signedSessionCredentials) {
+	r.SessionID = c.SessionID
+	r.SessionSecret = c.SessionSecret
+	r.ExpiresAt = c.ExpiresAt
+}
+
+func (r *signedSessionRecord) sameSession(other *signedSessionRecord) bool {
+	return r != nil && other != nil && r.SessionID != "" &&
+		r.SessionID == other.SessionID && r.SessionSecret == other.SessionSecret
+}
+
+// parseSessionExpiry reads expires_at. ok is false when it does not parse.
+func parseSessionExpiry(value string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+	return t, err == nil
+}
+
+// usable reports whether the record can sign requests now. An expiry that
+// does not parse does not expire the session (protocol.rs usable); the
+// server says so with SESSION_INVALID when it does lapse.
+func (s *signedSession) usable(record *signedSessionRecord, now time.Time) bool {
+	if record == nil || strings.TrimSpace(record.SessionID) == "" || strings.TrimSpace(record.SessionSecret) == "" {
+		return false
+	}
+	expiresAt, ok := parseSessionExpiry(record.ExpiresAt)
+	return !ok || expiresAt.Sub(now) > signedSessionSkew
+}
+
+func (s *signedSession) refreshDueLocked(record *signedSessionRecord, now time.Time) bool {
+	if s.cfg.refreshPath == "" || !s.usable(record, now) {
+		return false
+	}
+	expiresAt, ok := parseSessionExpiry(record.ExpiresAt)
+	if !ok || expiresAt.Sub(now) > signedSessionRefreshWindow {
+		return false
+	}
+	return s.lastRefresh.IsZero() || now.Sub(s.lastRefresh) >= signedSessionRefreshBackoff
+}
+
+// current returns the stored record without verifying anything.
+func (s *signedSession) current() (*signedSessionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadLocked()
+}
+
+// hasUsableSession reports whether a verified session is stored, so asking
+// this backend costs no human verification.
+func (s *signedSession) hasUsableSession() bool {
+	record, err := s.current()
+	return err == nil && s.usable(record, time.Now())
+}
+
+// ensure returns a usable session, refreshing one close to expiry and
+// running the browser verification when there is none. Concurrent callers
+// wait on the same verification.
+func (s *signedSession) ensure() (*signedSessionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.loadLocked()
+	if err != nil {
+		return nil, &signedSessionError{name: s.cfg.name, err: err}
+	}
+	if s.refreshDueLocked(record, time.Now()) {
+		s.refreshLocked(record)
+	}
+	if s.usable(record, time.Now()) {
+		return record, nil
+	}
+	if err := s.establishLocked(record); err != nil {
+		return nil, &signedSessionError{name: s.cfg.name, err: err}
+	}
+	return record, nil
+}
+
+// clearCredentials drops the stored session (keeping the install id).
+func (s *signedSession) clearCredentials() {
+	s.invalidate(nil)
+}
+
+// invalidate drops the stored session. With used set, it only drops it if
+// it is still the one used, so a session another download just verified is
+// not thrown away because an older request failed.
+func (s *signedSession) invalidate(used *signedSessionRecord) {
+	s.mu.Lock()
+	cleared := false
+	record, err := s.loadLocked()
+	if err == nil && (used == nil || record.sameSession(used)) {
+		record.clearCredentials()
+		_ = s.saveLocked(record)
+		cleared = true
+	}
+	s.mu.Unlock()
+	if cleared && s.cfg.onCleared != nil {
+		s.cfg.onCleared()
+	}
+}
+
+// httpClient carries the session's own requests (bootstrap, exchange,
+// refresh). Each request is bound to the executing download's context, so
+// removing or cancelling that queue row aborts it at once.
+func (s *signedSession) httpClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+func (s *signedSession) endpoint(path string) string {
+	return strings.TrimRight(strings.TrimSpace(s.cfg.baseURL()), "/") + "/" + strings.TrimLeft(path, "/")
+}
+
+func (s *signedSession) establishLocked(record *signedSessionRecord) error {
+	base := strings.TrimSpace(s.cfg.baseURL())
+	if base == "" {
+		return fmt.Errorf("verification endpoint is unavailable")
+	}
+
+	// AUD-029: a guessable state would let any local page forge the grant
+	// callback, so without entropy the verification stops here, before a
+	// listener is opened or anything is sent.
+	callbackState, err := communityRandomHex(16)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("failed to start verification callback: %w", err)
+	}
+	defer listener.Close()
+	callback := url.URL{
+		Scheme: "http",
+		Host:   fmt.Sprintf("127.0.0.1:%d", listener.Addr().(*net.TCPAddr).Port),
+		Path:   "/session-grant",
+	}
+	callbackQuery := url.Values{}
+	if s.cfg.callbackVersion != "" {
+		callbackQuery.Set("cb_version", s.cfg.callbackVersion)
+	}
+	callbackQuery.Set("state", callbackState)
+	callback.RawQuery = callbackQuery.Encode()
+
+	grants, stop := serveSessionGrantCallback(listener, callbackState)
+	defer stop()
+
+	boot, err := s.bootstrap(record)
+	if err != nil {
+		return err
+	}
+	if boot.complete() {
+		// The server trusted this install without a challenge.
+		record.apply(boot.signedSessionCredentials)
+		return s.saveLocked(record)
+	}
+	challengeURL, err := s.challengeURL(boot, callback.String())
+	if err != nil {
+		return err
+	}
+
+	communityBrowserMu.RLock()
+	openBrowser := communityBrowserOpen
+	communityBrowserMu.RUnlock()
+	if openBrowser == nil {
+		return fmt.Errorf("browser integration is not ready")
+	}
+	Dbgf("%s verification required — opening %s\n", s.cfg.name, challengeURL.Host)
+	openBrowser(challengeURL.String())
+
+	grant, err := waitForSessionGrant(grants, signedSessionVerifyTimeout)
+	if err != nil {
+		return err
+	}
+	exchanged, err := s.exchange(record, grant)
+	if err != nil {
+		return err
+	}
+	record.apply(*exchanged)
+	s.lastRefresh = time.Time{}
+	return s.saveLocked(record)
+}
+
+type signedSessionBootstrap struct {
+	signedSessionCredentials
+	AuthURL      string `json:"auth_url"`
+	ChallengeURL string `json:"challenge_url"`
+	ChallengeID  string `json:"challenge_id"`
+}
+
+func (s *signedSession) bootstrap(record *signedSessionRecord) (*signedSessionBootstrap, error) {
+	bootstrapURL, err := url.Parse(s.endpoint("/bootstrap"))
+	if err != nil {
+		return nil, err
+	}
+	query := bootstrapURL.Query()
+	query.Set("install_id", record.InstallID)
+	query.Set("app_version", s.cfg.appVersion())
+	query.Set("platform", s.cfg.platform)
+	bootstrapURL.RawQuery = query.Encode()
+
+	req, err := http.NewRequestWithContext(ActiveDownloadContext(), http.MethodGet, bootstrapURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", communityUserAgent())
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("verification bootstrap failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, signedSessionMaxBody))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("verification bootstrap returned HTTP %d%s", resp.StatusCode, signedSessionErrorDetail(resp, body))
+	}
+	var result signedSessionBootstrap
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("verification bootstrap response is not valid JSON: %w", err)
+	}
+	return &result, nil
+}
+
+// challengeURL is the page the user completes. A ready-made URL from the
+// server (spotbye) gets the callback appended; a bare challenge_id (zarz)
+// becomes the server's hosted challenge page (protocol.rs challenge_url).
+func (s *signedSession) challengeURL(boot *signedSessionBootstrap, callback string) (*url.URL, error) {
+	var target *url.URL
+	if raw := strings.TrimSpace(firstNonEmptyQobuzValue(boot.AuthURL, boot.ChallengeURL)); raw != "" {
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("verification service returned an invalid challenge URL")
+		}
+		target = parsed
+	} else if id := strings.TrimSpace(boot.ChallengeID); id != "" && s.cfg.challengePath != "" {
+		parsed, err := url.Parse(s.endpoint(s.cfg.challengePath))
+		if err != nil {
+			return nil, fmt.Errorf("verification challenge URL is invalid: %w", err)
+		}
+		query := parsed.Query()
+		query.Set("id", id)
+		parsed.RawQuery = query.Encode()
+		target = parsed
+	} else {
+		return nil, fmt.Errorf("verification bootstrap returned neither a session nor a challenge")
+	}
+	if !safeChallengeURL(target) {
+		return nil, fmt.Errorf("verification service returned an invalid challenge URL")
+	}
+	query := target.Query()
+	query.Set("cb", callback)
+	target.RawQuery = query.Encode()
+	return target, nil
+}
+
+// safeChallengeURL only lets the verification open an https page (or a
+// loopback http one), never another scheme in the user's browser.
+func safeChallengeURL(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *signedSession) exchange(record *signedSessionRecord, grant string) (*signedSessionCredentials, error) {
+	payload, _ := json.Marshal(map[string]string{
+		"grant": grant, "install_id": record.InstallID,
+		"app_version": s.cfg.appVersion(), "platform": s.cfg.platform,
+	})
+	// A 429 here is retried twice, waiting Retry-After clamped to 1–300 s
+	// (exchange.rs exchange_owned).
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ActiveDownloadContext(), http.MethodPost, s.endpoint("/session/exchange"), bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", communityUserAgent())
+		resp, err := s.httpClient().Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("session exchange failed: %w", err)
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, signedSessionMaxBody))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < 2 {
+			wait := time.Duration(clampInt(retryAfterSeconds(resp.Header), 1, 300)) * time.Second
+			if err := SleepWithDownloadContext(wait); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return nil, fmt.Errorf("session exchange returned HTTP %d%s", resp.StatusCode, signedSessionErrorDetail(resp, body))
+		}
+		var result signedSessionCredentials
+		if err := json.Unmarshal(body, &result); err != nil {
+			return nil, fmt.Errorf("session exchange response is not valid JSON: %w", err)
+		}
+		if !result.complete() {
+			return nil, fmt.Errorf("session exchange response is incomplete")
+		}
+		return &result, nil
+	}
+}
+
+// refreshLocked renews a session close to expiry (exchange.rs refresh).
+// Failure is not fatal: the current session stays in use until it lapses.
+func (s *signedSession) refreshLocked(record *signedSessionRecord) {
+	s.lastRefresh = time.Now()
+	payload, _ := json.Marshal(map[string]string{"install_id": record.InstallID})
+	req, err := http.NewRequestWithContext(ActiveDownloadContext(), http.MethodPost, s.endpoint(s.cfg.refreshPath), bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", communityUserAgent())
+	if err := s.sign(req, record); err != nil {
+		return
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		Dbgf("%s session refresh failed: %v\n", s.cfg.name, err)
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, signedSessionMaxBody))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		Dbgf("%s session refresh returned HTTP %d%s\n", s.cfg.name, resp.StatusCode, signedSessionErrorDetail(resp, body))
+		return
+	}
+	var refreshed signedSessionCredentials
+	if err := json.Unmarshal(body, &refreshed); err != nil {
+		Dbgf("%s session refresh response is not valid JSON: %v\n", s.cfg.name, err)
+		return
+	}
+	changed := false
+	for _, field := range []struct {
+		dst *string
+		val string
+	}{
+		{&record.SessionID, refreshed.SessionID},
+		{&record.SessionSecret, refreshed.SessionSecret},
+		{&record.ExpiresAt, refreshed.ExpiresAt},
+	} {
+		if field.val != "" && *field.dst != field.val {
+			*field.dst = field.val
+			changed = true
+		}
+	}
+	if changed {
+		if err := s.saveLocked(record); err != nil {
+			Dbgf("%s session refresh could not be saved: %v\n", s.cfg.name, err)
+		}
+	}
+}
+
+// signedHeaders computes the request signature (protocol.rs signed_headers):
+//
+//	rolling   = HMAC-SHA256(session_secret, "<unix/window>:<session_id>")
+//	signature = base64url(HMAC-SHA256(key, input)), no padding
+//	input     = scheme, METHOD, escaped path, "" (query), hex SHA-256 of
+//	            body, timestamp, nonce, session_id, app_version, platform,
+//	            joined by "\n"
+//
+// key is the rolling digest itself, or its base64url text when
+// textRollingKey is set.
+func (s *signedSession) signedHeaders(record *signedSessionRecord, method, escapedPath string, body []byte, now time.Time, nonce string) map[string]string {
+	bodySum := sha256.Sum256(body)
+	bodyHash := hex.EncodeToString(bodySum[:])
+	now = now.UTC()
+	timestamp := now.Format("2006-01-02T15:04:05.000Z")
+	window := s.cfg.windowSeconds
+	if window <= 0 {
+		window = 300
+	}
+	rolling := communityHMAC([]byte(record.SessionSecret), []byte(fmt.Sprintf("%d:%s", now.Unix()/window, record.SessionID)))
+	key := rolling
+	if s.cfg.textRollingKey {
+		key = []byte(base64.RawURLEncoding.EncodeToString(rolling))
+	}
+	appVersion := s.cfg.appVersion()
+	signingInput := strings.Join([]string{
+		s.cfg.schemeLabel, strings.ToUpper(method), escapedPath, "", bodyHash,
+		timestamp, nonce, record.SessionID, appVersion, s.cfg.platform,
+	}, "\n")
+	signature := base64.RawURLEncoding.EncodeToString(communityHMAC(key, []byte(signingInput)))
+	prefix := s.cfg.headerPrefix
+	return map[string]string{
+		prefix + "Session":     record.SessionID,
+		prefix + "Timestamp":   timestamp,
+		prefix + "Nonce":       nonce,
+		prefix + "Body-SHA256": bodyHash,
+		prefix + "Signature":   signature,
+		prefix + "App-Version": appVersion,
+		prefix + "Platform":    s.cfg.platform,
+	}
+}
+
+// sign adds the signature headers to req, reading (and restoring) its body.
+// AUD-029: without entropy for the nonce it sets no header and returns an
+// error, and every caller then drops the request rather than send it.
+func (s *signedSession) sign(req *http.Request, record *signedSessionRecord) error {
+	nonce, err := communityRandomHex(12)
+	if err != nil {
+		return err
+	}
+	body := []byte{}
+	if req.Body != nil {
+		body, err = io.ReadAll(req.Body)
+		if err != nil {
+			return err
+		}
+		req.Body.Close()
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	for name, value := range s.signedHeaders(record, req.Method, req.URL.EscapedPath(), body, time.Now(), nonce) {
+		req.Header.Set(name, value)
+	}
+	return nil
+}
+
+// serveSessionGrantCallback answers the browser's redirect back from the
+// challenge page and hands the grant to the waiting verification.
+func serveSessionGrantCallback(listener net.Listener, state string) (<-chan string, func()) {
+	grantCh := make(chan string, 1)
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/session-grant", func(w http.ResponseWriter, req *http.Request) {
+		req.Body = http.MaxBytesReader(w, req.Body, 64*1024)
+		_ = req.ParseForm() // query and, for a form POST, the body
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if !hmac.Equal([]byte(req.Form.Get("state")), []byte(state)) {
+			http.Error(w, "Invalid verification callback state", http.StatusBadRequest)
+			return
+		}
+		grant := strings.TrimSpace(req.Form.Get("grant"))
+		if grant == "" {
+			// A grant in the URL fragment never reaches a server; move it
+			// into the query once so this handler can read it.
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, sessionGrantFragmentPage)
+			return
+		}
+		_, _ = io.WriteString(w, sessionGrantVerifiedPage)
+		select {
+		case grantCh <- grant:
+		default:
+		}
+		communityBrowserMu.RLock()
+		foreground := communityWindowForeground
+		communityBrowserMu.RUnlock()
+		if foreground != nil {
+			foreground()
+		}
+	})
+	server.Handler = mux
+	go func() { _ = server.Serve(listener) }()
+	return grantCh, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}
+}
+
+// waitForSessionGrant waits for the user to finish the challenge. Stopping
+// the downloads stops the wait.
+func waitForSessionGrant(grants <-chan string, timeout time.Duration) (string, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case grant := <-grants:
+		return grant, nil
+	case <-timer.C:
+		return "", fmt.Errorf("verification timed out")
+	case <-ActiveDownloadContext().Done():
+		return "", ErrDownloadCancelled
+	}
+}
+
+const sessionGrantVerifiedPage = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verified</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:#000;background-image:radial-gradient(circle,rgba(255,255,255,.2) 1.5px,transparent 1.5px);background-size:30px 30px;color:#f5f5f5;font:14px/1.5 Inter,sans-serif}main{text-align:center}.icon{width:48px;height:48px;margin:0 auto 20px;display:grid;place-items:center;border-radius:50%;background:#fff;color:#000;font-size:22px}h1{margin:0 0 6px;font-size:24px;letter-spacing:-.035em}p{margin:0;color:#888}</style></head><body><main><div class="icon">&#10003;</div><h1>Verified</h1><p>Returning to Kazoo...</p></main><script>setTimeout(()=>window.close(),700)</script></body></html>`
+
+const sessionGrantFragmentPage = `<!doctype html><html><head><meta charset="utf-8"><title>Verification</title></head><body style="font:14px sans-serif;background:#000;color:#f5f5f5;padding:20px"><p id="m">Missing verification grant.</p><script>(function(){var h=new URLSearchParams(location.hash.slice(1)),g=h.get("grant");if(!g)return;var q=new URLSearchParams(location.search);if(q.get("grant"))return;q.set("grant",g);document.getElementById("m").textContent="Finishing verification...";location.replace(location.pathname+"?"+q.toString());})();</script></body></html>`
+
+// signedSessionErrorDetail renders a failed session response for an error
+// message: the server's own explanation when it gave one, and Retry-After.
+func signedSessionErrorDetail(resp *http.Response, body []byte) string {
+	detail := ""
+	var parsed struct {
+		Error   string `json:"error"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		detail = firstNonEmptyQobuzValue(parsed.Error, parsed.Message)
+		if code := strings.TrimSpace(parsed.Code); code != "" {
+			detail = strings.TrimSpace(detail + " (" + code + ")")
+		}
+	}
+	if detail == "" {
+		detail = previewQobuzResponseBody(body, 160)
+	}
+	if detail != "" {
+		detail = ": " + detail
+	}
+	if secs := retryAfterSeconds(resp.Header); secs > 0 {
+		detail += fmt.Sprintf("; retry after %ds", secs)
+	}
+	return detail
+}
+
+// retryAfterSeconds reads Retry-After as seconds or an HTTP date; 0 when
+// absent or in the past.
+func retryAfterSeconds(header http.Header) int {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if value == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(value); err == nil {
+		return max(secs, 0)
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(int(time.Until(at).Seconds()), 0)
+	}
+	return 0
+}
+
+func clampInt(value, low, high int) int {
+	return min(max(value, low), high)
+}

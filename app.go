@@ -104,11 +104,11 @@ func fetchCommunityBreakStatus(downloadURL string) CommunityBreakStatus {
 }
 
 // GetCommunityBreakStatuses reports each source's scheduled-break state.
+// Only the spotbye Tidal host has a break schedule now: Qobuz and Amazon moved
+// to the zarz backend, which publishes none.
 func (a *App) GetCommunityBreakStatuses() map[string]CommunityBreakStatus {
 	targets := map[string]string{
-		"tidal":  backend.GetTidalCommunityDownloadURL(),
-		"qobuz":  backend.GetQobuzCommunityDownloadURL(),
-		"amazon": backend.GetAmazonCommunityDownloadURL(),
+		"tidal": backend.GetTidalCommunityDownloadURL(),
 	}
 	results := make(map[string]CommunityBreakStatus, len(targets))
 	var mu sync.Mutex
@@ -2179,13 +2179,13 @@ func buildQobuzStatusCheckURLs(apiURL string) []string {
 		return []string{trimmed}
 	}
 
-	return []string{backend.GetQobuzCommunityHealthURL()}
+	return []string{backend.GetZarzHealthURL()}
 }
 
 func buildAmazonStatusCheckURLs(apiURL string) []string {
 	baseURL := strings.TrimRight(strings.TrimSpace(apiURL), "/")
 	if baseURL == "" {
-		baseURL = backend.GetAmazonMusicAPIBaseURL()
+		return []string{backend.GetZarzHealthURL()}
 	}
 	return []string{fmt.Sprintf("%s/status", baseURL)}
 }
@@ -2348,6 +2348,12 @@ func checkSingleAPIStatusDetailed(ctx context.Context, apiType string, checkURL 
 		return result
 	}
 
+	// The zarz gateway health check answers for Amazon as a whole; only a
+	// custom Amazon instance reports amazonMusic separately.
+	if backend.IsZarzHealthURL(checkURL) {
+		trimmedType = "zarz"
+	}
+
 	switch trimmedType {
 	case "amazon":
 		if resp.StatusCode == http.StatusOK && strings.Contains(string(body), `"amazonMusic":"up"`) {
@@ -2392,6 +2398,9 @@ func checkSingleAPIStatus(ctx context.Context, apiType string, checkURL string) 
 	}
 
 	statusCode := resp.StatusCode
+	if backend.IsZarzHealthURL(checkURL) {
+		return statusCode == http.StatusOK
+	}
 	switch apiType {
 	case "amazon":
 		return statusCode == http.StatusOK && strings.Contains(string(body), `"amazonMusic":"up"`)
