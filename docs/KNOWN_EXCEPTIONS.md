@@ -3,6 +3,19 @@
 Tracked security/quality exceptions that remain open. Each entry records
 the advisory, why it is accepted, and the conditions for revisiting.
 
+## Release gate policy (CI)
+
+`.github/workflows/build.yml` runs these gates before any build job; every
+build job needs them and `create-release` needs every build, so a failing
+gate stops the release (AUD-031).
+
+| Gate | Fails the release when |
+|------|------------------------|
+| `govulncheck ./...` (pinned, linux-amd64 leg of `gates-go`) | any vulnerability is reported as called by Kazoo code. Uncalled findings are reported but do not fail. |
+| `pnpm audit --prod --audit-level high` (`gates-frontend`) | any high or critical advisory sits in a production dependency path. Low and moderate advisories do not fail the gate; each one present must be listed under Dependency Exceptions below with its reasoning. |
+| `go vet ./...`, `go test ./...` (linux amd64 with `-race`, linux arm64, windows, macos) | any diagnostic, failing test or reported data race. |
+| `pnpm run lint`, `pnpm exec tsc -b --noEmit`, `pnpm run test`, `pnpm run build` | any finding or failure. |
+
 ## Dependency Exceptions
 
 ### esbuild — GHSA-g7r4-m6w7-qqqr (low)
@@ -27,20 +40,20 @@ low-severity even in the dev context.
 pulls in `esbuild >=0.28.1`. At that point update and remove this exception.
 Periodically check with `pnpm audit --prod`.
 
-### Go standard library advisories against go1.26.6 — OPEN, not accepted
+Re-checked 2026-11-03 after updating to vite 8.2.4: still `esbuild@0.27.7`,
+and this is the only advisory `pnpm audit --prod` reports.
 
-| Field    | Value |
-|----------|-------|
-| Found    | `govulncheck ./...`, 2026-11-03, on `aud/images` and identically on its base `release/v1.3.0` (a5d0ca3) |
-| Called   | GO-2026-6603, -6605, -6607, -6608, -6609, -6610, -6611, -6612, -6613, -6617 (net/http, crypto/tls, mime/multipart; fixed in go1.26.9) and GO-2026-6809 (crypto/x509; fixed in go1.26.10) |
-| Not called | GO-2026-6604 (os.Root on Windows), GO-2026-6599, GO-2026-6600 (html/template); fixed in go1.26.9 |
-| Status   | **Open — release blocker under the AUD-004 gate** |
+### Closed 2026-11-03 (aud/quality)
 
-These were published after the AUD-004 dependency review. The fix is a
-toolchain bump (`go` directive in go.mod and `GO_VERSION` in
-`.github/workflows/build.yml` to 1.26.10 or newer), then a rebuild and a
-clean `govulncheck`. It was not done on the `aud/images` branch because the
-toolchain is shared with the other remediation branches.
+- **Go standard library advisories against go1.26.6** (called: GO-2026-6603,
+  -6605, -6607 to -6613, -6617, fixed in go1.26.9; GO-2026-6809, fixed in
+  go1.26.10. Not called: GO-2026-6599, -6600, -6604). Closed by requiring
+  go 1.26.10 in go.mod and the workflow's `GO_VERSION`: `govulncheck ./...`
+  (v1.9.0, go1.26.10 standard library) reports no vulnerabilities.
+- **vite 8.2.1 / source-map-js 1.2.1** (high: GHSA-68fv-2mgg-jv7q,
+  GHSA-587h-7wmj-h5pm; moderate: GHSA-698v-4r3x-3vcv, GHSA-r825-w8mm-5pxw,
+  GHSA-rq7h-c2jc-7f22, GHSA-vfpm-58rq-9qcg; low: GHSA-9jrq-w75r-8gcw).
+  Closed by the lockfile update to vite 8.2.4 and source-map-js 1.2.2.
 
 ---
 
@@ -100,9 +113,17 @@ File Manager's "cover" filter (`FileManagerPage.tsx`) only lists
 
 ## Code Quality Notes
 
-### Frontend lint — 386 errors
+### Frontend lint — clean, with line-scoped suppressions (AUD-033)
 
-`pnpm run lint` currently reports 386 errors and 1 warning. These are
-pre-existing style and type issues in the React/TS codebase. They are not
-AUD-004 blockers but must not be misrepresented as clean. Tracked for
-incremental cleanup.
+`pnpm run lint` reports 0 problems (2026-11-03; it was 382 errors and 1
+warning, 229 of them in the generated `frontend/wailsjs` bindings, which are
+now excluded with `dist/`). No rule is disabled globally or per file; the
+only configuration change is that `@typescript-eslint/no-unused-vars`
+accepts a leading underscore, matching tsc's `noUnusedParameters`.
+
+Remaining line-scoped suppressions:
+
+| Where | Rule | Reason |
+|-------|------|--------|
+| `FileManagerPage.tsx` (fetchFiles effect), `LibraryPage.tsx` (loadFolders effect), `PlaylistSyncPage.tsx` (loadList effect), `TitleBar.tsx` (mount IP lookup) | `react-hooks/set-state-in-effect` | Added in AUD-033. Each effect calls an async loader whose `setState` calls all come after an `await`; the React Compiler rule counts any `setState` reachable from an effect as synchronous. Any synchronous part (spinner/loading state) was moved to render or initial state first. |
+| `App.tsx` (window event listeners), `LibraryPage.tsx` x5 (`load` callback, track info, artist enrichment, track editor, artist editor) | `react-hooks/exhaustive-deps` | Pre-existing (before AUD-033), left unchanged. The omitted dependencies are callbacks or values the hooks deliberately do not re-run for (for example a dialog's `onClose`); adding them would re-run fetches or re-register listeners, which is a behaviour change rather than a lint fix. |
