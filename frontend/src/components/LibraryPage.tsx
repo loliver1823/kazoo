@@ -31,7 +31,7 @@ import { playQueue, addToQueue, toPlayerTrack } from "@/lib/player";
 import { useDownload } from "@/hooks/useDownload";
 import { useServeCapabilities } from "@/lib/serve-mode";
 import { ArtEditGate } from "@/components/ArtEditGate";
-import { getSettings, saveSettings } from "@/lib/settings";
+import { getSettings, saveSettings, settingsErrorMessage } from "@/lib/settings";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { getFirstArtist, plural } from "@/lib/utils";
 
@@ -722,7 +722,9 @@ export function LibraryPage() {
             toast.success(`Scanned: ${res.added} added, ${res.updated} updated, ${res.skipped} unchanged`);
             // Downloads always live in the library: the first folder is the destination.
             if (wasFirst) {
-                await saveSettings({ ...getSettings(), downloadPath: folder });
+                await saveSettings({ ...getSettings(), downloadPath: folder }).catch((error) => {
+                    toast.error(`Couldn't make it the download folder: ${settingsErrorMessage(error)}`);
+                });
             }
             await Promise.all([loadFolders(), load(), loadStats()]);
             void enrichLibrary();
@@ -738,7 +740,9 @@ export function LibraryPage() {
             setFolders(remaining);
             const s = getSettings();
             if (normFolderPath(s.downloadPath || "") === normFolderPath(p)) {
-                await saveSettings({ ...s, downloadPath: remaining[0]?.path || "" });
+                await saveSettings({ ...s, downloadPath: remaining[0]?.path || "" }).catch((error) => {
+                    toast.error(`Failed to move downloads off the removed folder: ${settingsErrorMessage(error)}`);
+                });
             }
             await Promise.all([load(), loadStats()]);
         } catch (e) { toast.error(`${e}`); }

@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { ArrowUp } from "lucide-react";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { getSettings, getSettingsWithDefaults, loadSettings, saveSettings, applyThemeMode, applyFont } from "@/lib/settings";
+import { getSettings, getSettingsWithDefaults, loadSettings, saveSettings, settingsErrorMessage, applyThemeMode, applyFont } from "@/lib/settings";
 import { applyTheme } from "@/lib/themes";
 import { OpenFolder, CheckFFmpegInstalled, DownloadFFmpeg, EnsureLibraryFolder, GetLibraryFolders, GetDefaults } from "../wailsjs/go/main/App";
 import { EventsOn, EventsOff, Quit } from "../wailsjs/runtime/runtime";
@@ -155,8 +155,13 @@ function AppContent() {
             applyTheme(settings.theme);
             applyFont(settings.fontFamily, settings.customFonts);
             if (!settings.downloadPath) {
-                const settingsWithDefaults = await getSettingsWithDefaults();
-                await saveSettings(settingsWithDefaults);
+                try {
+                    const settingsWithDefaults = await getSettingsWithDefaults();
+                    await saveSettings(settingsWithDefaults);
+                }
+                catch (error) {
+                    toast.error(`Failed to save the default music folder: ${settingsErrorMessage(error)}`);
+                }
             }
             // Downloads and library are one thing. If the user never picked a
             // download location (it's empty or still the system default), it
@@ -170,7 +175,9 @@ function AppContent() {
                     try { sysDefault = ((await GetDefaults()) as any).downloadPath || ""; } catch { /* ignore */ }
                     const cur = getSettings().downloadPath;
                     if ((!cur || norm(cur) === norm(sysDefault)) && norm(cur) !== norm(first.path)) {
-                        await saveSettings({ ...getSettings(), downloadPath: first.path });
+                        await saveSettings({ ...getSettings(), downloadPath: first.path }).catch((error) => {
+                            toast.error(`Failed to point downloads at your library folder: ${settingsErrorMessage(error)}`);
+                        });
                     }
                 }
             } catch { /* library not ready */ }

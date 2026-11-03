@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
-import { getSettings, saveSettings } from "./settings";
+import { getSettings, saveSettings, settingsErrorMessage } from "./settings";
+import { toastWithSound as toast } from "./toast-with-sound";
 
 // Synced wrapper around the download-source setting so the inline picker and the
 // quality badges stay in lock-step without prop drilling.
@@ -11,9 +12,18 @@ const listeners = new Set<() => void>();
 
 export function setSource(v: string): void {
     if (v === current) return;
+    const previous = current;
     current = v;
     const s = getSettings();
-    void saveSettings({ ...s, downloader: v as typeof s.downloader });
+    saveSettings({ ...s, downloader: v as typeof s.downloader }).catch((error) => {
+        // Not saved, so the queue still uses the old source: the picker
+        // must not keep claiming the new one.
+        if (current === v) {
+            current = previous;
+            listeners.forEach((l) => l());
+        }
+        toast.error(`Failed to save download source: ${settingsErrorMessage(error)}`);
+    });
     listeners.forEach((l) => l());
 }
 

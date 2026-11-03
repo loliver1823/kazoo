@@ -3177,26 +3177,10 @@ func (a *App) GetFontsPath() (string, error) {
 	return filepath.Join(dir, "fonts.json"), nil
 }
 
+// SaveSettings persists settings atomically and returns any failure, so the
+// UI keeps its unsaved changes and reports the error instead of success.
 func (a *App) SaveSettings(settings map[string]interface{}) error {
-	configPath, err := a.GetConfigPath()
-	if err != nil {
-		return err
-	}
-	settings = backend.SanitizeSettingsMap(settings)
-
-	dir := filepath.Dir(configPath)
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return err
-		}
-	}
-
-	data, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return os.WriteFile(configPath, data, 0644)
+	return backend.SaveConfigSettings(settings)
 }
 
 func (a *App) SaveFonts(fonts []map[string]interface{}) error {
@@ -3217,30 +3201,15 @@ func (a *App) SaveFonts(fonts []map[string]interface{}) error {
 		return err
 	}
 
-	return os.WriteFile(fontsPath, data, 0644)
+	return backend.WriteFileAtomic(fontsPath, data, 0644)
 }
 
+// LoadSettings reads config.json the same way the queue and organizer do
+// (backend.LoadConfigSettings, which tolerates a BOM), so the UI can never
+// fail to read a file the backend accepts and then fall back to — and save
+// over it with — its stale local cache. A missing file is (nil, nil).
 func (a *App) LoadSettings() (map[string]interface{}, error) {
-	configPath, err := a.GetConfigPath()
-	if err != nil {
-		return nil, err
-	}
-
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		return nil, nil
-	}
-
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, err
-	}
-
-	var settings map[string]interface{}
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return nil, err
-	}
-
-	return backend.SanitizeSettingsMap(settings), nil
+	return backend.LoadConfigSettings()
 }
 
 func (a *App) LoadFonts() ([]map[string]interface{}, error) {

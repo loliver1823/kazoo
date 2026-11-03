@@ -2,7 +2,8 @@ import { X, Minus, Maximize, SlidersHorizontal, Globe, Eye, EyeOff } from "lucid
 import { WindowMinimise, WindowToggleMaximise, Quit } from "../../wailsjs/runtime/runtime";
 import { Menubar, MenubarContent, MenubarMenu, MenubarItem, MenubarTrigger, MenubarLabel, MenubarSeparator } from "@/components/ui/menubar";
 import { Slider } from "@/components/ui/slider";
-import { getSettings, updateSettings } from "@/lib/settings";
+import { getSettings, updateSettings, settingsErrorMessage } from "@/lib/settings";
+import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { PREVIEW_VOLUME_CHANGED_EVENT } from "@/lib/preview";
 import { fetchCurrentIPInfo } from "@/lib/api";
 import type { CurrentIPInfo } from "@/types/api";
@@ -121,7 +122,9 @@ export function TitleBar() {
             return;
         }
         setPreviewVolume(nextValue);
-        void updateSettings({ previewVolume: nextValue });
+        updateSettings({ previewVolume: nextValue }).catch((error) => {
+            toast.error(`Failed to save preview volume: ${settingsErrorMessage(error)}`);
+        });
     };
     const detectedCountryCode = currentIPInfo?.country_code?.toUpperCase() || "";
     const detectedFlagPath = detectedCountryCode ? `/assets/flags/${detectedCountryCode.toLowerCase()}.svg` : "";

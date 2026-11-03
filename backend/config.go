@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -195,7 +196,32 @@ func SanitizePersistedConfigSettings() error {
 		return err
 	}
 
-	return os.WriteFile(configPath, payload, 0o644)
+	return WriteFileAtomic(configPath, payload, 0o644)
+}
+
+// SaveConfigSettings sanitizes settings and persists them as config.json.
+//
+// The write is atomic (WriteFileAtomic): a failure — full disk, no
+// permission, a value JSON cannot encode — returns an error and leaves the
+// previous config.json intact, so the UI can say the save failed instead
+// of showing success over a truncated or stale file.
+func SaveConfigSettings(settings map[string]interface{}) error {
+	if settings == nil {
+		// Writing "null" would silently wipe every setting on next load.
+		return errors.New("no settings to save")
+	}
+	configPath, err := GetConfigPath()
+	if err != nil {
+		return err
+	}
+	payload, err := json.MarshalIndent(SanitizeSettingsMap(settings), "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode settings: %w", err)
+	}
+	if err := WriteFileAtomic(configPath, payload, 0o644); err != nil {
+		return fmt.Errorf("save settings: %w", err)
+	}
+	return nil
 }
 
 func GetDefaultMusicPath() string {
