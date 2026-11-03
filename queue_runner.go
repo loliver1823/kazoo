@@ -447,14 +447,27 @@ func (a *App) runDownloadQueue() {
 // firstLine keeps a failure reason to one readable line in the phase log.
 func firstLine(s string) string {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return "no reason given"
-	}
 	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
 		s = s[:i]
 	}
-	if len(s) > 120 {
-		s = s[:117] + "..."
+	// The downloaders' generic wrappers say nothing a queue note needs and
+	// push the actual reason past the cut ("Download failed: failed to get
+	// download URL: zarz verification failed: …").
+	for trimmed := true; trimmed; {
+		trimmed = false
+		for _, prefix := range []string{"Download failed: ", "failed to get download URL: "} {
+			if len(s) > len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+				s, trimmed = strings.TrimSpace(s[len(prefix):]), true
+			}
+		}
+	}
+	if s == "" {
+		return "no reason given"
+	}
+	// Cut by characters, not bytes, so a multi-byte character ("—") is never
+	// split into invalid UTF-8.
+	if runes := []rune(s); len(runes) > 120 {
+		s = string(runes[:117]) + "..."
 	}
 	return s
 }

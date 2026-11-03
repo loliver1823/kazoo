@@ -354,6 +354,10 @@ export function GetLibraryTracksByIDs(arg1) {
   return window['go']['main']['App']['GetLibraryTracksByIDs'](arg1);
 }
 
+export function GetPendingVerification() {
+  return window['go']['main']['App']['GetPendingVerification']();
+}
+
 export function GetPlaylistTracks(arg1) {
   return window['go']['main']['App']['GetPlaylistTracks'](arg1);
 }
@@ -712,6 +716,10 @@ export function SkipDownloadItem(arg1, arg2) {
 
 export function StartServe(arg1) {
   return window['go']['main']['App']['StartServe'](arg1);
+}
+
+export function SubmitVerificationGrant(arg1) {
+  return window['go']['main']['App']['SubmitVerificationGrant'](arg1);
 }
 
 export function SyncSpotifyPlaylist(arg1) {

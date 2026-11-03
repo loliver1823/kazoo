@@ -805,6 +805,21 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			a.SkipDownloadItem(a0, a1)
 			return nil, nil
 		}),
+		"GetPendingVerification": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			if err := strictArity(args, 0); err != nil {
+				return nil, err
+			}
+			return a.GetPendingVerification(), nil
+		}),
+		// A pasted verification grant only ever goes to the verification
+		// server's exchange endpoint; it touches no file or process.
+		"SubmitVerificationGrant": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 string
+			if err := strictUnmarshal(args, &a0); err != nil {
+				return nil, err
+			}
+			return nil, a.SubmitVerificationGrant(a0)
+		}),
 		"CheckFilesExistence": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0, a1 string
 			var a2 []CheckFileExistenceRequest

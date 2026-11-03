@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"kazoo/backend"
 )
@@ -28,6 +30,26 @@ func TestDeliveryNote(t *testing.T) {
 		if from != c.wantFrom || reason != c.wantReason {
 			t.Errorf("%s: got (%q, %q), want (%q, %q)", c.name, from, reason, c.wantFrom, c.wantReason)
 		}
+	}
+}
+
+// Queue notes lead with the actual reason, and a long one is cut on a
+// character boundary.
+func TestFirstLineKeepsTheReason(t *testing.T) {
+	got := firstLine("Download failed: failed to get download URL: zarz verification failed: browser check not completed; asking again in 8 min\nstack")
+	if got != "zarz verification failed: browser check not completed; asking again in 8 min" {
+		t.Fatalf("firstLine = %q", got)
+	}
+	if got := firstLine("Download failed: "); got != "Download failed:" {
+		t.Fatalf("a bare wrapper became %q", got)
+	}
+	if got := firstLine("  "); got != "no reason given" {
+		t.Fatalf("blank reason became %q", got)
+	}
+	long := strings.Repeat("—", 130)
+	cut := firstLine(long)
+	if !utf8.ValidString(cut) || utf8.RuneCountInString(cut) != 120 || !strings.HasSuffix(cut, "...") {
+		t.Fatalf("long reason cut to %d runes, valid UTF-8 %v", utf8.RuneCountInString(cut), utf8.ValidString(cut))
 	}
 }
 

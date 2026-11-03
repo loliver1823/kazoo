@@ -44,6 +44,12 @@ const (
 	signedSessionRefreshWindow = time.Hour
 	// A failed refresh is not retried on every request.
 	signedSessionRefreshBackoff = 5 * time.Minute
+	// A verification that was not completed is not reopened for this long;
+	// downloads use other sources meanwhile. Each further unfinished one in
+	// a row doubles it, up to the cap, so an unattended queue opens a tab
+	// about once an hour rather than every quarter hour.
+	signedSessionVerifyCooldown    = 10 * time.Minute
+	signedSessionVerifyCooldownMax = time.Hour
 	// Bodies the session endpoints return are small JSON objects.
 	signedSessionMaxBody = 64 * 1024
 )
@@ -89,6 +95,26 @@ type signedSession struct {
 
 	mu          sync.Mutex
 	lastRefresh time.Time
+	// verifyFailedAt starts the cooldown after a verification that was not
+	// completed (timed out, refused, or the server failed); zero otherwise.
+	// verifyFailures counts those in a row.
+	verifyFailedAt time.Time
+	verifyFailures int
+}
+
+// verifyCooldownLocked is how long the current run of unfinished
+// verifications keeps the next one from opening.
+func (s *signedSession) verifyCooldownLocked() time.Duration {
+	cooldown := signedSessionVerifyCooldown
+	for i := 1; i < s.verifyFailures && cooldown < signedSessionVerifyCooldownMax; i++ {
+		cooldown *= 2
+	}
+	return min(cooldown, signedSessionVerifyCooldownMax)
+}
+
+// verifySucceededLocked ends the cooldown.
+func (s *signedSession) verifySucceededLocked() {
+	s.verifyFailedAt, s.verifyFailures = time.Time{}, 0
 }
 
 type signedSessionRecord struct {
@@ -295,9 +321,25 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	if s.usable(record, time.Now()) {
 		return record, nil
 	}
+	// After a verification that was not completed, the callers queued
+	// behind it (and the rest of the queue) fall back to other sources for
+	// a while instead of each opening another browser tab.
+	if !s.verifyFailedAt.IsZero() {
+		if wait := s.verifyCooldownLocked() - time.Since(s.verifyFailedAt); wait > 0 {
+			// Callers wrap this as "<name> verification failed: …".
+			return nil, &signedSessionError{name: s.cfg.name, err: fmt.Errorf(
+				"browser check not completed; asking again in %d min", int(wait.Minutes())+1)}
+		}
+	}
 	if err := s.establishLocked(record); err != nil {
+		if !errors.Is(err, ErrDownloadCancelled) {
+			s.verifyFailedAt = time.Now()
+			s.verifyFailures++
+			notifyVerificationFailed(s.cfg.name, err, s.verifyCooldownLocked())
+		}
 		return nil, &signedSessionError{name: s.cfg.name, err: err}
 	}
+	s.verifySucceededLocked()
 	return record, nil
 }
 
@@ -388,20 +430,35 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 	if openBrowser == nil {
 		return fmt.Errorf("browser integration is not ready")
 	}
+	// The grant comes back to the callback, or is pasted into Kazoo when the
+	// page stops at "copy this link" (SubmitVerificationGrant).
+	pending := beginPendingVerification(s, callbackState, challengeURL.String())
+	outcome := fmt.Errorf("verification did not finish")
+	defer func() { pending.finish(outcome) }()
+
 	Dbgf("%s verification required — opening %s\n", s.cfg.name, challengeURL.Host)
 	openBrowser(challengeURL.String())
 
-	grant, err := waitForSessionGrant(grants, signedSessionVerifyTimeout)
+	grant, err := waitForSessionGrant(grants, pending.grants, signedSessionVerifyTimeout)
 	if err != nil {
+		outcome = err
 		return err
 	}
 	exchanged, err := s.exchange(record, grant)
 	if err != nil {
+		outcome = err
 		return err
 	}
 	record.apply(*exchanged)
 	s.lastRefresh = time.Time{}
-	return s.saveLocked(record)
+	if err := s.saveLocked(record); err != nil {
+		outcome = err
+		return err
+	}
+	outcome = nil
+	Dbgf("%s verification complete\n", s.cfg.name)
+	notifyVerified()
+	return nil
 }
 
 type signedSessionBootstrap struct {
@@ -679,12 +736,8 @@ func serveSessionGrantCallback(listener net.Listener, state string) (<-chan stri
 		case grantCh <- grant:
 		default:
 		}
-		communityBrowserMu.RLock()
-		foreground := communityWindowForeground
-		communityBrowserMu.RUnlock()
-		if foreground != nil {
-			foreground()
-		}
+		// The app window comes back (community:verified) once the grant
+		// has been exchanged, not here: an exchange can still fail.
 	})
 	server.Handler = mux
 	go func() { _ = server.Serve(listener) }()
@@ -697,11 +750,13 @@ func serveSessionGrantCallback(listener net.Listener, state string) (<-chan stri
 
 // waitForSessionGrant waits for the user to finish the challenge. Stopping
 // the downloads stops the wait.
-func waitForSessionGrant(grants <-chan string, timeout time.Duration) (string, error) {
+func waitForSessionGrant(grants, pasted <-chan string, timeout time.Duration) (string, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case grant := <-grants:
+		return grant, nil
+	case grant := <-pasted:
 		return grant, nil
 	case <-timer.C:
 		return "", fmt.Errorf("verification timed out")

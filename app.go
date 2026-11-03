@@ -367,6 +367,9 @@ func (a *App) startup(ctx context.Context) {
 			a.emit("community:verified")
 		},
 	)
+	backend.SetCommunityVerificationFailedHandler(func(message string) {
+		a.emit("community:verify-failed", message)
+	})
 
 	if err := backend.InitHistoryDB("Spindle"); err != nil {
 		backend.Dbgf("Failed to init history DB: %v\n", err)
@@ -461,6 +464,18 @@ func (a *App) MaterializeAlbumRef(albumID string, trackID int64) (string, error)
 	}
 	a.emit("library:changed", map[string]any{"kind": "albumref"})
 	return path, nil
+}
+
+// SubmitVerificationGrant finishes a download verification from the link the
+// verification page shows when it cannot return to Kazoo by itself.
+func (a *App) SubmitVerificationGrant(input string) error {
+	return backend.SubmitVerificationGrant(input)
+}
+
+// GetPendingVerification is the verification check waiting for the user, or
+// "" (for a frontend that connected after it opened).
+func (a *App) GetPendingVerification() string {
+	return backend.PendingVerificationURL()
 }
 
 // ---- Auto-update ------------------------------------------------------------

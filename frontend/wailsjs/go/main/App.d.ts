@@ -179,6 +179,8 @@ export function GetLibraryTracks(arg1:backend.LibraryQuery):Promise<Array<backen
 
 export function GetLibraryTracksByIDs(arg1:Array<number>):Promise<Array<backend.LibraryTrack>>;
 
+export function GetPendingVerification():Promise<string>;
+
 export function GetPlaylistTracks(arg1:number):Promise<Array<backend.LibraryTrack>>;
 
 export function GetPlaylists():Promise<Array<backend.Playlist>>;
@@ -358,6 +360,8 @@ export function SetTrackMatch(arg1:string,arg2:number):Promise<void>;
 export function SkipDownloadItem(arg1:string,arg2:string):Promise<void>;
 
 export function StartServe(arg1:string):Promise<void>;
+
+export function SubmitVerificationGrant(arg1:string):Promise<void>;
 
 export function SyncSpotifyPlaylist(arg1:string):Promise<backend.SyncedPlaylist>;
 
