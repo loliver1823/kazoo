@@ -1,0 +1,195 @@
+package backend
+
+import (
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func resetVerificationState(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		verifyMu.Lock()
+		verifyPending, verifyLast, verifyLastAt = nil, nil, time.Time{}
+		verifyMu.Unlock()
+		SetCommunityVerificationFailedHandler(nil)
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestParseVerificationGrant(t *testing.T) {
+	cases := []struct {
+		name, in, grant, state string
+	}{
+		{"bare grant", "gr_1XJzVYJJ4KBTKUCnAZg5", "gr_1XJzVYJJ4KBTKUCnAZg5", ""},
+		{"as the zarz page shows it", "  grant=gr_abcdefgh123\n", "gr_abcdefgh123", ""},
+		{"Kazoo callback link", "http://127.0.0.1:64491/session-grant?cb_version=v2grant&state=abc123&grant=gr_abcdefgh123", "gr_abcdefgh123", "abc123"},
+		{"grant in the fragment", "mornye://session-grant?cb_version=v2grant&state=s1#grant=gr_abcdefgh123", "gr_abcdefgh123", "s1"},
+		{"query string only", "?state=s2&grant=gr_abcdefgh123", "gr_abcdefgh123", "s2"},
+		{"empty", "   ", "", ""},
+		{"prose", "I clicked the button", "", ""},
+		{"markup", "grant=<script>alert(1)</script>", "", ""},
+		{"too short", "gr_1", "", ""},
+	}
+	for _, c := range cases {
+		grant, state, ok := parseVerificationGrant(c.in)
+		if grant != c.grant || state != c.state || ok != (c.grant != "") {
+			t.Errorf("%s: got (%q, %q, %v), want (%q, %q, %v)", c.name, grant, state, ok, c.grant, c.state, c.grant != "")
+		}
+	}
+}
+
+// Found in the 2026-11-03 test run: the zarz page finished at "Copy this link
+// and paste it into Mornye" and never called Kazoo's localhost callback, so
+// the verification waited out its five minutes. Pasting the link into Kazoo
+// must finish it.
+func TestPastedGrantFinishesAWaitingVerification(t *testing.T) {
+	resetVerificationState(t)
+	f := newFakeZarz(t)
+	browser, _ := useFakeZarz(t, f)
+	browser.ignore = true // the page never returns to Kazoo
+	verified := make(chan struct{}, 1)
+	SetCommunityVerificationHandlers(browser.open, func() { verified <- struct{}{} })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := zarzSession.ensure()
+		done <- err
+	}()
+	waitUntil(t, "the challenge to open", func() bool { return browser.count() == 1 })
+
+	browser.mu.Lock()
+	page, _ := url.Parse(browser.opened[0])
+	browser.mu.Unlock()
+	callback := page.Query().Get("cb")
+
+	// A link from another (older) verification is refused, and the
+	// verification keeps waiting.
+	stale, _ := url.Parse(callback)
+	q := stale.Query()
+	q.Set("state", "someone-elses-state")
+	q.Set("grant", "grant-stale-link")
+	stale.RawQuery = q.Encode()
+	if err := SubmitVerificationGrant(stale.String()); err == nil || !strings.Contains(err.Error(), "earlier verification") {
+		t.Fatalf("stale link: err = %v", err)
+	}
+
+	// The page's own link (the callback with the grant added) finishes it.
+	if err := SubmitVerificationGrant(callback + "&grant=grant-pasted"); err != nil {
+		t.Fatalf("pasted link refused: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("verification failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the verification did not finish after the paste")
+	}
+	select {
+	case <-verified:
+	default:
+		t.Fatal("the app was not told the verification finished")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.exchangeBodies) != 1 || f.exchangeBodies[0]["grant"] != "grant-pasted" {
+		t.Fatalf("exchanges = %v, want the pasted grant once", f.exchangeBodies)
+	}
+	if !zarzSession.hasUsableSession() {
+		t.Fatal("no usable session after the paste")
+	}
+}
+
+// A grant pasted after the verification stopped waiting is still exchanged.
+func TestPastedGrantAfterTheWaitEnded(t *testing.T) {
+	resetVerificationState(t)
+	f := newFakeZarz(t)
+	useFakeZarz(t, f)
+
+	if err := SubmitVerificationGrant("grant=grant-no-verification"); err == nil || !strings.Contains(err.Error(), "no verification is waiting") {
+		t.Fatalf("with nothing opened: err = %v", err)
+	}
+
+	verifyMu.Lock()
+	verifyLast, verifyLastAt = zarzSession, time.Now().Add(-pastedGrantWindow-time.Minute)
+	verifyMu.Unlock()
+	if err := SubmitVerificationGrant("grant=grant-too-old"); err == nil {
+		t.Fatal("a paste long after the verification was accepted")
+	}
+
+	verifyMu.Lock()
+	verifyLastAt = time.Now()
+	verifyMu.Unlock()
+	zarzSession.mu.Lock()
+	zarzSession.verifyFailedAt = time.Now()
+	zarzSession.mu.Unlock()
+	if err := SubmitVerificationGrant("grant=grant-late-paste"); err != nil {
+		t.Fatalf("late paste: %v", err)
+	}
+	if !zarzSession.hasUsableSession() {
+		t.Fatal("no usable session after the late paste")
+	}
+	zarzSession.mu.Lock()
+	cooling := !zarzSession.verifyFailedAt.IsZero()
+	zarzSession.mu.Unlock()
+	if cooling {
+		t.Fatal("a pasted grant must end the cooldown")
+	}
+	if len(f.exchangeBodies) != 1 || f.exchangeBodies[0]["grant"] != "grant-late-paste" {
+		t.Fatalf("exchanges = %v", f.exchangeBodies)
+	}
+}
+
+// A verification that was not completed must not reopen for every queued
+// track (one browser tab each); the queue falls back to other sources until
+// the cooldown ends.
+func TestUnfinishedVerificationIsNotReopenedPerTrack(t *testing.T) {
+	resetVerificationState(t)
+	f := newFakeZarz(t)
+	f.bootstrapStatus = http.StatusInternalServerError
+	useFakeZarz(t, f)
+	var failures []string
+	SetCommunityVerificationFailedHandler(func(message string) { failures = append(failures, message) })
+
+	if _, err := zarzSession.ensure(); err == nil {
+		t.Fatal("expected the first verification to fail")
+	}
+	_, err := zarzSession.ensure()
+	if err == nil || !IsSignedSessionError(err) || !strings.Contains(err.Error(), "asking again") {
+		t.Fatalf("second track: err = %v, want the cooldown", err)
+	}
+	if len(f.bootstrapQueries) != 1 {
+		t.Fatalf("bootstraps = %d, want 1 during the cooldown", len(f.bootstrapQueries))
+	}
+	if len(failures) != 1 {
+		t.Fatalf("failure notices = %d, want 1", len(failures))
+	}
+
+	zarzSession.mu.Lock()
+	zarzSession.verifyFailedAt = time.Now().Add(-signedSessionVerifyCooldown - time.Second)
+	zarzSession.mu.Unlock()
+	f.mu.Lock()
+	f.bootstrapStatus, f.bootstrapSession = 0, true
+	f.mu.Unlock()
+	if _, err := zarzSession.ensure(); err != nil {
+		t.Fatalf("after the cooldown: %v", err)
+	}
+	if len(f.bootstrapQueries) != 2 {
+		t.Fatalf("bootstraps = %d, want a new verification after the cooldown", len(f.bootstrapQueries))
+	}
+}

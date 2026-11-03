@@ -714,6 +714,10 @@ export function StartServe(arg1) {
   return window['go']['main']['App']['StartServe'](arg1);
 }
 
+export function SubmitVerificationGrant(arg1) {
+  return window['go']['main']['App']['SubmitVerificationGrant'](arg1);
+}
+
 export function SyncSpotifyPlaylist(arg1) {
   return window['go']['main']['App']['SyncSpotifyPlaylist'](arg1);
 }

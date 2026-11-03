@@ -1,0 +1,92 @@
+import { useEffect, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { SubmitVerificationGrant } from "../../wailsjs/go/main/App";
+import { BrowserOpenURL, EventsOff, EventsOn } from "../../wailsjs/runtime/runtime";
+import { toastWithSound as toast } from "@/lib/toast-with-sound";
+
+// Community download verification. The backend opens the check in the
+// browser and waits for the page to hand its result back. Some pages stop at
+// "copy this link" instead (the zarz page does), so this prompt takes the
+// pasted link and finishes the verification from it.
+export function VerificationPrompt() {
+    const [target, setTarget] = useState<string | null>(null);
+    const [pasted, setPasted] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+
+    useEffect(() => {
+        EventsOn("community:verify", (url: string) => {
+            setTarget(url);
+            setPasted("");
+            setError("");
+            setBusy(false);
+        });
+        EventsOn("community:verified", () => {
+            setTarget(null);
+            toast.success("Verification complete - downloads unlocked");
+        });
+        EventsOn("community:verify-failed", (message: string) => {
+            setTarget(null);
+            toast.warning("Download verification not completed", { description: message, duration: 15000 });
+        });
+        return () => {
+            EventsOff("community:verify");
+            EventsOff("community:verified");
+            EventsOff("community:verify-failed");
+        };
+    }, []);
+
+    const submit = async () => {
+        if (!pasted.trim() || busy) return;
+        setBusy(true);
+        setError("");
+        try {
+            await SubmitVerificationGrant(pasted);
+            setTarget(null);
+        } catch (err) {
+            setError(String(err).replace(/^Error:\s*/, ""));
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    return (
+        <Dialog open={target !== null} onOpenChange={(open) => { if (!open) setTarget(null); }}>
+            <DialogContent className="sm:max-w-md">
+                <DialogHeader>
+                    <DialogTitle>One-time download verification</DialogTitle>
+                    <DialogDescription>
+                        Complete the quick check in your browser. If the page says to copy a link, click Copy link and paste it here.
+                    </DialogDescription>
+                </DialogHeader>
+                <form
+                    className="space-y-2"
+                    onSubmit={(e) => {
+                        e.preventDefault();
+                        void submit();
+                    }}
+                >
+                    <Input
+                        aria-label="Verification link"
+                        placeholder="grant=…"
+                        value={pasted}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(e) => setPasted(e.target.value)}
+                    />
+                    {error && <p className="text-sm text-destructive">{error}</p>}
+                </form>
+                <DialogFooter>
+                    <Button variant="outline" onClick={() => target && BrowserOpenURL(target)}>
+                        Open the check again
+                    </Button>
+                    <Button onClick={() => void submit()} disabled={!pasted.trim() || busy}>
+                        {busy ? "Verifying…" : "Finish verification"}
+                    </Button>
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+    );
+}

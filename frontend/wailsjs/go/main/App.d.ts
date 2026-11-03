@@ -359,6 +359,8 @@ export function SkipDownloadItem(arg1:string,arg2:string):Promise<void>;
 
 export function StartServe(arg1:string):Promise<void>;
 
+export function SubmitVerificationGrant(arg1:string):Promise<void>;
+
 export function SyncSpotifyPlaylist(arg1:string):Promise<backend.SyncedPlaylist>;
 
 export function TrackIDsForAlbums(arg1:Array<string>):Promise<Array<number>>;
