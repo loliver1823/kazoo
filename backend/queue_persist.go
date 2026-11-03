@@ -31,7 +31,8 @@ import (
 //     mutations also return it directly. A failed write is retried.
 
 var (
-	// queueRetryDelay spaces re-attempts after a failed write.
+	// queueRetryDelay spaces re-attempts after a failed write. Guarded by
+	// queueStatusMu: the persister goroutine reads it while tests change it.
 	queueRetryDelay = 5 * time.Second
 
 	// queueVersion counts persisted-state mutations. Guarded by
@@ -102,8 +103,9 @@ func scheduleQueueRetry() {
 		return
 	}
 	queueRetryArmed = true
+	delay := queueRetryDelay
 	queueStatusMu.Unlock()
-	time.AfterFunc(queueRetryDelay, func() {
+	time.AfterFunc(delay, func() {
 		queueStatusMu.Lock()
 		queueRetryArmed = false
 		queueStatusMu.Unlock()

@@ -28,7 +28,10 @@ func isolateQueue(t *testing.T) string {
 	}
 	path := filepath.Join(dir, "queue.json")
 
-	origPath, origWrite, origDelay := queueFilePath, writeQueueFile, queueRetryDelay
+	queueStatusMu.Lock()
+	origDelay := queueRetryDelay
+	queueStatusMu.Unlock()
+	origPath, origWrite := queueFilePath, writeQueueFile
 	queueFilePath = func() (string, error) { return path, nil }
 	resetQueueState()
 	t.Cleanup(func() {
@@ -36,9 +39,18 @@ func isolateQueue(t *testing.T) string {
 		// outlive this test's directory or redirected home.
 		resetQueueState()
 		atomicWriteHooks.afterTempSynced = nil
-		queueFilePath, writeQueueFile, queueRetryDelay = origPath, origWrite, origDelay
+		queueFilePath, writeQueueFile = origPath, origWrite
+		setQueueRetryDelay(origDelay)
 	})
 	return path
+}
+
+// setQueueRetryDelay changes the retry spacing under the lock the persister
+// goroutine reads it under.
+func setQueueRetryDelay(d time.Duration) {
+	queueStatusMu.Lock()
+	queueRetryDelay = d
+	queueStatusMu.Unlock()
 }
 
 func resetQueueState() {
@@ -343,7 +355,7 @@ func TestQueueDiskFailureIsReportedNotHidden(t *testing.T) {
 // their failure must still surface, and be retried without another change.
 func TestQueueBackgroundFailureSurfacesAndRetries(t *testing.T) {
 	path := isolateQueue(t)
-	queueRetryDelay = 20 * time.Millisecond
+	setQueueRetryDelay(20 * time.Millisecond)
 
 	var mu sync.Mutex
 	failing := true

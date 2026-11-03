@@ -170,6 +170,10 @@ func hermeticServer(t *testing.T, downloadPath string) (tmpHome string, result *
 	t.Cleanup(backend.CloseLibraryDB)
 
 	app := &App{serveMode: true}
+	// Cleanups run last-registered first: background library jobs the API
+	// started finish before CloseLibraryDB (registered above) closes the
+	// database under them.
+	t.Cleanup(app.libraryWork.Wait)
 	result, ts = listenAndServe(t, app)
 	return tmpHome, result, ts
 }

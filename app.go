@@ -34,6 +34,20 @@ type App struct {
 	// replaces the network sources, stageHook observes post-transfer stages.
 	sourceDownloader sourceDownloadFunc
 	stageHook        func(itemID, stage string)
+
+	// libraryWork tracks the library jobs started in the background (scans,
+	// watcher refreshes, imports of fresh downloads), so a test can let them
+	// finish before it closes the library database under them.
+	libraryWork sync.WaitGroup
+}
+
+// libraryJob runs fn on its own goroutine, tracked by libraryWork.
+func (a *App) libraryJob(fn func()) {
+	a.libraryWork.Add(1)
+	go func() {
+		defer a.libraryWork.Done()
+		fn()
+	}()
 }
 
 // downloadStage reports that DownloadTrack reached a post-transfer stage
@@ -515,7 +529,7 @@ func (a *App) ApplyUpdate() (string, error) {
 // "library:scan-progress" events, and returns the result.
 func (a *App) ScanLibraryFolder(path string) (backend.ScanResult, error) {
 	res, err := backend.ScanLibraryFolder(path, false, a.scanProgress)
-	go backend.RefreshLibraryWatcher()
+	a.libraryJob(backend.RefreshLibraryWatcher)
 	return res, err
 }
 
@@ -528,7 +542,7 @@ func (a *App) EnsureLibraryFolder(path string) (bool, error) {
 		return false, err
 	}
 	if added {
-		go func() {
+		a.libraryJob(func() {
 			res, scanErr := backend.ScanLibraryFolder(path, false, a.scanProgress)
 			backend.RefreshLibraryWatcher()
 			if scanErr == nil && (res.Added > 0 || res.Updated > 0) {
@@ -536,7 +550,7 @@ func (a *App) EnsureLibraryFolder(path string) (bool, error) {
 					"added": res.Added, "updated": res.Updated, "removed": 0,
 				})
 			}
-		}()
+		})
 	}
 	return added, nil
 }
@@ -544,7 +558,7 @@ func (a *App) EnsureLibraryFolder(path string) (bool, error) {
 // RescanLibrary walks every library folder incrementally (mtime-skip).
 func (a *App) RescanLibrary() (backend.ScanResult, error) {
 	res, err := backend.RescanAllFolders(a.scanProgress)
-	go backend.RefreshLibraryWatcher()
+	a.libraryJob(backend.RefreshLibraryWatcher)
 	return res, err
 }
 
@@ -731,7 +745,7 @@ func (a *App) GetLibraryFolders() ([]backend.LibraryFolder, error) {
 
 func (a *App) RemoveLibraryFolder(path string) (int, error) {
 	n, err := backend.RemoveLibraryFolder(path)
-	go backend.RefreshLibraryWatcher()
+	a.libraryJob(backend.RefreshLibraryWatcher)
 	return n, err
 }
 
@@ -1680,7 +1694,8 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 	}
 
 	// Fresh downloads land in the library immediately — no manual rescan.
-	go backend.ImportDownloadedFile(req.OutputDir, filename)
+	importDir, importPath := req.OutputDir, filename
+	a.libraryJob(func() { backend.ImportDownloadedFile(importDir, importPath) })
 
 	return DownloadResponse{
 		Success:       true,
