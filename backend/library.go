@@ -86,6 +86,40 @@ type ScanResult struct {
 	Skipped int `json:"skipped"`
 	Removed int `json:"removed"`
 	Total   int `json:"total"`
+	// Errors describes folders and files the scan could not read (at most
+	// maxScanErrors entries); ErrorCount is the full number. A scan with
+	// errors indexed everything it could reach but is not a clean success.
+	Errors     []string `json:"errors,omitempty"`
+	ErrorCount int      `json:"errorCount,omitempty"`
+}
+
+const maxScanErrors = 20
+
+// walkLibraryDir is filepath.WalkDir; a variable so tests can inject the
+// directory-listing failures a real disk produces (permissions, an offline
+// share) on any platform.
+var walkLibraryDir = filepath.WalkDir
+
+func (r *ScanResult) noteError(format string, args ...any) {
+	r.ErrorCount++
+	if len(r.Errors) < maxScanErrors {
+		r.Errors = append(r.Errors, fmt.Sprintf(format, args...))
+	}
+}
+
+func (r *ScanResult) merge(o ScanResult) {
+	r.Added += o.Added
+	r.Updated += o.Updated
+	r.Skipped += o.Skipped
+	r.Removed += o.Removed
+	r.Total += o.Total
+	r.ErrorCount += o.ErrorCount
+	for _, e := range o.Errors {
+		if len(r.Errors) >= maxScanErrors {
+			break
+		}
+		r.Errors = append(r.Errors, e)
+	}
 }
 
 type Facet struct {
@@ -741,16 +775,45 @@ func albumKey(albumArtist, album string) string {
 
 // ScanLibraryFolder walks root, reads tags+properties for each audio file, and
 // upserts into the library. Unchanged files (same mtime) are skipped.
+//
+// The root must exist, be a folder and be listable, or the scan fails with
+// an error and nothing is recorded: a folder is registered only once a valid
+// scan state exists. Subfolders or files that can't be read don't abort the
+// scan; they are reported in ScanResult.Errors, and indexed tracks beneath
+// an unreadable subfolder are kept rather than pruned.
 func ScanLibraryFolder(root string, force bool, onProgress func(done, total int, current string)) (ScanResult, error) {
 	var res ScanResult
 	if libDB == nil {
 		return res, fmt.Errorf("library not initialized")
 	}
+	if strings.TrimSpace(root) == "" {
+		return res, fmt.Errorf("no library folder given")
+	}
 	root = filepath.Clean(root)
-	libDB.Exec("INSERT OR IGNORE INTO library_folders(path, added_at) VALUES(?, ?)", root, time.Now().Unix())
+	st, err := os.Stat(root)
+	if err != nil {
+		return res, fmt.Errorf("library folder unavailable: %w", err)
+	}
+	if !st.IsDir() {
+		return res, fmt.Errorf("library folder is not a folder: %s", root)
+	}
 	var files []string
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	var unreadable []string // subfolders whose contents are unknown
+	walkErr := walkLibraryDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == root {
+				return err // the root itself can't be listed: no valid scan
+			}
+			res.noteError("%s: %v", p, err)
+			if d == nil || d.IsDir() {
+				unreadable = append(unreadable, p)
+				if d != nil {
+					return fs.SkipDir
+				}
+			}
+			return nil
+		}
+		if d.IsDir() {
 			return nil
 		}
 		if audioExts[strings.ToLower(filepath.Ext(p))] {
@@ -758,7 +821,13 @@ func ScanLibraryFolder(root string, force bool, onProgress func(done, total int,
 		}
 		return nil
 	})
+	if walkErr != nil {
+		return ScanResult{}, fmt.Errorf("cannot read library folder %s: %w", root, walkErr)
+	}
 	res.Total = len(files)
+	if _, err := libDB.Exec("INSERT OR IGNORE INTO library_folders(path, added_at) VALUES(?, ?)", root, time.Now().Unix()); err != nil {
+		return res, fmt.Errorf("registering library folder: %w", err)
+	}
 
 	stmt, err := libDB.Prepare(trackUpsertSQL)
 	if err != nil {
@@ -768,7 +837,11 @@ func ScanLibraryFolder(root string, force bool, onProgress func(done, total int,
 
 	now := time.Now().Unix()
 	for i, p := range files {
-		switch upsertTrackFile(stmt, p, now, force) {
+		outcome, ferr := indexTrackFile(stmt, p, now, force)
+		if ferr != nil {
+			res.noteError("%s: %v", p, ferr)
+		}
+		switch outcome {
 		case fileSkipped:
 			res.Skipped++
 			if onProgress != nil && i%50 == 0 {
@@ -803,9 +876,15 @@ func ScanLibraryFolder(root string, force bool, onProgress func(done, total int,
 			return res, err
 		}
 		var gone []int64
+	cand:
 		for _, c := range cands {
 			if present[c.path] {
 				continue
+			}
+			for _, u := range unreadable {
+				if pathWithin(u, c.path) {
+					continue cand // its folder couldn't be listed: unknown, keep
+				}
 			}
 			// Double-check on disk: deleting a live row is far worse than
 			// keeping a stale one.
@@ -843,10 +922,21 @@ func parseTrackTotal(tags map[string][]string) int {
 
 // upsertTrackFile scans one audio file into the tracks table.
 func upsertTrackFile(stmt *sql.Stmt, p string, now int64, force bool) int {
+	outcome, _ := indexTrackFile(stmt, p, now, force)
+	return outcome
+}
+
+// indexTrackFile is upsertTrackFile reporting why a file couldn't be
+// indexed. A file that vanished since it was listed is fileError with a nil
+// error (nothing to report: it is simply gone).
+func indexTrackFile(stmt *sql.Stmt, p string, now int64, force bool) (int, error) {
 	np := norm.NFC.String(p)
 	st, err := os.Stat(p)
 	if err != nil {
-		return fileError
+		if os.IsNotExist(err) {
+			return fileError, nil
+		}
+		return fileError, err
 	}
 	mtime := st.ModTime().Unix()
 	var existing int64 = -1
@@ -855,7 +945,7 @@ func upsertTrackFile(stmt *sql.Stmt, p string, now int64, force bool) int {
 		"SELECT mtime, (SELECT COUNT(*) FROM track_artists WHERE track_id=tracks.id) FROM tracks WHERE path=?",
 		np).Scan(&existing, &artistCount)
 	if !force && existing == mtime && artistCount > 0 {
-		return fileSkipped
+		return fileSkipped, nil
 	}
 	// If the track has no embedded art but a folder cover exists, embed it so
 	// the art travels with the file. (Only writes when art is missing.)
@@ -885,19 +975,23 @@ func upsertTrackFile(stmt *sql.Stmt, p string, now int64, force bool) int {
 		codec, st.Size(), releaseBucket(tags),
 		strings.ToUpper(strings.TrimSpace(tagFirst(tags, taglib.ISRC))),
 		parseTrackTotal(tags), now, mtime); err != nil {
-		return fileError
+		return fileError, fmt.Errorf("saving to library: %w", err)
 	}
 	var tid int64
 	if libDB.QueryRow("SELECT id FROM tracks WHERE path=?", np).Scan(&tid) == nil {
-		libDB.Exec("DELETE FROM track_artists WHERE track_id=?", tid)
+		if _, err := libDB.Exec("DELETE FROM track_artists WHERE track_id=?", tid); err != nil {
+			return fileError, fmt.Errorf("saving artists: %w", err)
+		}
 		for _, a := range artists {
-			libDB.Exec("INSERT INTO track_artists(track_id,name,role) VALUES(?,?,?)", tid, a.Name, a.Role)
+			if _, err := libDB.Exec("INSERT INTO track_artists(track_id,name,role) VALUES(?,?,?)", tid, a.Name, a.Role); err != nil {
+				return fileError, fmt.Errorf("saving artists: %w", err)
+			}
 		}
 	}
 	if existing == -1 {
-		return fileAdded
+		return fileAdded, nil
 	}
-	return fileUpdated
+	return fileUpdated, nil
 }
 
 // ImportDownloadedFile makes a fresh download appear in the library right away:
@@ -1845,19 +1939,33 @@ func RescanAllFolders(onProgress func(done, total int, current string)) (ScanRes
 	if err != nil {
 		return agg, err
 	}
+	// One unavailable folder (an unplugged drive, an offline share) must
+	// neither stop the others nor pass as an empty success: it is reported
+	// in agg.Errors, and only when no folder could be scanned at all does
+	// the rescan fail outright.
+	failed := 0
+	var firstErr error
 	for _, f := range folders {
 		r, err := ScanLibraryFolder(f.Path, force, onProgress)
 		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+			agg.noteError("%s: %v", f.Path, err)
+			continue
+		}
+		agg.merge(r)
+	}
+	if len(folders) > 0 && failed == len(folders) {
+		return agg, fmt.Errorf("no library folder could be scanned: %w", firstErr)
+	}
+	// The forced re-parse only counts as done when it reached every folder;
+	// otherwise the next rescan forces it again.
+	if force && failed == 0 {
+		if _, err := libDB.Exec(fmt.Sprintf("PRAGMA user_version = %d", roleSchemaVersion)); err != nil {
 			return agg, err
 		}
-		agg.Added += r.Added
-		agg.Updated += r.Updated
-		agg.Skipped += r.Skipped
-		agg.Removed += r.Removed
-		agg.Total += r.Total
-	}
-	if force {
-		libDB.Exec(fmt.Sprintf("PRAGMA user_version = %d", roleSchemaVersion))
 	}
 	return agg, nil
 }

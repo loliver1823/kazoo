@@ -1386,6 +1386,8 @@ export namespace backend {
 	    skipped: number;
 	    removed: number;
 	    total: number;
+	    errors?: string[];
+	    errorCount?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new ScanResult(source);
@@ -1398,6 +1400,8 @@ export namespace backend {
 	        this.skipped = source["skipped"];
 	        this.removed = source["removed"];
 	        this.total = source["total"];
+	        this.errors = source["errors"];
+	        this.errorCount = source["errorCount"];
 	    }
 	}
 	export class SearchResult {

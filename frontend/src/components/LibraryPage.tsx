@@ -101,6 +101,14 @@ function fmtQuality(t: Track): string {
     if (t.bitrate) p.push(`${t.bitrate} kbps`);
     return p.join(" · ") || "—";
 }
+// A scan that couldn't read some folders or files still indexed what it
+// could reach, but it is not a clean success: say what was skipped.
+function scanProblems(res: { errors?: string[]; errorCount?: number }): string {
+    if (!res.errorCount) return "";
+    const first = res.errors?.[0];
+    return ` — ${plural(res.errorCount, "item")} could not be read${first ? ` (${first})` : ""}`;
+}
+
 function labelFor(r: Route): string {
     switch (r.kind) {
         case "albums": return "Albums";
@@ -719,7 +727,9 @@ export function LibraryPage() {
         setScanning(true); setProgress({ done: 0, total: 0 });
         try {
             const res = await ScanLibraryFolder(folder);
-            toast.success(`Scanned: ${res.added} added, ${res.updated} updated, ${res.skipped} unchanged`);
+            const summary = `${res.added} added, ${res.updated} updated, ${res.skipped} unchanged`;
+            if (res.errorCount) toast.warning(`Scanned with problems: ${summary}${scanProblems(res)}`);
+            else toast.success(`Scanned: ${summary}`);
             // Downloads always live in the library: the first folder is the destination.
             if (wasFirst) {
                 await saveSettings({ ...getSettings(), downloadPath: folder });
@@ -748,7 +758,9 @@ export function LibraryPage() {
         try {
             const res = await RescanLibrary();
             bustArt();
-            toast.success(`Rescanned: ${res.updated} updated, ${res.added} added`);
+            const summary = `${res.updated} updated, ${res.added} added`;
+            if (res.errorCount) toast.warning(`Rescanned with problems: ${summary}${scanProblems(res)}`);
+            else toast.success(`Rescanned: ${summary}`);
             await Promise.all([loadFolders(), load(), loadStats()]);
             void enrichLibrary();
         } catch (e) { toast.error(`Rescan failed: ${e}`); }
