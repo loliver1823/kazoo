@@ -1226,15 +1226,12 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 		req.AudioFormat = "24"
 	}
 
+	// OutputDir is final: folder precedence (playlist folder, template) is
+	// decided once, by the caller (resolveItemOutputDir for the queue).
+	// PlaylistName/PlaylistOwner only fill the {playlist}/{creator} tokens.
 	if req.OutputDir == "" {
 		req.OutputDir = "."
 	} else {
-
-		if req.PlaylistName != "" {
-			sanitizedPlaylist := backend.SanitizeFilename(req.PlaylistName)
-			req.OutputDir = filepath.Join(req.OutputDir, sanitizedPlaylist)
-		}
-
 		req.OutputDir = backend.SanitizeFolderPath(req.OutputDir)
 	}
 
@@ -3009,6 +3006,10 @@ type CheckFileExistenceRequest struct {
 	IncludeTrackNumber  bool   `json:"include_track_number,omitempty"`
 	AudioFormat         string `json:"audio_format,omitempty"`
 	RelativePath        string `json:"relative_path,omitempty"`
+	// Playlist context for the {playlist}/{creator} filename tokens, so the
+	// check looks for the same name the download would write.
+	PlaylistName  string `json:"playlist_name,omitempty"`
+	PlaylistOwner string `json:"playlist_owner,omitempty"`
 }
 
 type CheckFileExistenceResult struct {
@@ -3135,7 +3136,7 @@ func (a *App) CheckFilesExistence(outputDir string, rootDir string, tracks []Che
 					artistsForTokens = t.ArtistName
 				}
 				filenameFormat = backend.ApplyExtraFilenameTokens(filenameFormat, artistsForTokens, t.TotalTracks, t.TotalDiscs)
-				filenameFormat = backend.ApplyFilenameContextTokens(filenameFormat, t.Category, "", "", t.UPC)
+				filenameFormat = backend.ApplyFilenameContextTokens(filenameFormat, t.Category, t.PlaylistName, t.PlaylistOwner, t.UPC)
 			}
 			isrc := strings.TrimSpace(t.ISRC)
 			shouldResolveISRC := existingFileCheckMode == "isrc" || strings.Contains(filenameFormat, "{isrc}")
@@ -3163,8 +3164,8 @@ func (a *App) CheckFilesExistence(outputDir string, rootDir string, tracks []Che
 				t.AlbumArtist,
 				t.ReleaseDate,
 				filenameFormat,
-				"",
-				"",
+				t.PlaylistName,
+				t.PlaylistOwner,
 				t.IncludeTrackNumber,
 				trackNumber,
 				t.DiscNumber,

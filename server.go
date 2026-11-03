@@ -450,13 +450,9 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := validatePath(a0.OutputDir); err != nil {
 				return nil, err
 			}
-			// Validate the FINAL effective path after playlist-folder addition
-			// and sanitization — the same transforms DownloadTrack applies.
-			effectiveDir := a0.OutputDir
-			if a0.PlaylistName != "" {
-				effectiveDir = filepath.Join(effectiveDir, backend.SanitizeFilename(a0.PlaylistName))
-			}
-			effectiveDir = backend.SanitizeFolderPath(effectiveDir)
+			// Validate the FINAL effective path after sanitization — the same
+			// transform DownloadTrack applies (it adds no folders itself).
+			effectiveDir := backend.SanitizeFolderPath(a0.OutputDir)
 			if err := validatePath(effectiveDir); err != nil {
 				return nil, err
 			}

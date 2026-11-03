@@ -33,8 +33,12 @@ type runnerSettings struct {
 	embedMaxQualityCover  bool
 	saveCover             bool
 	autoDownloadLyrics    bool
-	customTidalAPI        string
-	customQobuzAPI        string
+	// Playlist downloads: own folder at the root, and whether its name
+	// carries the owner ("Road Trip, alice").
+	createPlaylistFolder    bool
+	playlistOwnerFolderName bool
+	customTidalAPI          string
+	customQobuzAPI          string
 }
 
 func settingsString(m map[string]interface{}, key, def string) string {
@@ -93,6 +97,9 @@ func (a *App) loadRunnerSettings() runnerSettings {
 		embedMaxQualityCover:  settingsBool(m, "embedMaxQualityCover", false),
 		saveCover:             settingsBool(m, "saveCover", false),
 		autoDownloadLyrics:    settingsBool(m, "autoDownloadLyrics", true),
+		// Defaults match the frontend's (lib/settings.ts).
+		createPlaylistFolder:    settingsBool(m, "createPlaylistFolder", true),
+		playlistOwnerFolderName: settingsBool(m, "playlistOwnerFolderName", false),
 	}
 	if v := settingsString(m, "customTidalApi", ""); strings.HasPrefix(strings.TrimSpace(v), "https://") {
 		rs.customTidalAPI = strings.TrimRight(strings.TrimSpace(v), "/")
@@ -306,7 +313,48 @@ func (a *App) backfillItemMetadata(parent context.Context, item *backend.Downloa
 	}
 }
 
+// playlistFolderName is the name a playlist's downloads file under and the
+// value of the {playlist} token: the playlist name, plus ", <owner>" when
+// the owner setting is on and the owner differs from the name. Mirrors
+// buildPlaylistFolderName in frontend/src/lib/playlist.ts.
+func playlistFolderName(name, owner string, includeOwner bool) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	owner = strings.TrimSpace(owner)
+	if !includeOwner || owner == "" || strings.EqualFold(owner, name) {
+		return name
+	}
+	return name + ", " + owner
+}
+
+// folderTemplateOrganizes reports whether the folder template already files
+// downloads into folders of their own.
+func folderTemplateOrganizes(tpl string) bool {
+	for _, tok := range []string{"{album}", "{album_artist}", "{artist}", "{playlist}"} {
+		if strings.Contains(tpl, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// playlistGetsOwnFolder is the folder-precedence rule for playlist
+// downloads, shared with the cover and lyrics downloads
+// (playlistGetsOwnFolder in frontend/src/lib/playlist.ts; one table of
+// cases pins both): "<root>/<playlist>" when "Create playlist folder" is on
+// and the folder template does not organize the files itself.
+func playlistGetsOwnFolder(createPlaylistFolder bool, folderTemplate, playlistFolder string) bool {
+	return createPlaylistFolder && playlistFolder != "" && !folderTemplateOrganizes(folderTemplate)
+}
+
 // resolveItemOutputDir computes the destination folder from settings + item.
+//
+// Folder precedence, the single definition for queued audio:
+//  1. the download root;
+//  2. the playlist's own folder, when playlistGetsOwnFolder says so;
+//  3. the folder template, with {playlist} = the playlist folder name.
 func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, displayArtist, displayAlbumArtist string) (outputDir string, trackForTemplate int) {
 	outputDir = rs.downloadPath
 	// Everything files into its template folder — nothing lands loose at the
@@ -315,6 +363,10 @@ func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, display
 	trackForTemplate = item.Position
 	if hasSubfolder && item.TrackNo > 0 {
 		trackForTemplate = item.TrackNo
+	}
+	playlist := playlistFolderName(item.PlaylistName, item.PlaylistOwner, rs.playlistOwnerFolderName)
+	if playlistGetsOwnFolder(rs.createPlaylistFolder, rs.folderTemplate, playlist) {
+		outputDir = filepath.Join(outputDir, backend.SanitizeFilename(strings.ReplaceAll(playlist, "/", " ")))
 	}
 	if !hasSubfolder {
 		return outputDir, trackForTemplate
@@ -339,7 +391,7 @@ func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, display
 		"total_discs":  fmt.Sprintf("%d", item.TotalDiscs),
 		"year":         year,
 		"date":         item.ReleaseDate,
-		"playlist":     "",
+		"playlist":     playlist,
 	}
 	for _, seg := range renderFolderTemplate(rs.folderTemplate, values) {
 		outputDir = filepath.Join(outputDir, seg)
@@ -469,6 +521,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	}
 
 	outputDir, trackForTemplate := resolveItemOutputDir(rs, &item, displayArtist, displayAlbumArtist)
+	playlistName := playlistFolderName(item.PlaylistName, item.PlaylistOwner, rs.playlistOwnerFolderName)
 	// Everything files into its template folder — nothing lands loose at the
 	// download root just because it was queued as a single.
 	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != ""
@@ -499,6 +552,8 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 			FilenameFormat:      filenameFormat,
 			IncludeTrackNumber:  rs.trackNumber,
 			AudioFormat:         "flac",
+			PlaylistName:        playlistName,
+			PlaylistOwner:       item.PlaylistOwner,
 		}})
 		phase("exists-check")
 		if len(checks) > 0 && checks[0].Exists {
@@ -540,6 +595,10 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		SaveCover:            rs.saveCover,
 		TidalAPIURL:          rs.customTidalAPI,
 		QobuzAPIURL:          rs.customQobuzAPI,
+		// Filename tokens only ({playlist}, {creator}): the folder is
+		// already decided by resolveItemOutputDir.
+		PlaylistName:  playlistName,
+		PlaylistOwner: item.PlaylistOwner,
 	}
 	if item.TrackName != "" && displayArtist != "" {
 		baseReq.Query = item.TrackName + " " + displayArtist

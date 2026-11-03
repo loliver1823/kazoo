@@ -59,6 +59,11 @@ type DownloadItem struct {
 	// filing no longer depends on it (a set folder template always applies);
 	// it still selects the album filename template for batch tracks.
 	ApplyFolder bool `json:"apply_folder,omitempty"`
+	// Playlist context: set when the track was queued from a playlist. It is
+	// persisted with the item so a restarted queue files the audio exactly
+	// like the playlist's covers, lyrics and M3U (see resolveItemOutputDir).
+	PlaylistName  string `json:"playlist_name,omitempty"`
+	PlaylistOwner string `json:"playlist_owner,omitempty"`
 }
 
 var (
