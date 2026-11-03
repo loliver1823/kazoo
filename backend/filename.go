@@ -253,34 +253,45 @@ func GetSeparator() string {
 	return "; "
 }
 
+// SanitizeFolderPath makes every folder name in a path safe to create while
+// leaving the path's anchor alone. The volume (C:, \\server\share,
+// \\?\C:, \\?\UNC\server\share, \\.\device) and a leading separator are
+// kept verbatim; only the relative components after them are sanitized.
+// Empty and "." components (doubled or trailing separators) carry no name
+// and are dropped rather than turned into "Unknown" folders; ".." is still
+// sanitized like any other name, so it can never climb out of the anchor.
 func SanitizeFolderPath(folderPath string) string {
-
-	normalizedPath := strings.ReplaceAll(folderPath, "/", string(filepath.Separator))
-
 	sep := string(filepath.Separator)
-
-	parts := strings.Split(normalizedPath, sep)
-	sanitizedParts := make([]string, 0, len(parts))
-
-	for i, part := range parts {
-
-		if i == 0 && len(part) == 2 && part[1] == ':' {
-			sanitizedParts = append(sanitizedParts, part)
-			continue
-		}
-
-		if i == 0 && part == "" {
-			sanitizedParts = append(sanitizedParts, part)
-			continue
-		}
-
-		sanitized := sanitizeFolderName(part)
-		if sanitized != "" {
-			sanitizedParts = append(sanitizedParts, sanitized)
-		}
+	normalizedPath := folderPath
+	if filepath.Separator != '/' {
+		normalizedPath = strings.ReplaceAll(folderPath, "/", sep)
 	}
 
-	return strings.Join(sanitizedParts, sep)
+	volume := filepath.VolumeName(normalizedPath)
+	rest := normalizedPath[len(volume):]
+
+	var b strings.Builder
+	b.WriteString(volume)
+	if strings.HasPrefix(rest, sep) {
+		b.WriteString(sep) // absolute: C:\..., \\server\share\..., /...
+	}
+
+	first := true
+	for _, part := range strings.Split(rest, sep) {
+		if part == "" || part == "." {
+			continue
+		}
+		if !first {
+			b.WriteString(sep)
+		}
+		b.WriteString(sanitizeFolderName(part))
+		first = false
+	}
+
+	if b.Len() == 0 && folderPath != "" {
+		return "." // only "." / separators: the current directory, as Clean says
+	}
+	return b.String()
 }
 
 func sanitizeFolderName(name string) string { return SanitizeFilename(name) }
