@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { SubmitVerificationGrant } from "../../wailsjs/go/main/App";
+import { GetPendingVerification, SubmitVerificationGrant } from "../../wailsjs/go/main/App";
 import { BrowserOpenURL, EventsOff, EventsOn } from "../../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 
@@ -15,12 +15,17 @@ export function VerificationPrompt() {
     const [pasted, setPasted] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    // Set when Kazoo stopped waiting: a link pasted soon after still works.
+    const [notice, setNotice] = useState("");
+    const open = useRef(false);
+    useEffect(() => { open.current = target !== null; }, [target]);
 
     useEffect(() => {
         EventsOn("community:verify", (url: string) => {
             setTarget(url);
             setPasted("");
             setError("");
+            setNotice("");
             setBusy(false);
         });
         EventsOn("community:verified", () => {
@@ -28,9 +33,17 @@ export function VerificationPrompt() {
             toast.success("Verification complete - downloads unlocked");
         });
         EventsOn("community:verify-failed", (message: string) => {
-            setTarget(null);
+            if (open.current) {
+                setNotice(`${message} If you finish the check now, paste its link here.`);
+                return;
+            }
             toast.warning("Download verification not completed", { description: message, duration: 15000 });
         });
+        // A verification that opened before this page connected (serve mode
+        // starts the queue on launch) sent its event to no one.
+        GetPendingVerification()
+            .then((url) => { if (url) setTarget((current) => current ?? url); })
+            .catch(() => {});
         return () => {
             EventsOff("community:verify");
             EventsOff("community:verified");
@@ -76,6 +89,7 @@ export function VerificationPrompt() {
                         spellCheck={false}
                         onChange={(e) => setPasted(e.target.value)}
                     />
+                    {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
                     {error && <p className="text-sm text-destructive">{error}</p>}
                 </form>
                 <DialogFooter>

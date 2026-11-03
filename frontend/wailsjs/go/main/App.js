@@ -354,6 +354,10 @@ export function GetLibraryTracksByIDs(arg1) {
   return window['go']['main']['App']['GetLibraryTracksByIDs'](arg1);
 }
 
+export function GetPendingVerification() {
+  return window['go']['main']['App']['GetPendingVerification']();
+}
+
 export function GetPlaylistTracks(arg1) {
   return window['go']['main']['App']['GetPlaylistTracks'](arg1);
 }

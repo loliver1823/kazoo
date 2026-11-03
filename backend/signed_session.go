@@ -410,7 +410,7 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 	}
 	// The grant comes back to the callback, or is pasted into Kazoo when the
 	// page stops at "copy this link" (SubmitVerificationGrant).
-	pending := beginPendingVerification(s, callbackState)
+	pending := beginPendingVerification(s, callbackState, challengeURL.String())
 	outcome := fmt.Errorf("verification did not finish")
 	defer func() { pending.finish(outcome) }()
 

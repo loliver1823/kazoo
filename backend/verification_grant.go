@@ -31,6 +31,7 @@ const pastedGrantResultTimeout = 45 * time.Second
 type pendingVerification struct {
 	session *signedSession
 	state   string
+	url     string
 	grants  chan string
 
 	done    chan struct{}
@@ -46,8 +47,8 @@ var (
 	verifyLastAt time.Time
 )
 
-func beginPendingVerification(s *signedSession, state string) *pendingVerification {
-	p := &pendingVerification{session: s, state: state, grants: make(chan string, 1), done: make(chan struct{})}
+func beginPendingVerification(s *signedSession, state, challengeURL string) *pendingVerification {
+	p := &pendingVerification{session: s, state: state, url: challengeURL, grants: make(chan string, 1), done: make(chan struct{})}
 	verifyMu.Lock()
 	verifyPending = p
 	verifyLast, verifyLastAt = s, time.Now()
@@ -64,6 +65,19 @@ func (p *pendingVerification) finish(outcome error) {
 	verifyMu.Unlock()
 	p.outcome = outcome
 	close(p.done)
+}
+
+// PendingVerificationURL is the check a verification is waiting on, or "".
+// A frontend that connects after the check opened (serve mode starts the
+// queue before any browser tab is attached) asks for it on load, since it
+// missed the community:verify event.
+func PendingVerificationURL() string {
+	verifyMu.Lock()
+	defer verifyMu.Unlock()
+	if verifyPending == nil {
+		return ""
+	}
+	return verifyPending.url
 }
 
 var grantTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{8,512}$`)

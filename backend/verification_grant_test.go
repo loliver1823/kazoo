@@ -73,8 +73,13 @@ func TestPastedGrantFinishesAWaitingVerification(t *testing.T) {
 	waitUntil(t, "the challenge to open", func() bool { return browser.count() == 1 })
 
 	browser.mu.Lock()
-	page, _ := url.Parse(browser.opened[0])
+	opened := browser.opened[0]
 	browser.mu.Unlock()
+	// A frontend that connects now (it missed community:verify) can find it.
+	if got := PendingVerificationURL(); got != opened {
+		t.Fatalf("PendingVerificationURL() = %q, want the opened check %q", got, opened)
+	}
+	page, _ := url.Parse(opened)
 	callback := page.Query().Get("cb")
 
 	// A link from another (older) verification is refused, and the
@@ -104,6 +109,9 @@ func TestPastedGrantFinishesAWaitingVerification(t *testing.T) {
 	case <-verified:
 	default:
 		t.Fatal("the app was not told the verification finished")
+	}
+	if got := PendingVerificationURL(); got != "" {
+		t.Fatalf("PendingVerificationURL() = %q after the verification finished", got)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
