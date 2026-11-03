@@ -79,7 +79,11 @@ func loadCommunitySession() (*communitySessionRecord, error) {
 		_ = json.Unmarshal(data, record)
 	}
 	if strings.TrimSpace(record.InstallID) == "" {
-		record.InstallID = communityRandomHex(16)
+		installID, err := communityRandomHex(16)
+		if err != nil {
+			return nil, err
+		}
+		record.InstallID = installID
 		if err := saveCommunitySession(record); err != nil {
 			return nil, err
 		}
@@ -159,12 +163,15 @@ func clearCommunitySessionCredentials() {
 }
 
 func runCommunityVerification(record *communitySessionRecord) (string, error) {
+	callbackState, err := communityRandomHex(16)
+	if err != nil {
+		return "", err
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", fmt.Errorf("failed to start verification callback: %w", err)
 	}
 	defer listener.Close()
-	callbackState := communityRandomHex(16)
 	callbackURL := fmt.Sprintf("http://127.0.0.1:%d/session-grant?state=%s", listener.Addr().(*net.TCPAddr).Port, callbackState)
 	grantCh := make(chan string, 1)
 	server := &http.Server{ReadHeaderTimeout: 5 * time.Second}
@@ -280,9 +287,12 @@ func exchangeCommunityGrant(record *communitySessionRecord, grant string) (*comm
 }
 
 func signCommunityRequest(req *http.Request, record *communitySessionRecord) error {
+	nonce, err := communityRandomHex(12)
+	if err != nil {
+		return err
+	}
 	body := []byte{}
 	if req.Body != nil {
-		var err error
 		body, err = io.ReadAll(req.Body)
 		if err != nil {
 			return err
@@ -293,7 +303,6 @@ func signCommunityRequest(req *http.Request, record *communitySessionRecord) err
 	bodySum := sha256.Sum256(body)
 	bodyHash := hex.EncodeToString(bodySum[:])
 	timestamp := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	nonce := communityRandomHex(12)
 	parsedTimestamp, _ := time.Parse("2006-01-02T15:04:05.000Z", timestamp)
 	window := parsedTimestamp.Unix() / 300
 	rollingInput := fmt.Sprintf("%d:%s", window, record.SessionID)
@@ -321,12 +330,20 @@ func communityAppVersion() string {
 	return version
 }
 
-func communityRandomHex(size int) string {
+// communityRandReader is the entropy source for the install ID, the
+// verification callback state and request nonces. Tests replace it to
+// simulate an unavailable random source.
+var communityRandReader io.Reader = rand.Reader
+
+// communityRandomHex returns size cryptographically random bytes,
+// hex-encoded. AUD-029: it fails closed — there is no predictable
+// (timestamp) fallback when the random source fails.
+func communityRandomHex(size int) (string, error) {
 	b := make([]byte, size)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
+	if _, err := io.ReadFull(communityRandReader, b); err != nil {
+		return "", fmt.Errorf("secure random source unavailable: %w", err)
 	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(b), nil
 }
 
 func communityHMAC(key, message []byte) []byte {
