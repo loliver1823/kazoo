@@ -443,7 +443,7 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 	defer func() { pending.finish(outcome) }()
 
 	Dbgf("%s verification required — opening %s\n", s.cfg.name, challengeURL.Host)
-	openBrowser(challengeURL.String())
+	openVerificationBrowser(challengeURL.String(), pending, openBrowser)
 	if s.cfg.grantFromPage {
 		stopPolling := s.pollChallengePage(challengeURL.String(), pending.grants)
 		defer stopPolling()

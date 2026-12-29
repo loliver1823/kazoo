@@ -16,6 +16,7 @@ import (
 type QobuzDownloader struct {
 	client      *http.Client
 	customURL   string
+	noBrowser   bool
 	SourceURL   string
 	SourceLabel string
 	// ExpectedDurationSec is the requested track's length (Spotify, whole
@@ -78,6 +79,7 @@ func NewQobuzDownloader() *QobuzDownloader {
 		client: &http.Client{
 			Timeout: 60 * time.Second,
 		},
+		noBrowser: true,
 	}
 }
 
@@ -410,10 +412,30 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 	}
 
 	downloadFunc := func(qual string) (string, error) {
-		url, err := q.getQobuzZarzDownloadURL(trackID, qual)
+		if q.noBrowser {
+			streamURL, err := q.getQobuzArcodDownloadURL(trackID, qual)
+			if err == nil {
+				// The resolver can succeed while its shared upstream account
+				// pool returns 502. Probe the first audio bytes so Kazoo falls
+				// back immediately instead of accepting a tiny error body.
+				if probeErr := q.probeQobuzFLACStream(streamURL); probeErr == nil {
+					Dbgln("Success (Arcod, no browser check)")
+					return streamURL, nil
+				} else {
+					err = probeErr
+				}
+			}
+			if !IsDownloadCancelledError(err) {
+				Dbgf("Arcod browserless stream failed: %v; trying zarz\n", err)
+			} else {
+				return "", err
+			}
+		}
+
+		streamURL, err := q.getQobuzZarzDownloadURL(trackID, qual)
 		if err == nil {
-			Dbgf("Success (zarz qbz)\n")
-			return url, nil
+			Dbgln("Success (zarz qbz fallback)")
+			return streamURL, nil
 		}
 		if !IsDownloadCancelledError(err) {
 			Dbgf("zarz qbz failed: %v\n", err)
@@ -467,6 +489,36 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 	}
 
 	return "", fmt.Errorf("all APIs and fallbacks failed. Last error: %v", err)
+}
+
+// probeQobuzFLACStream distinguishes a usable audio ticket from an HTML
+// error or an exhausted upstream account pool without downloading it twice.
+// A full-file server may ignore Range; closing after the header is enough.
+func (q *QobuzDownloader) probeQobuzFLACStream(streamURL string) error {
+	req, err := newDownloadRequest(streamURL)
+	if err != nil {
+		return fmt.Errorf("failed to create FLAC stream probe: %w", err)
+	}
+	req.Header.Set("Range", "bytes=0-3")
+	req.Header.Set("Accept", "audio/flac,audio/*;q=0.9,*/*;q=0.1")
+
+	resp, err := q.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("FLAC stream probe failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("FLAC stream returned status %d", resp.StatusCode)
+	}
+
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(resp.Body, header); err != nil {
+		return fmt.Errorf("failed to read FLAC stream header: %w", err)
+	}
+	if string(header) != "fLaC" {
+		return fmt.Errorf("stream did not start with a FLAC header")
+	}
+	return nil
 }
 
 func (q *QobuzDownloader) DownloadFile(url, filepath string) error {

@@ -73,7 +73,7 @@ export function VerificationPrompt() {
                 <DialogHeader>
                     <DialogTitle>One-time download verification</DialogTitle>
                     <DialogDescription>
-                        Complete the quick check in your browser; downloads continue by themselves once it passes. If Kazoo doesn't pick it up and the page offers a link to copy, paste it here.
+                        Kazoo is completing the quick check in a hidden browser. Downloads continue by themselves once it passes; a browser window opens only if the check needs your help. If it offers a link to copy, you can also paste it here.
                     </DialogDescription>
                 </DialogHeader>
                 <form

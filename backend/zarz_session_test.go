@@ -130,7 +130,7 @@ func (f *fakeZarz) verify(w http.ResponseWriter, r *http.Request, body []byte) s
 	if err != nil || time.Since(ts).Abs() > time.Minute {
 		return fail("timestamp")
 	}
-	if h.Get("X-Zarz-Platform") != "desktop" {
+	if h.Get("X-Zarz-Platform") != "extension" {
 		return fail("platform")
 	}
 	mac := func(key []byte, msg string) []byte {
@@ -140,7 +140,7 @@ func (f *fakeZarz) verify(w http.ResponseWriter, r *http.Request, body []byte) s
 	}
 	rolling := base64.RawURLEncoding.EncodeToString(mac([]byte(secret), fmt.Sprintf("%d:%s", ts.Unix()/300, sessionID)))
 	input := strings.Join([]string{"ZARZ-HMAC-V1", r.Method, r.URL.EscapedPath(), "", h.Get("X-Zarz-Body-SHA256"),
-		h.Get("X-Zarz-Timestamp"), h.Get("X-Zarz-Nonce"), sessionID, h.Get("X-Zarz-App-Version"), "desktop"}, "\n")
+		h.Get("X-Zarz-Timestamp"), h.Get("X-Zarz-Nonce"), sessionID, h.Get("X-Zarz-App-Version"), "extension"}, "\n")
 	if h.Get("X-Zarz-Signature") != base64.RawURLEncoding.EncodeToString(mac([]byte(rolling), input)) {
 		return fail("signature")
 	}
@@ -202,12 +202,12 @@ func (f *fakeZarz) handleDownload(w http.ResponseWriter, r *http.Request) {
 func useFakeZarz(t *testing.T, f *fakeZarz) (*fakeBrowser, string) {
 	t.Helper()
 	dir := t.TempDir()
-	oldSession, oldBase, oldVersion := zarzSession, zarzBaseURL, AppVersion
+	oldSession, oldBase, oldArcodBase, oldVersion := zarzSession, zarzBaseURL, arcodBaseURL, AppVersion
 	communityBrowserMu.RLock()
 	oldOpen, oldForeground := communityBrowserOpen, communityWindowForeground
 	communityBrowserMu.RUnlock()
 	t.Cleanup(func() {
-		zarzSession, zarzBaseURL, AppVersion = oldSession, oldBase, oldVersion
+		zarzSession, zarzBaseURL, arcodBaseURL, AppVersion = oldSession, oldBase, oldArcodBase, oldVersion
 		SetCommunityVerificationHandlers(oldOpen, oldForeground)
 		resetCommunityPace()
 	})
@@ -215,6 +215,9 @@ func useFakeZarz(t *testing.T, f *fakeZarz) (*fakeBrowser, string) {
 	zarzSession = newZarzSession()
 	zarzSession.cfg.dir = func() (string, error) { return dir, nil }
 	zarzBaseURL = f.srv.URL + "/v2"
+	// The old Zarz-only tests exercise their own fake server, not the live
+	// browserless Arcod route that GetDownloadURL now prefers.
+	arcodBaseURL = f.srv.URL + "/arcod-offline"
 	AppVersion = "1.3.0"
 	resetCommunityPace()
 	browser := &fakeBrowser{}
@@ -229,7 +232,7 @@ func qobuzOK(w http.ResponseWriter, _ int) {
 func TestZarzSignatureMatchesReferenceVectors(t *testing.T) {
 	// Vectors computed by an independent Python port of
 	// mornye-ss/protocol.rs signed_headers (zarz) and of the SpotiFLAC
-	// desktop signer (spotbye), with the same fixed inputs.
+	// extension signer (spotbye), with the same fixed inputs.
 	now := time.Date(2026, 11, 3, 7, 27, 50, 123000000, time.UTC)
 	record := &signedSessionRecord{SessionID: "sess_test", SessionSecret: "secret-test-value"}
 	body := []byte(`{"a":1}`)
@@ -246,9 +249,9 @@ func TestZarzSignatureMatchesReferenceVectors(t *testing.T) {
 		"X-Zarz-Timestamp":   "2026-11-03T07:27:50.123Z",
 		"X-Zarz-Nonce":       nonce,
 		"X-Zarz-Body-SHA256": bodyHash,
-		"X-Zarz-Signature":   "-0R2GK3W90cIRp9hOlNuvEGr8FI0L5Mqewqkb_O8cmw",
-		"X-Zarz-App-Version": "kazoo@1.3.0",
-		"X-Zarz-Platform":    "desktop",
+		"X-Zarz-Signature":   "z4oXLDpNb-Ew8AyKsoWBZMA5xSRulNREcCD071TEvLw",
+		"X-Zarz-App-Version": "qobuz-web@1.2.21",
+		"X-Zarz-Platform":    "extension",
 	}
 	for name, value := range want {
 		if zarz[name] != value {
@@ -268,7 +271,7 @@ func TestZarzSignatureMatchesReferenceVectors(t *testing.T) {
 	}
 }
 
-func TestZarzVerificationUsesHostedChallengeAndKazooIdentity(t *testing.T) {
+func TestZarzVerificationUsesHostedChallengeAndOfficialExtensionIdentity(t *testing.T) {
 	f := newFakeZarz(t)
 	f.dl = qobuzOK
 	browser, dir := useFakeZarz(t, f)
@@ -281,13 +284,13 @@ func TestZarzVerificationUsesHostedChallengeAndKazooIdentity(t *testing.T) {
 		t.Fatalf("download URL = %q", got)
 	}
 
-	// Bootstrap: Kazoo's own identity, never an extension's.
+	// Bootstrap: the identity expected by the official Qobuz extension.
 	if len(f.bootstrapQueries) != 1 {
 		t.Fatalf("bootstraps = %d, want 1", len(f.bootstrapQueries))
 	}
 	boot := f.bootstrapQueries[0]
 	installID := boot.Get("install_id")
-	if len(installID) != 32 || boot.Get("app_version") != "kazoo@1.3.0" || boot.Get("platform") != "desktop" {
+	if len(installID) != 32 || boot.Get("app_version") != "qobuz-web@1.2.21" || boot.Get("platform") != "extension" {
 		t.Fatalf("bootstrap query = %v", boot)
 	}
 
@@ -310,7 +313,7 @@ func TestZarzVerificationUsesHostedChallengeAndKazooIdentity(t *testing.T) {
 	if len(f.exchangeBodies) != 1 {
 		t.Fatalf("exchanges = %d, want 1", len(f.exchangeBodies))
 	}
-	wantExchange := map[string]string{"grant": "grant-1", "install_id": installID, "app_version": "kazoo@1.3.0", "platform": "desktop"}
+	wantExchange := map[string]string{"grant": "grant-1", "install_id": installID, "app_version": "qobuz-web@1.2.21", "platform": "extension"}
 	for k, v := range wantExchange {
 		if f.exchangeBodies[0][k] != v {
 			t.Fatalf("exchange body = %v, want %v", f.exchangeBodies[0], wantExchange)
@@ -354,7 +357,7 @@ func TestZarzVerificationUsesHostedChallengeAndKazooIdentity(t *testing.T) {
 	}
 	var stored signedSessionRecord
 	_ = json.Unmarshal(data, &stored)
-	if stored.InstallID != installID || stored.SessionID != "sess-1" || stored.AppVersion != "kazoo@1.3.0" || stored.Platform != "desktop" {
+	if stored.InstallID != installID || stored.SessionID != "sess-1" || stored.AppVersion != "qobuz-web@1.2.21" || stored.Platform != "extension" {
 		t.Fatalf("stored session = %s", data)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "community_session.json")); !os.IsNotExist(err) {
@@ -404,7 +407,7 @@ func TestZarzReverifiesOnceWhenSessionIsInvalid(t *testing.T) {
 	if len(f.tickets) != 2 || f.dlTickets[1] != f.tickets[1] {
 		t.Fatalf("tickets %v, download tickets %v", f.tickets, f.dlTickets)
 	}
-	if got := f.signedAppVersion[len(f.signedAppVersion)-1]; got != "kazoo@1.3.0" {
+	if got := f.signedAppVersion[len(f.signedAppVersion)-1]; got != "qobuz-web@1.2.21" {
 		t.Fatalf("signed app version = %q", got)
 	}
 }
@@ -587,7 +590,7 @@ func TestZarzRefreshesASessionCloseToExpiry(t *testing.T) {
 	}
 }
 
-func TestZarzSessionIsBoundToTheAppVersion(t *testing.T) {
+func TestZarzSessionIsBoundToTheOfficialExtensionIdentity(t *testing.T) {
 	f := newFakeZarz(t)
 	f.dl = qobuzOK
 	browser, _ := useFakeZarz(t, f)
@@ -595,17 +598,19 @@ func TestZarzSessionIsBoundToTheAppVersion(t *testing.T) {
 	if _, err := NewQobuzDownloader().getQobuzZarzDownloadURL(1, "27"); err != nil {
 		t.Fatalf("download URL: %v", err)
 	}
-	AppVersion = "1.3.1"
+	oldVersion := zarzSession.cfg.appVersion
+	zarzSession.cfg.appVersion = func() string { return "qobuz-web@1.2.22" }
+	t.Cleanup(func() { zarzSession.cfg.appVersion = oldVersion })
 	if _, err := NewQobuzDownloader().getQobuzZarzDownloadURL(1, "27"); err != nil {
-		t.Fatalf("download URL after update: %v", err)
+		t.Fatalf("download URL after extension identity update: %v", err)
 	}
 	if browser.count() != 2 {
-		t.Fatalf("challenges = %d; a session issued to kazoo@1.3.0 must not be replayed by 1.3.1", browser.count())
+		t.Fatalf("challenges = %d; changing the official extension identity must reverify", browser.count())
 	}
-	if got := f.exchangeBodies[1]["app_version"]; got != "kazoo@1.3.1" {
+	if got := f.exchangeBodies[1]["app_version"]; got != "qobuz-web@1.2.22" {
 		t.Fatalf("second exchange app_version = %q", got)
 	}
-	if got := f.signedAppVersion[len(f.signedAppVersion)-1]; got != "kazoo@1.3.1" {
+	if got := f.signedAppVersion[len(f.signedAppVersion)-1]; got != "qobuz-web@1.2.22" {
 		t.Fatalf("signed app version = %q", got)
 	}
 }

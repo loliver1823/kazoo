@@ -6,8 +6,8 @@ package backend
 // zarz-v2, ZARZ-HMAC-V1 signatures, X-Zarz- headers, a hosted /challenge
 // page built from the bootstrap's challenge_id, and /session/refresh.
 //
-// Kazoo identifies as itself (app_version kazoo@<version>, platform
-// desktop) and keeps its own install id and session file.
+// Kazoo presents the official Qobuz extension identity (qobuz-web,
+// platform extension) and keeps its own install id and session file.
 //
 // Downloads take a one-use ticket first: POST /tickets with
 // sha256("<provider>:track:<lowercased resource>"), then the provider's
@@ -53,7 +53,7 @@ const (
 )
 
 func zarzAppVersion() string {
-	return "kazoo@" + communityAppVersion()
+	return "qobuz-web@1.2.21"
 }
 
 var zarzSession = newZarzSession()
@@ -65,7 +65,7 @@ func newZarzSession() *signedSession {
 		dir:             EnsureAppDir,
 		baseURL:         func() string { return zarzBaseURL },
 		appVersion:      zarzAppVersion,
-		platform:        "desktop",
+		platform:        "extension",
 		schemeLabel:     "ZARZ-HMAC-V1",
 		headerPrefix:    "X-Zarz-",
 		windowSeconds:   300,
