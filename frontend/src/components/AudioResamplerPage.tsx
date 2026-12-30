@@ -4,7 +4,7 @@ import { Label } from "@/components/ui/label";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Upload, X, CheckCircle2, AlertCircle, Trash2, FileMusic } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
-import { SelectAudioFiles, SelectFolder, ListAudioFilesInDir, ResampleAudio } from "../../wailsjs/go/main/App";
+import { GetFileSizes, GetFlacInfoBatch, SelectAudioFiles, SelectFolder, ListAudioFilesInDir, ResampleAudio } from "../../wailsjs/go/main/App";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { OnFileDrop, OnFileDropOff } from "../../wailsjs/runtime/runtime";
 import { AudioLinesIcon } from "@/components/ui/audio-lines";
@@ -72,7 +72,8 @@ export function AudioResamplerPage() {
                     return parsed.sampleRate;
             }
         }
-        catch (err) {
+        catch {
+            // Unreadable saved state: use the default.
         }
         return "44100";
     });
@@ -85,7 +86,8 @@ export function AudioResamplerPage() {
                     return parsed.bitDepth;
             }
         }
-        catch (err) {
+        catch {
+            // Unreadable saved state: use the default.
         }
         return "16";
     });
@@ -124,7 +126,6 @@ export function AudioResamplerPage() {
         if (paths.length === 0)
             return;
         try {
-            const GetFlacInfoBatch = (window as any)["go"]["main"]["App"]["GetFlacInfoBatch"];
             const infos: Array<{
                 path: string;
                 sample_rate: number;
@@ -146,40 +147,6 @@ export function AudioResamplerPage() {
             console.error("Failed to fetch audio info:", err);
         }
     }, []);
-    const handleSelectFiles = async () => {
-        try {
-            const selectedFiles = await SelectAudioFiles();
-            if (selectedFiles && selectedFiles.length > 0) {
-                addFiles(selectedFiles);
-            }
-        }
-        catch (err) {
-            toast.error("File Selection Failed", {
-                description: err instanceof Error ? err.message : "Failed to select files",
-            });
-        }
-    };
-    const handleSelectFolder = async () => {
-        try {
-            const selectedFolder = await SelectFolder("");
-            if (selectedFolder) {
-                const folderFiles = await ListAudioFilesInDir(selectedFolder);
-                if (folderFiles && folderFiles.length > 0) {
-                    addFiles(folderFiles.map((f) => f.path));
-                }
-                else {
-                    toast.info("No audio files found", {
-                        description: "No FLAC files found in the selected folder.",
-                    });
-                }
-            }
-        }
-        catch (err) {
-            toast.error("Folder Selection Failed", {
-                description: err instanceof Error ? err.message : "Failed to select folder",
-            });
-        }
-    };
     const addFiles = useCallback(async (paths: string[]) => {
         const validExtensions = [".flac"];
         const invalidFiles = paths.filter((path) => {
@@ -191,7 +158,6 @@ export function AudioResamplerPage() {
                 description: "Only FLAC files are supported for resampling.",
             });
         }
-        const GetFileSizes = (files: string[]): Promise<Record<string, number>> => (window as any)["go"]["main"]["App"]["GetFileSizes"](files);
         const validPaths = paths.filter((path) => {
             const ext = path.toLowerCase().slice(path.lastIndexOf("."));
             return validExtensions.includes(ext);
@@ -235,6 +201,40 @@ export function AudioResamplerPage() {
             }
         }, 50);
     }, [fetchAudioInfo]);
+    const handleSelectFiles = async () => {
+        try {
+            const selectedFiles = await SelectAudioFiles();
+            if (selectedFiles && selectedFiles.length > 0) {
+                addFiles(selectedFiles);
+            }
+        }
+        catch (err) {
+            toast.error("File Selection Failed", {
+                description: err instanceof Error ? err.message : "Failed to select files",
+            });
+        }
+    };
+    const handleSelectFolder = async () => {
+        try {
+            const selectedFolder = await SelectFolder("");
+            if (selectedFolder) {
+                const folderFiles = await ListAudioFilesInDir(selectedFolder);
+                if (folderFiles && folderFiles.length > 0) {
+                    addFiles(folderFiles.map((f) => f.path));
+                }
+                else {
+                    toast.info("No audio files found", {
+                        description: "No FLAC files found in the selected folder.",
+                    });
+                }
+            }
+        }
+        catch (err) {
+            toast.error("Folder Selection Failed", {
+                description: err instanceof Error ? err.message : "Failed to select folder",
+            });
+        }
+    };
     const handleFileDrop = useCallback(async (_x: number, _y: number, paths: string[]) => {
         setIsDragging(false);
         if (paths.length === 0)
@@ -277,7 +277,7 @@ export function AudioResamplerPage() {
                 bit_depth: bitDepth,
             });
             setFiles((prev) => prev.map((f) => {
-                const result = results.find((r: any) => r.input_file === f.path || r.input_file.toLowerCase() === f.path.toLowerCase());
+                const result = results.find((r) => r.input_file === f.path || r.input_file.toLowerCase() === f.path.toLowerCase());
                 if (result) {
                     return {
                         ...f,
@@ -288,8 +288,8 @@ export function AudioResamplerPage() {
                 }
                 return f;
             }));
-            const successCount = results.filter((r: any) => r.success).length;
-            const failCount = results.filter((r: any) => !r.success).length;
+            const successCount = results.filter((r) => r.success).length;
+            const failCount = results.filter((r) => !r.success).length;
             if (successCount > 0) {
                 toast.success("Resampling Complete", {
                     description: `Successfully resampled ${successCount} file(s)${failCount > 0 ? `, ${failCount} failed` : ""}`,

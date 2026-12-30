@@ -76,13 +76,14 @@ func NewCoverClient() *CoverClient {
 	}
 }
 
-func buildCoverFilename(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, isrc, category, upc, artists string, includeTrackNumber bool, position, discNumber, totalTracks, totalDiscs int, useAlbumTrackNumber bool) string {
+// buildCoverBaseName returns the cover file name without an extension; the
+// extension is chosen from the downloaded image's validated format.
+func buildCoverBaseName(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, isrc, category, upc, artists string, includeTrackNumber bool, position, discNumber, totalTracks, totalDiscs int, useAlbumTrackNumber bool) string {
 	if strings.Contains(filenameFormat, "{") {
 		filenameFormat = ApplyExtraFilenameTokens(filenameFormat, artists, totalTracks, totalDiscs)
 		filenameFormat = ApplyFilenameContextTokens(filenameFormat, category, playlistName, "", upc)
 	}
-	base := buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, "", isrc, includeTrackNumber, position, discNumber, useAlbumTrackNumber)
-	return base + ".jpg"
+	return buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, "", isrc, includeTrackNumber, position, discNumber, totalDiscs, useAlbumTrackNumber)
 }
 
 func convertSmallToMedium(imageURL string) string {
@@ -101,9 +102,12 @@ func (c *CoverClient) getMaxResolutionURL(imageURL string) string {
 	return mediumURL
 }
 
-func (c *CoverClient) DownloadCoverToPath(coverURL, outputPath string, embedMaxQualityCover bool) error {
+// DownloadCoverToPath downloads and validates a cover and saves it at
+// outputPath with the extension changed to match the image's real format
+// (AUD-019: format preserved). It returns the path actually written.
+func (c *CoverClient) DownloadCoverToPath(coverURL, outputPath string, embedMaxQualityCover bool) (string, error) {
 	if coverURL == "" {
-		return fmt.Errorf("cover URL is required")
+		return "", fmt.Errorf("cover URL is required")
 	}
 
 	downloadURL := convertSmallToMedium(coverURL)
@@ -111,28 +115,7 @@ func (c *CoverClient) DownloadCoverToPath(coverURL, outputPath string, embedMaxQ
 		downloadURL = c.getMaxResolutionURL(downloadURL)
 	}
 
-	resp, err := c.httpClient.Get(downloadURL)
-	if err != nil {
-		return fmt.Errorf("failed to download cover: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to download cover: HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("failed to create file: %v", err)
-	}
-	defer file.Close()
-
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to write cover file: %v", err)
-	}
-
-	return nil
+	return DownloadAndValidateImage(c.httpClient, downloadURL, outputPath)
 }
 
 func (c *CoverClient) ApplyMacOSFLACFileIcon(filePath, coverURL string, iconSize int, embedMaxQualityCover bool) error {
@@ -143,19 +126,18 @@ func (c *CoverClient) ApplyMacOSFLACFileIcon(filePath, coverURL string, iconSize
 		return fmt.Errorf("cover URL is required")
 	}
 
-	tmpFile, err := os.CreateTemp("", "kazoo-file-icon-*.jpg")
+	tmpDir, err := os.MkdirTemp("", "kazoo-file-icon-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temporary cover file: %w", err)
+		return fmt.Errorf("failed to create temporary cover dir: %w", err)
 	}
-	tmpPath := tmpFile.Name()
-	tmpFile.Close()
-	defer os.Remove(tmpPath)
+	defer os.RemoveAll(tmpDir)
 
-	if err := c.DownloadCoverToPath(coverURL, tmpPath, embedMaxQualityCover); err != nil {
+	coverPath, err := c.DownloadCoverToPath(coverURL, filepath.Join(tmpDir, "cover.jpg"), embedMaxQualityCover)
+	if err != nil {
 		return err
 	}
 
-	return SetMacOSFileIconFromImage(filePath, tmpPath, iconSize)
+	return SetMacOSFileIconFromImage(filePath, coverPath, iconSize)
 }
 
 func ResizeImageForIcon(sourcePath string, iconSize int) (string, error) {
@@ -166,19 +148,19 @@ func ResizeImageForIcon(sourcePath string, iconSize int) (string, error) {
 		iconSize = 256
 	}
 
-	in, err := os.Open(sourcePath)
+	data, err := ReadLocalImageBytes(sourcePath, MaxImageFileBytes)
 	if err != nil {
-		return "", fmt.Errorf("failed to open source image: %w", err)
+		return "", fmt.Errorf("failed to read source image: %w", err)
 	}
-	defer in.Close()
 
-	srcImage, _, err := image.Decode(in)
-	if err != nil {
+	// Scale while holding the decode slot (see withDecodedImage).
+	dst := image.NewRGBA(image.Rect(0, 0, iconSize, iconSize))
+	if _, _, err := withDecodedImage(data, func(srcImage image.Image, _ string) error {
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), srcImage, srcImage.Bounds(), xdraw.Over, nil)
+		return nil
+	}); err != nil {
 		return "", fmt.Errorf("failed to decode source image: %w", err)
 	}
-
-	dst := image.NewRGBA(image.Rect(0, 0, iconSize, iconSize))
-	xdraw.CatmullRom.Scale(dst, dst.Bounds(), srcImage, srcImage.Bounds(), xdraw.Over, nil)
 
 	tmpFile, err := os.CreateTemp("", "kazoo-resized-icon-*.png")
 	if err != nil {
@@ -224,50 +206,24 @@ func (c *CoverClient) DownloadCover(req CoverDownloadRequest) (*CoverDownloadRes
 	if filenameFormat == "" {
 		filenameFormat = "title-artist"
 	}
-	filename := buildCoverFilename(req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, filenameFormat, req.PlaylistName, req.ISRC, req.Category, req.UPC, req.Artists, req.TrackNumber, req.Position, req.DiscNumber, req.TotalTracks, req.TotalDiscs, req.UseAlbumTrackNumber)
-	filePath := filepath.Join(outputDir, filename)
+	base := filepath.Join(outputDir, buildCoverBaseName(req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, filenameFormat, req.PlaylistName, req.ISRC, req.Category, req.UPC, req.Artists, req.TrackNumber, req.Position, req.DiscNumber, req.TotalTracks, req.TotalDiscs, req.UseAlbumTrackNumber))
 
-	if fileInfo, err := os.Stat(filePath); err == nil && fileInfo.Size() > 0 {
+	if existing := existingImageFile(base); existing != "" {
 		return &CoverDownloadResponse{
 			Success:       true,
 			Message:       "Cover file already exists",
-			File:          filePath,
+			File:          existing,
 			AlreadyExists: true,
 		}, nil
 	}
 
 	downloadURL := c.getMaxResolutionURL(req.CoverURL)
 
-	resp, err := c.httpClient.Get(downloadURL)
+	filePath, err := DownloadAndValidateImage(c.httpClient, downloadURL, base+".jpg")
 	if err != nil {
 		return &CoverDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download cover: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &CoverDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download cover: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &CoverDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
-		return &CoverDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write cover file: %v", err),
 		}, err
 	}
 
@@ -308,48 +264,22 @@ func (c *CoverClient) DownloadHeader(req HeaderDownloadRequest) (*HeaderDownload
 		}, err
 	}
 
-	filename := sanitizeFilename(req.ArtistName) + "_Header.jpg"
-	filePath := filepath.Join(artistFolder, filename)
+	base := filepath.Join(artistFolder, sanitizeFilename(req.ArtistName)+"_Header")
 
-	if fileInfo, err := os.Stat(filePath); err == nil && fileInfo.Size() > 0 {
+	if existing := existingImageFile(base); existing != "" {
 		return &HeaderDownloadResponse{
 			Success:       true,
 			Message:       "Header file already exists",
-			File:          filePath,
+			File:          existing,
 			AlreadyExists: true,
 		}, nil
 	}
 
-	resp, err := c.httpClient.Get(req.HeaderURL)
+	filePath, err := DownloadAndValidateImage(c.httpClient, req.HeaderURL, base+".jpg")
 	if err != nil {
 		return &HeaderDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download header: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &HeaderDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download header: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &HeaderDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
-		return &HeaderDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write header file: %v", err),
 		}, err
 	}
 
@@ -405,48 +335,22 @@ func (c *CoverClient) DownloadGalleryImage(req GalleryImageDownloadRequest) (*Ga
 		}, err
 	}
 
-	filename := sanitizeFilename(req.ArtistName) + fmt.Sprintf("_Gallery_%d.jpg", req.ImageIndex+1)
-	filePath := filepath.Join(artistFolder, filename)
+	base := filepath.Join(artistFolder, sanitizeFilename(req.ArtistName)+fmt.Sprintf("_Gallery_%d", req.ImageIndex+1))
 
-	if fileInfo, err := os.Stat(filePath); err == nil && fileInfo.Size() > 0 {
+	if existing := existingImageFile(base); existing != "" {
 		return &GalleryImageDownloadResponse{
 			Success:       true,
 			Message:       "Gallery image file already exists",
-			File:          filePath,
+			File:          existing,
 			AlreadyExists: true,
 		}, nil
 	}
 
-	resp, err := c.httpClient.Get(req.ImageURL)
+	filePath, err := DownloadAndValidateImage(c.httpClient, req.ImageURL, base+".jpg")
 	if err != nil {
 		return &GalleryImageDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download gallery image: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &GalleryImageDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download gallery image: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &GalleryImageDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
-		return &GalleryImageDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write gallery image file: %v", err),
 		}, err
 	}
 
@@ -501,48 +405,22 @@ func (c *CoverClient) DownloadAvatar(req AvatarDownloadRequest) (*AvatarDownload
 		}, err
 	}
 
-	filename := sanitizeFilename(req.ArtistName) + "_Avatar.jpg"
-	filePath := filepath.Join(artistFolder, filename)
+	base := filepath.Join(artistFolder, sanitizeFilename(req.ArtistName)+"_Avatar")
 
-	if fileInfo, err := os.Stat(filePath); err == nil && fileInfo.Size() > 0 {
+	if existing := existingImageFile(base); existing != "" {
 		return &AvatarDownloadResponse{
 			Success:       true,
 			Message:       "Avatar file already exists",
-			File:          filePath,
+			File:          existing,
 			AlreadyExists: true,
 		}, nil
 	}
 
-	resp, err := c.httpClient.Get(req.AvatarURL)
+	filePath, err := DownloadAndValidateImage(c.httpClient, req.AvatarURL, base+".jpg")
 	if err != nil {
 		return &AvatarDownloadResponse{
 			Success: false,
 			Error:   fmt.Sprintf("failed to download avatar: %v", err),
-		}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &AvatarDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to download avatar: HTTP %d", resp.StatusCode),
-		}, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	file, err := os.Create(filePath)
-	if err != nil {
-		return &AvatarDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create file: %v", err),
-		}, err
-	}
-	defer file.Close()
-
-	_, err = io.Copy(file, resp.Body)
-	if err != nil {
-		return &AvatarDownloadResponse{
-			Success: false,
-			Error:   fmt.Sprintf("failed to write avatar file: %v", err),
 		}, err
 	}
 

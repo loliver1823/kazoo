@@ -1,14 +1,13 @@
 package backend
 
-// Local music library (MediaMonkey-style) + PC-companion model for the
-// Music-Player Android app. Scans folders into a SQLite catalog, modelling
+// Local music library (MediaMonkey-style). Scans folders into a SQLite
+// catalog, modelling
 // multiple artists per track WITH ROLES (primary/featuring/album_artist/
 // collaboration) to match the KMP shared/Models.Track contract — so songs can
 // appear on multiple artist pages ("Appears on", feat/collab). Pure-Go SQLite.
 
 import (
 	"database/sql"
-	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"os"
@@ -20,12 +19,25 @@ import (
 	"sync"
 	"time"
 
-	"go.senan.xyz/taglib"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 	_ "modernc.org/sqlite"
 )
 
 var libDB *sql.DB
+
+// CloseLibraryDB closes the library database connection. Exported for
+// test cleanup so hermetic tests can delete t.TempDir without file locks.
+// On SQLite, closing the last connection removes -wal and -shm files.
+func CloseLibraryDB() {
+	if libDB != nil {
+		// Force a checkpoint before close to flush the WAL and release
+		// all file handles, preventing Windows file-lock issues.
+		libDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		libDB.Close()
+		libDB = nil
+	}
+}
 
 // Artist roles — mirror com.musicplayer.shared.model.ArtistRole.
 const (
@@ -73,6 +85,40 @@ type ScanResult struct {
 	Skipped int `json:"skipped"`
 	Removed int `json:"removed"`
 	Total   int `json:"total"`
+	// Errors describes folders and files the scan could not read (at most
+	// maxScanErrors entries); ErrorCount is the full number. A scan with
+	// errors indexed everything it could reach but is not a clean success.
+	Errors     []string `json:"errors,omitempty"`
+	ErrorCount int      `json:"errorCount,omitempty"`
+}
+
+const maxScanErrors = 20
+
+// walkLibraryDir is filepath.WalkDir; a variable so tests can inject the
+// directory-listing failures a real disk produces (permissions, an offline
+// share) on any platform.
+var walkLibraryDir = filepath.WalkDir
+
+func (r *ScanResult) noteError(format string, args ...any) {
+	r.ErrorCount++
+	if len(r.Errors) < maxScanErrors {
+		r.Errors = append(r.Errors, fmt.Sprintf(format, args...))
+	}
+}
+
+func (r *ScanResult) merge(o ScanResult) {
+	r.Added += o.Added
+	r.Updated += o.Updated
+	r.Skipped += o.Skipped
+	r.Removed += o.Removed
+	r.Total += o.Total
+	r.ErrorCount += o.ErrorCount
+	for _, e := range o.Errors {
+		if len(r.Errors) >= maxScanErrors {
+			break
+		}
+		r.Errors = append(r.Errors, e)
+	}
 }
 
 type Facet struct {
@@ -117,11 +163,42 @@ func InitLibraryDB() error {
 	if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "library.db"))
+	return initLibraryDBAt(filepath.Join(dir, "library.db"))
+}
+
+// libraryDSN turns a database file path into the driver DSN. The _pragma
+// parameter is applied by the driver to EVERY connection it opens, so
+// foreign-key enforcement (and with it the ON DELETE CASCADE cleanup of
+// dependent rows) can't silently lapse when the pool reconnects.
+func libraryDSN(path string) (string, error) {
+	if strings.ContainsRune(path, '?') {
+		// The driver splits the DSN at '?'; such a path would be misparsed.
+		return "", fmt.Errorf("library database path contains '?': %s", path)
+	}
+	return path + "?_pragma=foreign_keys(1)", nil
+}
+
+// initLibraryDBAt opens (creating if needed) the library database at path,
+// applies the schema and migrations, and installs it as libDB. Tests use it
+// with a temporary file so they never touch the real ~/.spindle library.
+func initLibraryDBAt(path string) error {
+	dsn, err := libraryDSN(path)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
 	}
 	db.SetMaxOpenConns(1) // sqlite: serialize writes
+	var fk int
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+		db.Close()
+		if err == nil {
+			err = fmt.Errorf("foreign_keys=%d", fk)
+		}
+		return fmt.Errorf("library database: foreign key enforcement unavailable: %w", err)
+	}
 	schema := `
 	CREATE TABLE IF NOT EXISTS tracks (
 		id INTEGER PRIMARY KEY,
@@ -135,22 +212,8 @@ func InitLibraryDB() error {
 		isrc TEXT DEFAULT '',
 		total_tracks INTEGER DEFAULT 0
 	);
-	CREATE TABLE IF NOT EXISTS album_refs (
-		album_id TEXT NOT NULL,
-		album TEXT NOT NULL,
-		album_artist TEXT DEFAULT '',
-		year INTEGER DEFAULT 0,
-		track_no INTEGER DEFAULT 0,
-		disc_no INTEGER DEFAULT 0,
-		track_id INTEGER NOT NULL,
-		PRIMARY KEY(album_id, track_id)
-	);
-	CREATE TABLE IF NOT EXISTS track_artists (
-		track_id INTEGER NOT NULL,
-		name TEXT NOT NULL,
-		role TEXT NOT NULL,
-		FOREIGN KEY(track_id) REFERENCES tracks(id) ON DELETE CASCADE
-	);
+	CREATE TABLE IF NOT EXISTS album_refs (` + albumRefsCols + `);
+	CREATE TABLE IF NOT EXISTS track_artists (` + trackArtistsCols + `);
 	CREATE TABLE IF NOT EXISTS library_folders (
 		path TEXT PRIMARY KEY,
 		added_at INTEGER DEFAULT 0
@@ -160,11 +223,7 @@ func InitLibraryDB() error {
 		name TEXT NOT NULL,
 		created_at INTEGER DEFAULT 0
 	);
-	CREATE TABLE IF NOT EXISTS playlist_tracks (
-		playlist_id INTEGER NOT NULL,
-		track_id INTEGER NOT NULL,
-		position INTEGER DEFAULT 0
-	);
+	CREATE TABLE IF NOT EXISTS playlist_tracks (` + playlistTracksCols + `);
 	CREATE TABLE IF NOT EXISTS artist_art (
 		name TEXT PRIMARY KEY,
 		path TEXT NOT NULL,
@@ -193,18 +252,9 @@ func InitLibraryDB() error {
 		artist TEXT PRIMARY KEY,
 		checked_at INTEGER DEFAULT 0
 	);
-	CREATE TABLE IF NOT EXISTS track_match_overrides (
-		spotify_id TEXT PRIMARY KEY,
-		track_id INTEGER NOT NULL
-	);
-	CREATE TABLE IF NOT EXISTS synced_playlist_tracks (
-		playlist_id INTEGER NOT NULL,
-		pos INTEGER NOT NULL,
-		spotify_id TEXT, name TEXT, artists TEXT, album TEXT,
-		duration_ms INTEGER DEFAULT 0,
-		album_id TEXT DEFAULT '', artist_id TEXT DEFAULT '',
-		PRIMARY KEY(playlist_id, pos)
-	);
+	CREATE TABLE IF NOT EXISTS track_match_overrides (` + trackMatchOverridesCols + `);
+	CREATE TABLE IF NOT EXISTS synced_playlist_tracks (` + syncedPlaylistTracksCols + `);
+	CREATE TABLE IF NOT EXISTS waveforms (` + waveformsCols + `);
 	CREATE INDEX IF NOT EXISTS idx_pt_playlist ON playlist_tracks(playlist_id);
 	CREATE INDEX IF NOT EXISTS idx_albumartist ON tracks(album_artist);
 	CREATE INDEX IF NOT EXISTS idx_album ON tracks(album);
@@ -234,12 +284,67 @@ func InitLibraryDB() error {
 		"CREATE INDEX IF NOT EXISTS idx_isrc ON tracks(isrc)",
 		"ALTER TABLE tracks ADD COLUMN total_tracks INTEGER DEFAULT 0",
 		"ALTER TABLE synced_playlists ADD COLUMN synced INTEGER DEFAULT 1",
+		"ALTER TABLE album_refs ADD COLUMN release_date TEXT DEFAULT ''",
+		"ALTER TABLE waveforms ADD COLUMN ver INTEGER NOT NULL DEFAULT 0",
 	} {
 		db.Exec(m)
 	}
+	// Rebuild pre-v1.3 dependent tables with foreign keys. Fails closed: a
+	// library whose references can't be made consistent isn't opened.
+	if err := migrateIntegrity(db); err != nil {
+		db.Close()
+		return fmt.Errorf("library database integrity migration: %w", err)
+	}
 	backfillFolders(db)
 	libDB = db
+	rekeyAlbumRefs()
+	// Windows filesystems are case-insensitive but UNIQUE(path) wasn't:
+	// tag-cased vs disk-cased spellings of one file could become two rows.
+	// Merge any such phantoms, then enforce uniqueness case-insensitively.
+	dedupeCaseVariantPaths()
+	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_path_nocase ON tracks(path COLLATE NOCASE)")
 	return nil
+}
+
+// dedupeCaseVariantPaths merges track rows whose paths differ only by case
+// (the same physical file on Windows). The kept row absorbs the best rating
+// / play stats and any playlist memberships.
+func dedupeCaseVariantPaths() {
+	rows, err := libDB.Query("SELECT id, path FROM tracks ORDER BY id")
+	if err != nil {
+		return
+	}
+	keep := map[string]int64{}
+	drop := map[int64]int64{} // dup id -> kept id
+	for rows.Next() {
+		var id int64
+		var p string
+		if rows.Scan(&id, &p) != nil {
+			continue
+		}
+		key := strings.ToLower(p)
+		if first, ok := keep[key]; ok {
+			drop[id] = first
+		} else {
+			keep[key] = id
+		}
+	}
+	rows.Close()
+	for dup, kept := range drop {
+		libDB.Exec(`UPDATE tracks SET
+			rating = MAX(rating, (SELECT rating FROM tracks WHERE id=?)),
+			play_count = MAX(play_count, (SELECT play_count FROM tracks WHERE id=?))
+			WHERE id=?`, dup, dup, kept)
+		libDB.Exec("UPDATE OR IGNORE playlist_tracks SET track_id=? WHERE track_id=?", kept, dup)
+		libDB.Exec("DELETE FROM playlist_tracks WHERE track_id=?", dup)
+		libDB.Exec("UPDATE OR REPLACE album_refs SET track_id=? WHERE track_id=?", kept, dup)
+		libDB.Exec("UPDATE track_match_overrides SET track_id=? WHERE track_id=?", kept, dup)
+		libDB.Exec("DELETE FROM track_artists WHERE track_id=?", dup)
+		libDB.Exec("DELETE FROM tracks WHERE id=?", dup)
+	}
+	if len(drop) > 0 {
+		Dbgf("merged %d case-variant duplicate track rows\n", len(drop))
+	}
 }
 
 // backfillFolders seeds library_folders for libraries scanned before folder
@@ -290,7 +395,14 @@ func commonDir(a, b string) string {
 			break
 		}
 	}
-	return strings.Join(out, sep)
+	common := strings.Join(out, sep)
+	// Two folders on different top-level directories of one drive share
+	// only "C:", which on Windows means "the current directory on C:" — the
+	// common root is the drive root, C:\.
+	if v := filepath.VolumeName(common); v != "" && v == common && len(v) == 2 && v[1] == ':' {
+		common += sep
+	}
+	return common
 }
 
 func tagFirst(m map[string][]string, key string) string {
@@ -298,6 +410,29 @@ func tagFirst(m map[string][]string, key string) string {
 		return strings.TrimSpace(v[0])
 	}
 	return ""
+}
+
+// tagAll joins every value of a multi-value tag with "; ". Vorbis comments
+// repeat the field once per value (GENRE=Rock, GENRE=Punk, …), so reading
+// only the first silently discarded the rest — an album tagged with the same
+// five genres indexed as whichever one happened to be listed first, making a
+// uniformly tagged album look inconsistent.
+func tagAll(m map[string][]string, key string) string {
+	values, ok := m[key]
+	if !ok {
+		return ""
+	}
+	out := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[strings.ToLower(v)] {
+			continue
+		}
+		seen[strings.ToLower(v)] = true
+		out = append(out, v)
+	}
+	return strings.Join(out, "; ")
 }
 
 func parseIntPrefix(s string) int {
@@ -622,29 +757,62 @@ func releaseBucket(tags map[string][]string) string {
 	}
 }
 
+// albumKey identifies an album by (album artist, album), folded via
+// normalizeMatch so Unicode punctuation variants (blink‐182 vs blink-182,
+// curly vs straight apostrophes) land on one album entry no matter which
+// source tagged the files.
 func albumKey(albumArtist, album string) string {
-	if album == "" {
+	if strings.TrimSpace(album) == "" {
 		return ""
 	}
 	a := albumArtist
-	if a == "" {
+	if strings.TrimSpace(a) == "" {
 		a = "various"
 	}
-	return normKey(a) + "\x00" + normKey(album)
+	return normalizeMatch(a) + "\x00" + normalizeMatch(album)
 }
 
 // ScanLibraryFolder walks root, reads tags+properties for each audio file, and
 // upserts into the library. Unchanged files (same mtime) are skipped.
+//
+// The root must exist, be a folder and be listable, or the scan fails with
+// an error and nothing is recorded: a folder is registered only once a valid
+// scan state exists. Subfolders or files that can't be read don't abort the
+// scan; they are reported in ScanResult.Errors, and indexed tracks beneath
+// an unreadable subfolder are kept rather than pruned.
 func ScanLibraryFolder(root string, force bool, onProgress func(done, total int, current string)) (ScanResult, error) {
 	var res ScanResult
 	if libDB == nil {
 		return res, fmt.Errorf("library not initialized")
 	}
+	if strings.TrimSpace(root) == "" {
+		return res, fmt.Errorf("no library folder given")
+	}
 	root = filepath.Clean(root)
-	libDB.Exec("INSERT OR IGNORE INTO library_folders(path, added_at) VALUES(?, ?)", root, time.Now().Unix())
+	st, err := os.Stat(root)
+	if err != nil {
+		return res, fmt.Errorf("library folder unavailable: %w", err)
+	}
+	if !st.IsDir() {
+		return res, fmt.Errorf("library folder is not a folder: %s", root)
+	}
 	var files []string
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	var unreadable []string // subfolders whose contents are unknown
+	walkErr := walkLibraryDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == root {
+				return err // the root itself can't be listed: no valid scan
+			}
+			res.noteError("%s: %v", p, err)
+			if d == nil || d.IsDir() {
+				unreadable = append(unreadable, p)
+				if d != nil {
+					return fs.SkipDir
+				}
+			}
+			return nil
+		}
+		if d.IsDir() {
 			return nil
 		}
 		if audioExts[strings.ToLower(filepath.Ext(p))] {
@@ -652,7 +820,13 @@ func ScanLibraryFolder(root string, force bool, onProgress func(done, total int,
 		}
 		return nil
 	})
+	if walkErr != nil {
+		return ScanResult{}, fmt.Errorf("cannot read library folder %s: %w", root, walkErr)
+	}
 	res.Total = len(files)
+	if _, err := libDB.Exec("INSERT OR IGNORE INTO library_folders(path, added_at) VALUES(?, ?)", root, time.Now().Unix()); err != nil {
+		return res, fmt.Errorf("registering library folder: %w", err)
+	}
 
 	stmt, err := libDB.Prepare(trackUpsertSQL)
 	if err != nil {
@@ -662,7 +836,11 @@ func ScanLibraryFolder(root string, force bool, onProgress func(done, total int,
 
 	now := time.Now().Unix()
 	for i, p := range files {
-		switch upsertTrackFile(stmt, p, now, force) {
+		outcome, ferr := indexTrackFile(stmt, p, now, force)
+		if ferr != nil {
+			res.noteError("%s: %v", p, ferr)
+		}
+		switch outcome {
 		case fileSkipped:
 			res.Skipped++
 			if onProgress != nil && i%50 == 0 {
@@ -692,27 +870,32 @@ func ScanLibraryFolder(root string, force bool, onProgress func(done, total int,
 		for _, p := range files {
 			present[norm.NFC.String(p)] = true
 		}
-		like := strings.TrimSuffix(root, string(os.PathSeparator)) + string(os.PathSeparator) + "%"
-		if rows, err := libDB.Query("SELECT id, path FROM tracks WHERE path LIKE ?", like); err == nil {
-			var gone []int64
-			for rows.Next() {
-				var id int64
-				var p string
-				if rows.Scan(&id, &p) == nil && !present[p] {
-					// Double-check on disk — LIKE has wildcard semantics and
-					// deleting a live row is far worse than keeping a stale one.
-					if _, err := os.Stat(p); os.IsNotExist(err) {
-						gone = append(gone, id)
-					}
+		cands, err := trackRowsUnder(libDB, root)
+		if err != nil {
+			return res, err
+		}
+		var gone []int64
+	cand:
+		for _, c := range cands {
+			if present[c.path] {
+				continue
+			}
+			for _, u := range unreadable {
+				if pathWithin(u, c.path) {
+					continue cand // its folder couldn't be listed: unknown, keep
 				}
 			}
-			rows.Close()
-			for _, id := range gone {
-				libDB.Exec("DELETE FROM tracks WHERE id=?", id)
-				libDB.Exec("DELETE FROM track_artists WHERE track_id=?", id)
+			// Double-check on disk: deleting a live row is far worse than
+			// keeping a stale one.
+			if _, err := os.Stat(c.path); os.IsNotExist(err) {
+				gone = append(gone, c.id)
 			}
-			res.Removed = len(gone)
 		}
+		n, err := deleteTrackRows(gone)
+		if err != nil {
+			return res, err
+		}
+		res.Removed = n
 	}
 	return res, nil
 }
@@ -738,10 +921,21 @@ func parseTrackTotal(tags map[string][]string) int {
 
 // upsertTrackFile scans one audio file into the tracks table.
 func upsertTrackFile(stmt *sql.Stmt, p string, now int64, force bool) int {
+	outcome, _ := indexTrackFile(stmt, p, now, force)
+	return outcome
+}
+
+// indexTrackFile is upsertTrackFile reporting why a file couldn't be
+// indexed. A file that vanished since it was listed is fileError with a nil
+// error (nothing to report: it is simply gone).
+func indexTrackFile(stmt *sql.Stmt, p string, now int64, force bool) (int, error) {
 	np := norm.NFC.String(p)
 	st, err := os.Stat(p)
 	if err != nil {
-		return fileError
+		if os.IsNotExist(err) {
+			return fileError, nil
+		}
+		return fileError, err
 	}
 	mtime := st.ModTime().Unix()
 	var existing int64 = -1
@@ -750,7 +944,7 @@ func upsertTrackFile(stmt *sql.Stmt, p string, now int64, force bool) int {
 		"SELECT mtime, (SELECT COUNT(*) FROM track_artists WHERE track_id=tracks.id) FROM tracks WHERE path=?",
 		np).Scan(&existing, &artistCount)
 	if !force && existing == mtime && artistCount > 0 {
-		return fileSkipped
+		return fileSkipped, nil
 	}
 	// If the track has no embedded art but a folder cover exists, embed it so
 	// the art travels with the file. (Only writes when art is missing.)
@@ -773,26 +967,30 @@ func upsertTrackFile(stmt *sql.Stmt, p string, now int64, force bool) int {
 	album := tagFirst(tags, taglib.Album)
 	codec := strings.TrimPrefix(strings.ToLower(filepath.Ext(p)), ".")
 	if _, err := stmt.Exec(np, title, display, albumArtist, album, albumKey(albumArtist, album),
-		tagFirst(tags, taglib.Genre), parseYear(tagFirst(tags, taglib.Date)),
+		tagAll(tags, taglib.Genre), parseYear(tagFirst(tags, taglib.Date)),
 		parseIntPrefix(tagFirst(tags, taglib.TrackNumber)),
 		parseIntPrefix(tagFirst(tags, taglib.DiscNumber)),
 		int(props.Length.Seconds()), int(props.Bitrate), int(props.SampleRate),
 		codec, st.Size(), releaseBucket(tags),
 		strings.ToUpper(strings.TrimSpace(tagFirst(tags, taglib.ISRC))),
 		parseTrackTotal(tags), now, mtime); err != nil {
-		return fileError
+		return fileError, fmt.Errorf("saving to library: %w", err)
 	}
 	var tid int64
 	if libDB.QueryRow("SELECT id FROM tracks WHERE path=?", np).Scan(&tid) == nil {
-		libDB.Exec("DELETE FROM track_artists WHERE track_id=?", tid)
+		if _, err := libDB.Exec("DELETE FROM track_artists WHERE track_id=?", tid); err != nil {
+			return fileError, fmt.Errorf("saving artists: %w", err)
+		}
 		for _, a := range artists {
-			libDB.Exec("INSERT INTO track_artists(track_id,name,role) VALUES(?,?,?)", tid, a.Name, a.Role)
+			if _, err := libDB.Exec("INSERT INTO track_artists(track_id,name,role) VALUES(?,?,?)", tid, a.Name, a.Role); err != nil {
+				return fileError, fmt.Errorf("saving artists: %w", err)
+			}
 		}
 	}
 	if existing == -1 {
-		return fileAdded
+		return fileAdded, nil
 	}
-	return fileUpdated
+	return fileUpdated, nil
 }
 
 // ImportDownloadedFile makes a fresh download appear in the library right away:
@@ -823,7 +1021,8 @@ func ImportDownloadedFile(root, path string) {
 const trackUpsertSQL = `INSERT INTO tracks
 	(path,title,artist,album_artist,album,album_id,genre,year,track_no,disc_no,duration,bitrate,sample_rate,codec,size,release_type,isrc,total_tracks,date_added,mtime)
 	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-	ON CONFLICT(path) DO UPDATE SET
+	ON CONFLICT(path COLLATE NOCASE) DO UPDATE SET
+	  path=excluded.path,
 	  title=excluded.title, artist=excluded.artist, album_artist=excluded.album_artist,
 	  album=excluded.album, album_id=excluded.album_id, genre=excluded.genre, year=excluded.year,
 	  track_no=excluded.track_no, disc_no=excluded.disc_no, duration=excluded.duration,
@@ -864,6 +1063,11 @@ func QueryLibrary(q LibraryQuery) ([]LibraryTrack, error) {
 			variants := artistNameVariants(v)
 			where = append(where, "id IN (SELECT track_id FROM track_artists WHERE name IN ("+inPlaceholders(len(variants))+"))")
 			args = append(args, artistArgs(variants)...)
+		} else if f == "genre" {
+			// A genre filter must match one entry of a multi-genre list, not
+			// the whole tag, or "Rock; Punk" disappears from "Rock".
+			where = append(where, genreMatchExpr)
+			args = append(args, v)
 		} else if trackFilterable[f] {
 			where = append(where, f+"=?")
 			args = append(args, v)
@@ -945,11 +1149,14 @@ func LibraryFacets(field string) ([]Facet, error) {
 	if libDB == nil {
 		return nil, fmt.Errorf("library not initialized")
 	}
+	if field == "genre" {
+		return genreFacets()
+	}
 	var query string
 	switch field {
 	case "artist":
 		query = "SELECT name, COUNT(DISTINCT track_id) FROM track_artists WHERE name != '' GROUP BY name ORDER BY 2 DESC, 1 ASC LIMIT 2000"
-	case "album", "genre", "year", "album_artist":
+	case "album", "year", "album_artist":
 		query = fmt.Sprintf("SELECT %s, COUNT(*) FROM tracks WHERE %s IS NOT NULL AND %s != '' GROUP BY %s ORDER BY 2 DESC, 1 ASC LIMIT 2000",
 			field, field, field, field)
 	default:
@@ -970,6 +1177,69 @@ func LibraryFacets(field string) ([]Facet, error) {
 	}
 	return out, nil
 }
+
+// AlbumKeyFor exposes the library's album key so callers outside the package
+// can address an album the same way its rows and refs are keyed.
+func AlbumKeyFor(albumArtist, album string) string {
+	return albumKey(albumArtist, album)
+}
+
+// splitGenres splits a multi-genre tag. Only ";" separates values — the
+// same rule artist fields follow — because real genre names contain the
+// other candidates ("Pop/Rock", "Punk / New Wave", "Alternative & Indie").
+func splitGenres(genre string) []string {
+	out := []string{}
+	for _, part := range strings.Split(genre, ";") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// genreFacets lists each genre separately, so a track tagged "Rock; Punk"
+// counts under both rather than creating a bucket per combination.
+func genreFacets() ([]Facet, error) {
+	rows, err := libDB.Query("SELECT genre, COUNT(*) FROM tracks WHERE genre IS NOT NULL AND genre != '' GROUP BY genre")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	display := map[string]string{}
+	for rows.Next() {
+		var genre string
+		var n int
+		if rows.Scan(&genre, &n) != nil {
+			continue
+		}
+		for _, g := range splitGenres(genre) {
+			key := strings.ToLower(g)
+			if _, seen := display[key]; !seen {
+				display[key] = g
+			}
+			counts[key] += n
+		}
+	}
+	out := make([]Facet, 0, len(counts))
+	for key, n := range counts {
+		out = append(out, Facet{Value: display[key], Count: n})
+	}
+	gosort.SliceStable(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Value < out[j].Value
+	})
+	if len(out) > 2000 {
+		out = out[:2000]
+	}
+	return out, nil
+}
+
+// genreMatchExpr matches one genre inside a ";"-separated list, tolerating
+// the spacing variations tags carry ("Rock; Punk", "Rock;Punk").
+const genreMatchExpr = `(';' || REPLACE(REPLACE(genre, '; ', ';'), ' ;', ';') || ';') LIKE ('%;' || ? || ';%')`
 
 func LibraryStatsInfo() (LibStats, error) {
 	var s LibStats
@@ -1269,13 +1539,27 @@ func FindTrackByISRC(isrc string) *LibraryTrack {
 }
 
 // AddAlbumRef links an existing library track into another album's view —
-// the virtual membership behind cross-album dedup.
+// the virtual membership behind cross-album dedup. Refs are keyed by the
+// library's own album key (not the store's album id) so they merge with the
+// album's real entry in the grid and track list even when the album is only
+// partly virtual. No-op when the track already belongs to that album.
 func AddAlbumRef(albumID, album, albumArtist, releaseDate string, trackNo, discNo int, trackID int64) {
-	if libDB == nil || strings.TrimSpace(albumID) == "" || trackID <= 0 {
+	if libDB == nil || trackID <= 0 {
 		return
 	}
-	libDB.Exec(`INSERT OR REPLACE INTO album_refs(album_id, album, album_artist, year, track_no, disc_no, track_id)
-		VALUES(?,?,?,?,?,?,?)`, albumID, album, albumArtist, parseYear(releaseDate), trackNo, discNo, trackID)
+	key := albumKey(albumArtist, album)
+	if key == "" {
+		key = strings.TrimSpace(albumID)
+	}
+	if key == "" {
+		return
+	}
+	var own string
+	if libDB.QueryRow("SELECT album_id FROM tracks WHERE id=?", trackID).Scan(&own) == nil && own == key {
+		return
+	}
+	libDB.Exec(`INSERT OR REPLACE INTO album_refs(album_id, album, album_artist, year, release_date, track_no, disc_no, track_id)
+		VALUES(?,?,?,?,?,?,?,?)`, key, album, albumArtist, parseYear(releaseDate), strings.TrimSpace(releaseDate), trackNo, discNo, trackID)
 }
 
 // DeleteAlbumRefs removes an album's virtual memberships (used when the
@@ -1287,6 +1571,220 @@ func DeleteAlbumRefs(albumID string) error {
 	}
 	_, err := libDB.Exec("DELETE FROM album_refs WHERE album_id=?", albumID)
 	return err
+}
+
+// DeleteAlbumRef drops a single virtual membership (album, track) pair.
+func DeleteAlbumRef(albumID string, trackID int64) {
+	if libDB != nil {
+		libDB.Exec("DELETE FROM album_refs WHERE album_id=? AND track_id=?", albumID, trackID)
+	}
+}
+
+// PurgeArtistArt removes an artist's cached metadata (thumbnail, banner,
+// bio, Spotify match) after the artist is deleted from the library.
+// Fold-aware, so Unicode spelling variants purge together; image files are
+// only removed when no other artist row still references them.
+func PurgeArtistArt(name string) {
+	if libDB == nil || strings.TrimSpace(name) == "" {
+		return
+	}
+	key := artistFoldKey(name)
+	rows, err := libDB.Query("SELECT name, path, banner FROM artist_art")
+	if err != nil {
+		return
+	}
+	type hit struct{ name, img, banner string }
+	hits := []hit{}
+	for rows.Next() {
+		var n, img, banner string
+		if rows.Scan(&n, &img, &banner) == nil && artistFoldKey(n) == key {
+			hits = append(hits, hit{n, img, banner})
+		}
+	}
+	rows.Close()
+	for _, h := range hits {
+		libDB.Exec("DELETE FROM artist_art WHERE name=?", h.name)
+		for _, f := range []string{strings.TrimSpace(h.img), strings.TrimSpace(h.banner)} {
+			if f == "" {
+				continue
+			}
+			var shared int
+			libDB.QueryRow("SELECT COUNT(*) FROM artist_art WHERE path=? OR banner=?", f, f).Scan(&shared)
+			if shared == 0 {
+				os.Remove(f)
+			}
+		}
+	}
+}
+
+// OrganizeTrackRow is the minimal slice of a track the folder organizer
+// needs to compute and apply its correct location.
+type OrganizeTrackRow struct {
+	ID          int64
+	Path        string
+	Album       string
+	AlbumArtist string
+	Year        int
+	// Filename fields: the organizer renames as well as moves, so an edited
+	// track number reaches the file name and not just the tag.
+	Title       string
+	Artist      string
+	TrackNo     int
+	DiscNo      int
+	TotalDiscs  int
+	ISRC        string
+	ReleaseDate string
+}
+
+// TracksForOrganize returns every track's location + album identity.
+func TracksForOrganize() ([]OrganizeTrackRow, error) {
+	return organizeRowsQuery(`SELECT t.id, t.path, t.album, t.album_artist, t.year,
+	COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.track_no,0), COALESCE(t.disc_no,0),
+	COALESCE((SELECT MAX(d.disc_no) FROM tracks d WHERE d.album_id=t.album_id),0),
+	COALESCE(t.isrc,'') FROM tracks t`)
+}
+
+// TracksForOrganizeByIDs is TracksForOrganize for a specific set of tracks —
+// used to re-file just what an edit touched.
+func TracksForOrganizeByIDs(ids []int64) ([]OrganizeTrackRow, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return organizeRowsQuery(`SELECT t.id, t.path, t.album, t.album_artist, t.year,
+	COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.track_no,0), COALESCE(t.disc_no,0),
+	COALESCE((SELECT MAX(d.disc_no) FROM tracks d WHERE d.album_id=t.album_id),0),
+	COALESCE(t.isrc,'') FROM tracks t`+" WHERE t.id IN ("+inPlaceholders(len(ids))+")", args...)
+}
+
+// TrackIDsForPaths maps file paths back to library row ids (case-insensitive,
+// matching the filesystem).
+func TrackIDsForPaths(paths []string) []int64 {
+	out := []int64{}
+	if libDB == nil {
+		return out
+	}
+	for _, p := range paths {
+		var id int64
+		if libDB.QueryRow("SELECT id FROM tracks WHERE path=? COLLATE NOCASE", p).Scan(&id) == nil && id > 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func organizeRowsQuery(q string, args ...any) ([]OrganizeTrackRow, error) {
+	if libDB == nil {
+		return nil, fmt.Errorf("library not initialized")
+	}
+	rows, err := libDB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []OrganizeTrackRow{}
+	for rows.Next() {
+		var t OrganizeTrackRow
+		if rows.Scan(&t.ID, &t.Path, &t.Album, &t.AlbumArtist, &t.Year,
+			&t.Title, &t.Artist, &t.TrackNo, &t.DiscNo, &t.TotalDiscs, &t.ISRC) == nil {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// ExistingFileRow is one indexed file, for "do I already have this?" checks.
+type ExistingFileRow struct {
+	Path string
+	ISRC string
+	Size int64
+}
+
+// TracksForExistenceCheck lists indexed tracks under root (all of them when
+// root is empty). The library database already knows every path and ISRC, so
+// existence checks read from it instead of walking the filesystem. "Under"
+// is cleaned, volume-aware containment: a file in a sibling folder that
+// merely shares the prefix (C:\Music2 for C:\Music) is not "already there".
+func TracksForExistenceCheck(root string) []ExistingFileRow {
+	out := []ExistingFileRow{}
+	if libDB == nil {
+		return out
+	}
+	rows, err := libDB.Query("SELECT path, isrc, size FROM tracks")
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	scoped := strings.TrimSpace(root) != ""
+	rootKey := pathKey(root)
+	for rows.Next() {
+		var r ExistingFileRow
+		if rows.Scan(&r.Path, &r.ISRC, &r.Size) != nil {
+			continue
+		}
+		if scoped && (strings.TrimSpace(r.Path) == "" || !keyWithin(rootKey, pathKey(r.Path))) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// UpdateTrackPath points an existing library row at a file's new location —
+// a move, not a delete+re-add, so ratings/play counts/date-added survive.
+func UpdateTrackPath(id int64, newPath string) {
+	if libDB != nil {
+		libDB.Exec("UPDATE tracks SET path=? WHERE id=?", newPath, id)
+	}
+}
+
+// FinishAlbumDirMove carries album-level art sidecars (cover.jpg etc.) from
+// an emptied album folder to its successor, then removes the leftover folder
+// (and its artist folder when that empties too).
+func FinishAlbumDirMove(oldDir, newDir string) {
+	for _, base := range []string{"cover", "folder", "front"} {
+		for _, ext := range []string{".jpg", ".jpeg", ".png"} {
+			src := filepath.Join(oldDir, base+ext)
+			if _, err := os.Stat(src); err != nil {
+				continue
+			}
+			dst := filepath.Join(newDir, base+ext)
+			if _, err := os.Stat(dst); err == nil {
+				continue // destination already has one
+			}
+			os.Rename(src, dst)
+		}
+	}
+	if removeDirIfDisposable(oldDir) {
+		removeDirIfDisposable(filepath.Dir(oldDir))
+	}
+}
+
+// rekeyAlbumRefs migrates refs stored under the store's album id (v1.2.9 —
+// v1.2.12) to the library album key, so old virtual memberships merge with
+// real album entries like new ones do.
+func rekeyAlbumRefs() {
+	rows, err := libDB.Query("SELECT DISTINCT album_id, album, album_artist FROM album_refs")
+	if err != nil {
+		return
+	}
+	type rk struct{ old, new string }
+	todo := []rk{}
+	for rows.Next() {
+		var id, al, aa string
+		if rows.Scan(&id, &al, &aa) == nil {
+			if key := albumKey(aa, al); key != "" && key != id {
+				todo = append(todo, rk{id, key})
+			}
+		}
+	}
+	rows.Close()
+	for _, r := range todo {
+		libDB.Exec("UPDATE OR REPLACE album_refs SET album_id=? WHERE album_id=?", r.new, r.old)
+	}
 }
 
 func GetAlbumTracks(albumID string) ([]LibraryTrack, error) {
@@ -1421,7 +1919,9 @@ type LibraryFolder struct {
 // roleSchemaVersion bumps whenever artist-role derivation changes (e.g. the
 // first-artist-is-primary rule). A mismatch forces one full tag re-read so
 // existing rows pick up the new rules; unchanged files are skipped otherwise.
-const roleSchemaVersion = 6
+// v7: album keys fold Unicode punctuation (albumKey via normalizeMatch).
+// v8: multi-value GENRE tags are kept whole instead of first-value-only.
+const roleSchemaVersion = 8
 
 func RescanAllFolders(onProgress func(done, total int, current string)) (ScanResult, error) {
 	var agg ScanResult
@@ -1438,19 +1938,33 @@ func RescanAllFolders(onProgress func(done, total int, current string)) (ScanRes
 	if err != nil {
 		return agg, err
 	}
+	// One unavailable folder (an unplugged drive, an offline share) must
+	// neither stop the others nor pass as an empty success: it is reported
+	// in agg.Errors, and only when no folder could be scanned at all does
+	// the rescan fail outright.
+	failed := 0
+	var firstErr error
 	for _, f := range folders {
 		r, err := ScanLibraryFolder(f.Path, force, onProgress)
 		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+			agg.noteError("%s: %v", f.Path, err)
+			continue
+		}
+		agg.merge(r)
+	}
+	if len(folders) > 0 && failed == len(folders) {
+		return agg, fmt.Errorf("no library folder could be scanned: %w", firstErr)
+	}
+	// The forced re-parse only counts as done when it reached every folder;
+	// otherwise the next rescan forces it again.
+	if force && failed == 0 {
+		if _, err := libDB.Exec(fmt.Sprintf("PRAGMA user_version = %d", roleSchemaVersion)); err != nil {
 			return agg, err
 		}
-		agg.Added += r.Added
-		agg.Updated += r.Updated
-		agg.Skipped += r.Skipped
-		agg.Removed += r.Removed
-		agg.Total += r.Total
-	}
-	if force {
-		libDB.Exec(fmt.Sprintf("PRAGMA user_version = %d", roleSchemaVersion))
 	}
 	return agg, nil
 }
@@ -1495,18 +2009,16 @@ func GetLibraryFolders() ([]LibraryFolder, error) {
 		}
 		out = append(out, f)
 	}
-	sep := string(os.PathSeparator)
 	// A root nested inside another root is redundant (the parent already
 	// covers its files) — drop such rows so stray registrations can't pile up.
-	pruned := out[:0]
+	pruned := make([]LibraryFolder, 0, len(out))
 	for _, f := range out {
 		nested := false
-		lf := strings.ToLower(f.Path)
 		for _, other := range out {
-			if other.Path == f.Path {
+			if samePath(other.Path, f.Path) {
 				continue
 			}
-			if strings.HasPrefix(lf, strings.ToLower(other.Path)+sep) {
+			if pathWithin(other.Path, f.Path) {
 				nested = true
 				break
 			}
@@ -1518,9 +2030,37 @@ func GetLibraryFolders() ([]LibraryFolder, error) {
 		pruned = append(pruned, f)
 	}
 	out = pruned
-	for i := range out {
-		libDB.QueryRow("SELECT COUNT(*) FROM tracks WHERE path=? OR path LIKE ?",
-			out[i].Path, out[i].Path+sep+"%").Scan(&out[i].TrackCount)
+	// Count by path containment, not LIKE: a root named "Music_" must not
+	// count "MusicX", and C:\Music must not count C:\Music2.
+	if len(out) > 0 {
+		keys := make([]string, len(out))
+		for i := range out {
+			keys[i] = pathKey(out[i].Path)
+		}
+		trows, err := libDB.Query("SELECT path FROM tracks")
+		if err != nil {
+			return nil, err
+		}
+		defer trows.Close()
+		for trows.Next() {
+			var p string
+			if err := trows.Scan(&p); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(p) == "" {
+				continue
+			}
+			pk := pathKey(p)
+			for i := range out {
+				if strings.TrimSpace(out[i].Path) != "" && keyWithin(keys[i], pk) {
+					out[i].TrackCount++
+					break
+				}
+			}
+		}
+		if err := trows.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -1654,6 +2194,7 @@ func DeleteLibraryTracks(ids []int64) (int, error) {
 		return 0, fmt.Errorf("library not initialized")
 	}
 	deleted := 0
+	var dbErr error
 	dirs := map[string]bool{}
 	for _, id := range ids {
 		var path string
@@ -1664,12 +2205,20 @@ func DeleteLibraryTracks(ids []int64) (int, error) {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 				continue
 			}
+			// Same-stem sidecars (lyrics) were written for this file and are
+			// junk without it — a protected root never gets folder cleanup,
+			// so orphans there would linger forever otherwise.
+			os.Remove(strings.TrimSuffix(path, filepath.Ext(path)) + ".lrc")
 			dirs[filepath.Dir(path)] = true
 		}
-		libDB.Exec("DELETE FROM track_artists WHERE track_id = ?", id)
-		libDB.Exec("DELETE FROM playlist_tracks WHERE track_id = ?", id)
-		libDB.Exec("DELETE FROM album_refs WHERE track_id = ?", id)
-		libDB.Exec("DELETE FROM tracks WHERE id = ?", id)
+		// The cascade takes the track's artists, playlist entries, album
+		// links, match overrides and waveform with it.
+		if _, err := deleteTrackRows([]int64{id}); err != nil {
+			if dbErr == nil {
+				dbErr = err
+			}
+			continue
+		}
 		deleted++
 	}
 	for d := range dirs {
@@ -1679,7 +2228,7 @@ func DeleteLibraryTracks(ids []int64) (int, error) {
 			removeDirIfDisposable(filepath.Dir(d))
 		}
 	}
-	return deleted, nil
+	return deleted, dbErr
 }
 
 // removeDirIfDisposable deletes a directory when it's empty or contains only
@@ -1697,13 +2246,12 @@ func removeDirIfDisposable(dir string) bool {
 }
 
 func isLibraryRoot(dir string) bool {
-	folders, err := GetLibraryFolders()
+	folders, err := libraryFolderPaths()
 	if err != nil {
 		return false
 	}
-	clean := filepath.Clean(dir)
 	for _, f := range folders {
-		if strings.EqualFold(filepath.Clean(f.Path), clean) {
+		if samePath(f, dir) {
 			return true
 		}
 	}
@@ -1725,7 +2273,8 @@ func dirIsDisposable(dir string) bool {
 		ext := strings.ToLower(filepath.Ext(e.Name()))
 		switch ext {
 		case ".jpg", ".jpeg", ".png", ".webp", ".txt", ".lrc", ".nfo", ".m3u8", ".m3u",
-			".cue", ".log", ".accurip", ".sfv", ".md5", ".pdf":
+			".cue", ".log", ".accurip", ".sfv", ".md5", ".pdf",
+			".reapeaks", ".pkf", ".asd": // DAW waveform caches
 			// disposable sidecars
 		default:
 			return false
@@ -1745,14 +2294,12 @@ func EnsureLibraryFolder(path string) (bool, error) {
 	if clean == "" || clean == "." {
 		return false, fmt.Errorf("empty path")
 	}
-	folders, err := GetLibraryFolders()
+	folders, err := libraryFolderPaths()
 	if err != nil {
 		return false, err
 	}
-	sep := string(os.PathSeparator)
 	for _, f := range folders {
-		fp := filepath.Clean(f.Path)
-		if strings.EqualFold(clean, fp) || strings.HasPrefix(strings.ToLower(clean)+sep, strings.ToLower(fp)+sep) {
+		if pathWithin(f, clean) {
 			return false, nil // already covered by this folder
 		}
 	}
@@ -1760,22 +2307,66 @@ func EnsureLibraryFolder(path string) (bool, error) {
 	return err == nil, err
 }
 
-// RemoveLibraryFolder forgets a scanned folder and deletes its tracks from the
-// library (files on disk are untouched). Returns the number of tracks removed.
+// RemoveLibraryFolder forgets a registered library folder and deletes its
+// tracks from the library (files on disk are untouched). Returns the number
+// of tracks removed. One transaction: the folder row, the track rows and
+// (through the cascades) every dependent row go together or not at all.
+// Which tracks belong to the folder is decided by cleaned-path containment,
+// so wildcard characters in the name and sibling folders that merely share
+// a prefix (C:\Music2 for C:\Music) are never touched.
 func RemoveLibraryFolder(path string) (int, error) {
 	if libDB == nil {
 		return 0, fmt.Errorf("library not initialized")
 	}
-	path = filepath.Clean(path)
-	like := path + string(os.PathSeparator) + "%"
-	libDB.Exec("DELETE FROM track_artists WHERE track_id IN (SELECT id FROM tracks WHERE path=? OR path LIKE ?)", path, like)
-	r, err := libDB.Exec("DELETE FROM tracks WHERE path=? OR path LIKE ?", path, like)
-	libDB.Exec("DELETE FROM library_folders WHERE path=?", path)
+	if strings.TrimSpace(path) == "" {
+		return 0, fmt.Errorf("empty path")
+	}
+	folders, err := libraryFolderPaths()
 	if err != nil {
 		return 0, err
 	}
-	n, _ := r.RowsAffected()
-	return int(n), nil
+	// The folder itself, plus any redundant registration nested inside it
+	// (its tracks are removed with the folder's, so it must not linger as
+	// an empty root).
+	var registered []string
+	found := false
+	for _, f := range folders {
+		if samePath(f, path) {
+			found = true
+		}
+		if pathWithin(path, f) {
+			registered = append(registered, f)
+		}
+	}
+	if !found {
+		return 0, fmt.Errorf("not a library folder: %s", path)
+	}
+	tx, err := libDB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() // no-op after a successful commit
+	rows, err := trackRowsUnder(tx, path)
+	if err != nil {
+		return 0, err
+	}
+	ids := make([]int64, len(rows))
+	for i, r := range rows {
+		ids[i] = r.id
+	}
+	n, err := deleteTrackRowsTx(tx, ids)
+	if err != nil {
+		return 0, err
+	}
+	for _, f := range registered {
+		if _, err := tx.Exec("DELETE FROM library_folders WHERE path=?", f); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // GetLibraryAlbumArtists lists the distinct album-artist field values (the main
@@ -1894,22 +2485,23 @@ func GetEmbeddedCover(path string) (string, error) {
 	}
 	coverMu.Unlock()
 
-	data, err := taglib.ReadImage(norm.NFC.String(path))
+	data, err := readEmbeddedImage(path)
 	url := ""
-	if err == nil && len(data) > 0 {
-		mime := "image/jpeg"
-		if imageExtensionFromBytes(data) == ".png" {
-			mime = "image/png"
+	if err == nil && len(data) > 0 && int64(len(data)) <= MaxImageFileBytes {
+		// Validate the embedded image before serving it; the data URL's MIME
+		// type is the validated format's (AUD-004/AUD-019).
+		if _, format, verr := ValidateImageBytes(data); verr == nil {
+			url = imageDataURL(format, data)
 		}
-		url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
-	} else if cover := folderCoverPath(path); cover != "" {
-		// no embedded art — fall back to a sidecar cover.jpg/folder.jpg
-		if fdata, ferr := os.ReadFile(cover); ferr == nil && len(fdata) > 0 {
-			mime := "image/jpeg"
-			if imageExtensionFromBytes(fdata) == ".png" {
-				mime = "image/png"
+	}
+	if url == "" {
+		if cover := folderCoverPath(path); cover != "" {
+			// no embedded art — fall back to a sidecar cover.jpg/folder.jpg
+			if fdata, ferr := ReadLocalImageBytes(cover, MaxImageFileBytes); ferr == nil && len(fdata) > 0 {
+				if _, format, verr := ValidateImageBytes(fdata); verr == nil {
+					url = imageDataURL(format, fdata)
+				}
 			}
-			url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(fdata)
 		}
 	}
 	coverMu.Lock()
@@ -1997,9 +2589,105 @@ func RemoveMissingTracks() (int, error) {
 		}
 	}
 	rows.Close()
-	for _, id := range gone {
-		libDB.Exec("DELETE FROM tracks WHERE id=?", id)
-		libDB.Exec("DELETE FROM track_artists WHERE track_id=?", id)
+	return deleteTrackRows(gone)
+}
+
+// MaxDiscForAlbum is how many discs an album actually has on disk. Used to
+// decide whether a disc number belongs in a filename: on a single-disc album
+// every track is disc 1 and saying so adds nothing.
+func MaxDiscForAlbum(albumID string) int {
+	if libDB == nil || strings.TrimSpace(albumID) == "" {
+		return 0
 	}
-	return len(gone), nil
+	var max int
+	if libDB.QueryRow("SELECT COALESCE(MAX(disc_no),0) FROM tracks WHERE album_id=?", albumID).Scan(&max) != nil {
+		return 0
+	}
+	return max
+}
+
+// isContainedIn reports whether resolved is inside root after both are cleaned
+// and symlinks resolved. The precise check rejects ".." and "../*" without
+// rejecting a legitimate component that happens to start with "..".
+func isContainedIn(root, resolved string) bool {
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// resolveForContainment resolves a path through symlinks for containment
+// checking. For existing paths, EvalSymlinks resolves the full chain. For
+// paths that don't exist yet (new files), it resolves the nearest existing
+// parent and appends the remaining components — a symlink in the parent
+// directory is still caught.
+func resolveForContainment(path string) string {
+	cleaned := filepath.Clean(path)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err == nil {
+		return resolved
+	}
+	// Path doesn't exist. Walk up to find the nearest existing ancestor.
+	dir := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	for dir != cleaned {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(resolved, base)
+		}
+		base = filepath.Join(filepath.Base(dir), base)
+		cleaned = dir
+		dir = filepath.Dir(dir)
+	}
+	return filepath.Clean(path)
+}
+
+// ResolveForContainment is the exported form of resolveForContainment.
+// Used by the serve-mode authoritative root system.
+func ResolveForContainment(path string) string { return resolveForContainment(path) }
+
+// IsContainedIn is the exported form of isContainedIn.
+// Used by the serve-mode authoritative root system.
+func IsContainedIn(root, resolved string) bool { return isContainedIn(root, resolved) }
+
+// PathIsUnderLibraryRoot reports whether path is inside one of the registered
+// library folders. Uses filepath.EvalSymlinks + filepath.Rel for symlink-safe,
+// volume-aware containment — a symlink or junction under a library root that
+// resolves outside it is caught. C:\Music2 is not inside C:\Music. Returns the
+// matching root if contained, "" otherwise.
+func PathIsUnderLibraryRoot(path string) string {
+	if libDB == nil || strings.TrimSpace(path) == "" {
+		return ""
+	}
+	resolved := resolveForContainment(path)
+	rows, err := libDB.Query("SELECT path FROM library_folders")
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var root string
+		if rows.Scan(&root) != nil {
+			continue
+		}
+		rootResolved := resolveForContainment(root)
+		if isContainedIn(rootResolved, resolved) {
+			return root
+		}
+	}
+	return ""
+}
+
+// PathIsUnderConfiguredRoot reports whether a path is inside a library root
+// or the app's config directory. Symlink/junction-safe.
+func PathIsUnderConfiguredRoot(path string) bool {
+	if PathIsUnderLibraryRoot(path) != "" {
+		return true
+	}
+	appDir, err := GetAppDir()
+	if err != nil {
+		return false
+	}
+	return isContainedIn(resolveForContainment(appDir), resolveForContainment(path))
 }

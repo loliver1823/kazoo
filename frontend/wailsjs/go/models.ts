@@ -440,6 +440,11 @@ export namespace backend {
 	    position?: number;
 	    service?: string;
 	    apply_folder?: boolean;
+	    playlist_name?: string;
+	    playlist_owner?: string;
+	    source?: string;
+	    fallback_from?: string;
+	    fallback_reason?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new DownloadItem(source);
@@ -478,6 +483,11 @@ export namespace backend {
 	        this.position = source["position"];
 	        this.service = source["service"];
 	        this.apply_folder = source["apply_folder"];
+	        this.playlist_name = source["playlist_name"];
+	        this.playlist_owner = source["playlist_owner"];
+	        this.source = source["source"];
+	        this.fallback_from = source["fallback_from"];
+	        this.fallback_reason = source["fallback_reason"];
 	    }
 	}
 	export class DownloadQueueInfo {
@@ -494,6 +504,7 @@ export namespace backend {
 	    cooldown_secs: number;
 	    cooldown_message: string;
 	    paused: boolean;
+	    persist_error?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new DownloadQueueInfo(source);
@@ -514,6 +525,7 @@ export namespace backend {
 	        this.cooldown_secs = source["cooldown_secs"];
 	        this.cooldown_message = source["cooldown_message"];
 	        this.paused = source["paused"];
+	        this.persist_error = source["persist_error"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -714,6 +726,79 @@ export namespace backend {
 	        this.already_exists = source["already_exists"];
 	    }
 	}
+	export class GenreAuditRow {
+	    trackId: number;
+	    path: string;
+	    title: string;
+	    artist: string;
+	    albumArtist: string;
+	    album: string;
+	    isrc: string;
+	    current: string;
+	    proposed: string;
+	    issue: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new GenreAuditRow(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.trackId = source["trackId"];
+	        this.path = source["path"];
+	        this.title = source["title"];
+	        this.artist = source["artist"];
+	        this.albumArtist = source["albumArtist"];
+	        this.album = source["album"];
+	        this.isrc = source["isrc"];
+	        this.current = source["current"];
+	        this.proposed = source["proposed"];
+	        this.issue = source["issue"];
+	    }
+	}
+	export class GenreAuditReport {
+	    scanned: number;
+	    flagged: number;
+	    repaired: number;
+	    cleared: number;
+	    unfixed: number;
+	    byIssue: Record<string, number>;
+	    rows: GenreAuditRow[];
+	
+	    static createFrom(source: any = {}) {
+	        return new GenreAuditReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.scanned = source["scanned"];
+	        this.flagged = source["flagged"];
+	        this.repaired = source["repaired"];
+	        this.cleared = source["cleared"];
+	        this.unfixed = source["unfixed"];
+	        this.byIssue = source["byIssue"];
+	        this.rows = this.convertValues(source["rows"], GenreAuditRow);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
 	export class HeaderDownloadResponse {
 	    success: boolean;
 	    message: string;
@@ -1181,6 +1266,14 @@ export namespace backend {
 	    bitDepth: number;
 	    sampleRate: number;
 	    releaseDate: string;
+	    albumArtist: string;
+	    coverLarge: string;
+	    trackNumber: number;
+	    discNumber: number;
+	    totalTracks: number;
+	    totalDiscs: number;
+	    copyright: string;
+	    publisher: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new QobuzSearchTrack(source);
@@ -1199,6 +1292,14 @@ export namespace backend {
 	        this.bitDepth = source["bitDepth"];
 	        this.sampleRate = source["sampleRate"];
 	        this.releaseDate = source["releaseDate"];
+	        this.albumArtist = source["albumArtist"];
+	        this.coverLarge = source["coverLarge"];
+	        this.trackNumber = source["trackNumber"];
+	        this.discNumber = source["discNumber"];
+	        this.totalTracks = source["totalTracks"];
+	        this.totalDiscs = source["totalDiscs"];
+	        this.copyright = source["copyright"];
+	        this.publisher = source["publisher"];
 	    }
 	}
 	export class QualityRequest {
@@ -1313,6 +1414,8 @@ export namespace backend {
 	    skipped: number;
 	    removed: number;
 	    total: number;
+	    errors?: string[];
+	    errorCount?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new ScanResult(source);
@@ -1325,6 +1428,8 @@ export namespace backend {
 	        this.skipped = source["skipped"];
 	        this.removed = source["removed"];
 	        this.total = source["total"];
+	        this.errors = source["errors"];
+	        this.errorCount = source["errorCount"];
 	    }
 	}
 	export class SearchResult {
@@ -1680,6 +1785,8 @@ export namespace main {
 	    include_track_number?: boolean;
 	    audio_format?: string;
 	    relative_path?: string;
+	    playlist_name?: string;
+	    playlist_owner?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new CheckFileExistenceRequest(source);
@@ -1707,6 +1814,8 @@ export namespace main {
 	        this.include_track_number = source["include_track_number"];
 	        this.audio_format = source["audio_format"];
 	        this.relative_path = source["relative_path"];
+	        this.playlist_name = source["playlist_name"];
+	        this.playlist_owner = source["playlist_owner"];
 	    }
 	}
 	export class CheckFileExistenceResult {
@@ -1999,6 +2108,24 @@ export namespace main {
 	        this.position = source["position"];
 	        this.use_album_track_number = source["use_album_track_number"];
 	        this.disc_number = source["disc_number"];
+	    }
+	}
+	export class OrganizeResult {
+	    moved: number;
+	    skipped: number;
+	    deep: number;
+	    errors?: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new OrganizeResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.moved = source["moved"];
+	        this.skipped = source["skipped"];
+	        this.deep = source["deep"];
+	        this.errors = source["errors"];
 	    }
 	}
 	export class ResampleAudioRequest {

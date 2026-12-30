@@ -7,10 +7,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, } from "
 import { Save, RotateCcw, ArrowRight, MonitorCog, FolderCog, Router, FolderLock, Plus, Trash2, ExternalLink, PlugZap, Download, Tags } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
-import { getSettings, getSettingsWithDefaults, saveSettings, resetToDefaultSettings, applyThemeMode, applyFont, getFontOptions, parseGoogleFontUrl, loadGoogleFontUrl, loadCustomFonts, saveCustomFonts, TEMPLATE_VARIABLES, DEFAULT_SETTINGS, sanitizeAutoOrder, type Settings as SettingsType, type FontFamily, type CustomFontFamily, type ExistingFileCheckMode, } from "@/lib/settings";
+import { getSettings, getSettingsWithDefaults, saveSettings, resetToDefaultSettings, applyThemeMode, applyFont, getFontOptions, parseGoogleFontUrl, loadGoogleFontUrl, loadCustomFonts, saveCustomFonts, settingsErrorMessage, TEMPLATE_VARIABLES, DEFAULT_SETTINGS, sanitizeAutoOrder, type Settings as SettingsType, type FontFamily, type CustomFontFamily, type ExistingFileCheckMode, } from "@/lib/settings";
 import { FormatEditor } from "@/components/FormatEditor";
 import { themes, applyTheme } from "@/lib/themes";
 import { OpenConfigFolder, CheckCustomTidalAPI, CheckCustomQobuzAPI, EnsureLibraryFolder } from "../../wailsjs/go/main/App";
+import { useServeCapabilities } from "@/lib/serve-mode";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { openExternal } from "@/lib/utils";
 import { ApiStatusTab } from "./ApiStatusTab";
@@ -21,6 +22,7 @@ interface SettingsPageProps {
 }
 type CustomTidalApiStatus = "idle" | "checking" | "online" | "offline";
 export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: SettingsPageProps) {
+    const caps = useServeCapabilities();
     const [savedSettings, setSavedSettings] = useState<SettingsType>(getSettings());
     const [tempSettings, setTempSettings] = useState<SettingsType>(savedSettings);
     const [isDark, setIsDark] = useState(document.documentElement.classList.contains("dark"));
@@ -81,10 +83,15 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
         const loadDefaults = async () => {
             const currentSettings = getSettings();
             if (!currentSettings.downloadPath) {
-                const settingsWithDefaults = await getSettingsWithDefaults();
-                setSavedSettings(settingsWithDefaults);
-                setTempSettings(settingsWithDefaults);
-                await saveSettings(settingsWithDefaults);
+                try {
+                    const settingsWithDefaults = await getSettingsWithDefaults();
+                    await saveSettings(settingsWithDefaults);
+                    setSavedSettings(settingsWithDefaults);
+                    setTempSettings(settingsWithDefaults);
+                }
+                catch (error) {
+                    toast.error(`Failed to save the default music folder: ${settingsErrorMessage(error)}`);
+                }
             }
         };
         loadDefaults();
@@ -99,7 +106,15 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
     }, []);
     const handleSave = async () => {
         const pathChanged = tempSettings.downloadPath !== savedSettings.downloadPath;
-        await saveSettings(tempSettings);
+        try {
+            await saveSettings(tempSettings);
+        }
+        catch (error) {
+            // Nothing was written. Keep the edits (still unsaved, so leaving
+            // the page still warns) and say so — never "Settings saved".
+            toast.error(`Failed to save settings: ${settingsErrorMessage(error)}`);
+            return;
+        }
         const persistedSettings = getSettings();
         setSavedSettings(persistedSettings);
         setTempSettings(persistedSettings);
@@ -116,7 +131,15 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
         }
     };
     const handleReset = async () => {
-        const defaultSettings = await resetToDefaultSettings();
+        let defaultSettings: SettingsType;
+        try {
+            defaultSettings = await resetToDefaultSettings();
+        }
+        catch (error) {
+            setShowResetConfirm(false);
+            toast.error(`Failed to reset settings: ${settingsErrorMessage(error)}`);
+            return;
+        }
         setTempSettings(defaultSettings);
         setSavedSettings(defaultSettings);
         applyThemeMode(defaultSettings.themeMode);
@@ -139,7 +162,14 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
         const customFonts = existingIndex >= 0
             ? existingFonts.map((font, index) => index === existingIndex ? parsedAddFont : font)
             : [...existingFonts, parsedAddFont];
-        const savedCustomFonts = await saveCustomFonts(customFonts);
+        let savedCustomFonts: Awaited<ReturnType<typeof saveCustomFonts>>;
+        try {
+            savedCustomFonts = await saveCustomFonts(customFonts);
+        }
+        catch (error) {
+            toast.error(`Failed to save font: ${settingsErrorMessage(error)}`);
+            return;
+        }
         setSavedSettings((prev) => ({ ...prev, customFonts: savedCustomFonts }));
         setTempSettings((prev) => ({
             ...prev,
@@ -151,7 +181,14 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
     };
     const handleDeleteCustomFont = async (fontValue: CustomFontFamily) => {
         const customFonts = (tempSettings.customFonts || []).filter((font) => font.value !== fontValue);
-        const savedCustomFonts = await saveCustomFonts(customFonts);
+        let savedCustomFonts: Awaited<ReturnType<typeof saveCustomFonts>>;
+        try {
+            savedCustomFonts = await saveCustomFonts(customFonts);
+        }
+        catch (error) {
+            toast.error(`Failed to delete font: ${settingsErrorMessage(error)}`);
+            return;
+        }
         const shouldResetSavedFont = savedSettings.fontFamily === fontValue;
         const shouldResetTempFont = tempSettings.fontFamily === fontValue;
         const nextSavedSettings: SettingsType = {
@@ -166,7 +203,13 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
             fontFamily: shouldResetTempFont ? "google-sans" : prev.fontFamily,
         }));
         if (shouldResetSavedFont) {
-            await saveSettings(nextSavedSettings);
+            try {
+                await saveSettings(nextSavedSettings);
+            }
+            catch (error) {
+                toast.error(`Font deleted, but switching back to the default font failed: ${settingsErrorMessage(error)}`);
+                return;
+            }
         }
         toast.success("Font deleted");
     };
@@ -177,7 +220,13 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
             ...persistedSettings,
             customTidalApi: normalizedValue,
         };
-        await saveSettings(nextSavedSettings);
+        try {
+            await saveSettings(nextSavedSettings);
+        }
+        catch (error) {
+            toast.error(`Failed to save the API instance: ${settingsErrorMessage(error)}`);
+            return;
+        }
         const nextSavedState = getSettings();
         setSavedSettings(nextSavedState);
         setTempSettings((prev) => ({
@@ -192,7 +241,13 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
             ...persistedSettings,
             customQobuzApi: normalizedValue,
         };
-        await saveSettings(nextSavedSettings);
+        try {
+            await saveSettings(nextSavedSettings);
+        }
+        catch (error) {
+            toast.error(`Failed to save the API instance: ${settingsErrorMessage(error)}`);
+            return;
+        }
         const nextSavedState = getSettings();
         setSavedSettings(nextSavedState);
         setTempSettings((prev) => ({
@@ -251,6 +306,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
       <div className="flex items-center justify-between shrink-0">
         <h1 className="text-2xl font-bold">Settings</h1>
         <div className="flex gap-2">
+          {caps.folderOpen && (
           <Button variant="outline" onClick={async () => {
             try {
                 await OpenConfigFolder();
@@ -262,6 +318,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
             <FolderLock className="h-4 w-4"/>
             Open Config Folder
           </Button>
+          )}
           <Button variant="outline" onClick={() => setShowResetConfirm(true)} className="gap-1.5">
             <RotateCcw className="h-4 w-4"/>
             Reset to Default
@@ -381,6 +438,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                 </Label>
               </div>
 
+              {caps.selfUpdate && (
               <div className="flex items-center gap-3 pt-2">
                 <Switch id="auto-check-updates" checked={tempSettings.autoCheckUpdates !== false} onCheckedChange={(checked) => setTempSettings((prev) => ({
                 ...prev,
@@ -394,6 +452,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                   Check now
                 </Button>
               </div>
+              )}
             </div>
 
             <div className="space-y-4 md:pl-8">
@@ -638,10 +697,6 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
               <Label htmlFor="separate-album-filename" className="text-sm cursor-pointer font-normal">Separate Filename</Label>
               <Switch id="separate-album-filename" checked={tempSettings.useSeparateAlbumFilename} onCheckedChange={(checked) => setTempSettings((prev) => ({ ...prev, useSeparateAlbumFilename: checked }))}/>
             </div>);
-            const folderSingleTrackToggle = (<div className="flex items-center gap-2">
-              <Label htmlFor="apply-folder-single-track" className="text-sm cursor-pointer font-normal">Single Track</Label>
-              <Switch id="apply-folder-single-track" checked={tempSettings.applyFolderToSingleTrack} onCheckedChange={(checked) => setTempSettings((prev) => ({ ...prev, applyFolderToSingleTrack: checked }))}/>
-            </div>);
             return (<div className="space-y-6">
               <FormatEditor tokens={TEMPLATE_VARIABLES} fields={[
                     ...(tempSettings.useSeparateAlbumFilename ? [
@@ -650,7 +705,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                     ] : [
                         { title: "Filename", titleAccessory: separateToggle, value: tempSettings.filenameTemplate, defaultValue: DEFAULT_SETTINGS.filenameTemplate, suffix: ".flac", placeholder: "{track}. {artist} - {title}", column: "left" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, filenameTemplate: next })) },
                     ]),
-                    { title: "Folder Structure", titleAccessory: folderSingleTrackToggle, value: tempSettings.folderTemplate, defaultValue: DEFAULT_SETTINGS.folderTemplate, suffix: "/", placeholder: "{album_artist}/{album}", column: "right" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, folderTemplate: next })) },
+                    { title: "Folder Structure", value: tempSettings.folderTemplate, defaultValue: DEFAULT_SETTINGS.folderTemplate, suffix: "/", placeholder: "{album_artist}/[{year}] {album}", column: "right" as const, onChange: (next: string) => setTempSettings((prev) => ({ ...prev, folderTemplate: next })) },
                 ]}/>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 lg:gap-8 items-start border-t pt-6">
@@ -713,6 +768,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                 </Label>
               </div>
 
+              {caps.logExport && (
               <div className="flex items-center gap-3">
                 <Switch id="export-logs-file" checked={tempSettings.exportLogsFile} onCheckedChange={(checked) => setTempSettings((prev) => ({
                 ...prev,
@@ -722,8 +778,10 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                   Generate Failed Logs
                 </Label>
               </div>
+              )}
             </div>
 
+            {caps.m3uExport && (
             <div className="space-y-4 lg:pl-0">
               <h3 className="text-sm font-semibold text-muted-foreground">M3U8 Playlist</h3>
 
@@ -737,6 +795,7 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                 </Label>
               </div>
             </div>
+            )}
               </div>
             </div>);
         })()}

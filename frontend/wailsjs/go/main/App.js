@@ -14,8 +14,12 @@ export function AddTracksToPlaylist(arg1, arg2) {
   return window['go']['main']['App']['AddTracksToPlaylist'](arg1, arg2);
 }
 
-export function ApplyUpdate(arg1) {
-  return window['go']['main']['App']['ApplyUpdate'](arg1);
+export function ApplyUpdate() {
+  return window['go']['main']['App']['ApplyUpdate']();
+}
+
+export function AuditLibraryGenres() {
+  return window['go']['main']['App']['AuditLibraryGenres']();
 }
 
 export function CancelAllQueuedItems() {
@@ -258,6 +262,10 @@ export function GetCommonMetadata(arg1) {
   return window['go']['main']['App']['GetCommonMetadata'](arg1);
 }
 
+export function GetCommunityBreakStatuses() {
+  return window['go']['main']['App']['GetCommunityBreakStatuses']();
+}
+
 export function GetConfigPath() {
   return window['go']['main']['App']['GetConfigPath']();
 }
@@ -344,6 +352,10 @@ export function GetLibraryTracks(arg1) {
 
 export function GetLibraryTracksByIDs(arg1) {
   return window['go']['main']['App']['GetLibraryTracksByIDs'](arg1);
+}
+
+export function GetPendingVerification() {
+  return window['go']['main']['App']['GetPendingVerification']();
 }
 
 export function GetPlaylistTracks(arg1) {
@@ -462,6 +474,10 @@ export function MatchSpotifyPlaylist(arg1) {
   return window['go']['main']['App']['MatchSpotifyPlaylist'](arg1);
 }
 
+export function MaterializeAlbumRef(arg1, arg2) {
+  return window['go']['main']['App']['MaterializeAlbumRef'](arg1, arg2);
+}
+
 export function OpenConfigFolder() {
   return window['go']['main']['App']['OpenConfigFolder']();
 }
@@ -474,8 +490,20 @@ export function OpenSpotifyPlaylist(arg1) {
   return window['go']['main']['App']['OpenSpotifyPlaylist'](arg1);
 }
 
+export function OrganizeLibraryFolders() {
+  return window['go']['main']['App']['OrganizeLibraryFolders']();
+}
+
+export function PreviewLibraryOrganize(arg1) {
+  return window['go']['main']['App']['PreviewLibraryOrganize'](arg1);
+}
+
 export function PreviewRenameFiles(arg1, arg2) {
   return window['go']['main']['App']['PreviewRenameFiles'](arg1, arg2);
+}
+
+export function PurgeArtistArt(arg1) {
+  return window['go']['main']['App']['PurgeArtistArt'](arg1);
 }
 
 export function Quit() {
@@ -500,6 +528,10 @@ export function ReadImageAsBase64(arg1) {
 
 export function ReadTextFile(arg1) {
   return window['go']['main']['App']['ReadTextFile'](arg1);
+}
+
+export function ReconcileLibraryGenres() {
+  return window['go']['main']['App']['ReconcileLibraryGenres']();
 }
 
 export function RefreshArtistMetadata(arg1) {
@@ -540,6 +572,10 @@ export function RenameFilesByMetadata(arg1, arg2) {
 
 export function RenamePlaylist(arg1, arg2) {
   return window['go']['main']['App']['RenamePlaylist'](arg1, arg2);
+}
+
+export function RepairLibraryGenres(arg1) {
+  return window['go']['main']['App']['RepairLibraryGenres'](arg1);
 }
 
 export function RequeueDownloadItems(arg1) {
@@ -680,6 +716,10 @@ export function SkipDownloadItem(arg1, arg2) {
 
 export function StartServe(arg1) {
   return window['go']['main']['App']['StartServe'](arg1);
+}
+
+export function SubmitVerificationGrant(arg1) {
+  return window['go']['main']['App']['SubmitVerificationGrant'](arg1);
 }
 
 export function SyncSpotifyPlaylist(arg1) {

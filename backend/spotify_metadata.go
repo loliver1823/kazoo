@@ -232,15 +232,16 @@ type apiAlbumResponse struct {
 		TotalCount int `json:"totalCount"`
 	} `json:"discs"`
 	Tracks []struct {
-		ID         string   `json:"id"`
-		Name       string   `json:"name"`
-		Artists    string   `json:"artists"`
-		ArtistIds  []string `json:"artistIds"`
-		Duration   string   `json:"duration"`
-		Plays      string   `json:"plays"`
-		UPC        string   `json:"upc,omitempty"`
-		IsExplicit bool     `json:"is_explicit"`
-		DiscNumber int      `json:"disc_number"`
+		ID          string   `json:"id"`
+		Name        string   `json:"name"`
+		Artists     string   `json:"artists"`
+		ArtistIds   []string `json:"artistIds"`
+		ArtistNames []string `json:"artistNames"`
+		Duration    string   `json:"duration"`
+		Plays       string   `json:"plays"`
+		UPC         string   `json:"upc,omitempty"`
+		IsExplicit  bool     `json:"is_explicit"`
+		DiscNumber  int      `json:"disc_number"`
 	} `json:"tracks"`
 }
 
@@ -261,6 +262,7 @@ type apiPlaylistResponse struct {
 		Title       string   `json:"title"`
 		Artist      string   `json:"artist"`
 		ArtistIds   []string `json:"artistIds"`
+		ArtistNames []string `json:"artistNames"`
 		Plays       string   `json:"plays"`
 		Status      string   `json:"status"`
 		Album       string   `json:"album"`
@@ -626,7 +628,7 @@ func (c *SpotifyMetadataClient) fetchTrackComposerWithClient(ctx context.Context
 
 	separator := strings.TrimSpace(c.Separator)
 	if separator == "" {
-		separator = ", "
+		separator = strings.TrimSpace(ArtistFieldSeparator)
 	}
 
 	return strings.Join(composerNames, separator), nil
@@ -1030,6 +1032,27 @@ func (c *SpotifyMetadataClient) fetchArtistDiscography(ctx context.Context, pars
 	return &result, nil
 }
 
+// artistsDataFrom pairs each artist ID with the name fetched from the same
+// Spotify item (names[i] belongs to ids[i]). Names are never re-split from
+// the joined credit text, so a comma inside a name ("Chunk! No, Captain
+// Chunk!") cannot shift a link onto the wrong artist. A missing name stays
+// empty and the UI falls back to the credit text.
+func artistsDataFrom(ids, names []string) []ArtistSimple {
+	out := make([]ArtistSimple, 0, len(ids))
+	for i, id := range ids {
+		name := ""
+		if len(names) == len(ids) {
+			name = strings.TrimSpace(names[i])
+		}
+		out = append(out, ArtistSimple{
+			ID:          id,
+			Name:        name,
+			ExternalURL: fmt.Sprintf("https://open.spotify.com/artist/%s", id),
+		})
+	}
+	return out
+}
+
 func (c *SpotifyMetadataClient) formatTrackData(raw *apiTrackResponse) TrackResponse {
 	durationMS := parseDuration(raw.Duration)
 
@@ -1052,7 +1075,7 @@ func (c *SpotifyMetadataClient) formatTrackData(raw *apiTrackResponse) TrackResp
 			artistURL = fmt.Sprintf("https://open.spotify.com/artist/%s", trimmedID)
 		}
 		artistName := ""
-		artistNames := splitAndCleanArtists(raw.Artists)
+		artistNames := SplitArtistField(raw.Artists)
 		if index < len(artistNames) {
 			artistName = artistNames[index]
 		}
@@ -1164,14 +1187,7 @@ func (c *SpotifyMetadataClient) formatAlbumData(raw *apiAlbumResponse, callback 
 			artistURL = fmt.Sprintf("https://open.spotify.com/artist/%s", artistID)
 		}
 
-		artistsData := make([]ArtistSimple, 0, len(item.ArtistIds))
-		for _, id := range item.ArtistIds {
-			artistsData = append(artistsData, ArtistSimple{
-				ID:          id,
-				Name:        "",
-				ExternalURL: fmt.Sprintf("https://open.spotify.com/artist/%s", id),
-			})
-		}
+		artistsData := artistsDataFrom(item.ArtistIds, item.ArtistNames)
 
 		tracks = append(tracks, AlbumTrackMetadata{
 			SpotifyID:   item.ID,
@@ -1235,14 +1251,7 @@ func (c *SpotifyMetadataClient) formatPlaylistData(raw *apiPlaylistResponse, cal
 			artistURL = fmt.Sprintf("https://open.spotify.com/artist/%s", artistID)
 		}
 
-		artistsData := make([]ArtistSimple, 0, len(item.ArtistIds))
-		for _, id := range item.ArtistIds {
-			artistsData = append(artistsData, ArtistSimple{
-				ID:          id,
-				Name:        "",
-				ExternalURL: fmt.Sprintf("https://open.spotify.com/artist/%s", id),
-			})
-		}
+		artistsData := artistsDataFrom(item.ArtistIds, item.ArtistNames)
 
 		tracks = append(tracks, AlbumTrackMetadata{
 			SpotifyID:   item.ID,
@@ -1359,6 +1368,17 @@ func (c *SpotifyMetadataClient) formatArtistDiscographyData(ctx context.Context,
 				return
 			}
 
+			// The release owns its album artist, not whoever's page we are
+			// browsing. A discography includes records the artist only
+			// guests on, and stamping the browsed name here would file
+			// Bilmuri's single under A Day To Remember and give the guest a
+			// folder they don't own. Fall back to the browsed artist only
+			// when the release lists no artist of its own.
+			albumArtist := strings.TrimSpace(albumData.Artists)
+			if albumArtist == "" {
+				albumArtist = raw.Name
+			}
+
 			tracks := make([]AlbumTrackMetadata, 0, len(albumData.Tracks))
 			albumExplicit := false
 			for idx, tr := range albumData.Tracks {
@@ -1374,21 +1394,14 @@ func (c *SpotifyMetadataClient) formatArtistDiscographyData(ctx context.Context,
 					artistURL = fmt.Sprintf("https://open.spotify.com/artist/%s", artistID)
 				}
 
-				artistsData := make([]ArtistSimple, 0, len(tr.ArtistIds))
-				for _, id := range tr.ArtistIds {
-					artistsData = append(artistsData, ArtistSimple{
-						ID:          id,
-						Name:        "",
-						ExternalURL: fmt.Sprintf("https://open.spotify.com/artist/%s", id),
-					})
-				}
+				artistsData := artistsDataFrom(tr.ArtistIds, tr.ArtistNames)
 
 				tracks = append(tracks, AlbumTrackMetadata{
 					SpotifyID:   tr.ID,
 					Artists:     tr.Artists,
 					Name:        tr.Name,
 					AlbumName:   albumData.Name,
-					AlbumArtist: raw.Name,
+					AlbumArtist: albumArtist,
 					AlbumType:   "album",
 					DurationMS:  durationMS,
 					Images:      albumData.Cover,
@@ -1525,18 +1538,6 @@ func cleanPathParts(path string) []string {
 	raw := strings.Split(path, "/")
 	parts := make([]string, 0, len(raw))
 	for _, part := range raw {
-		if part != "" {
-			parts = append(parts, part)
-		}
-	}
-	return parts
-}
-
-func splitAndCleanArtists(artists string) []string {
-	raw := regexp.MustCompile(`\s*[;,]\s*`).Split(strings.TrimSpace(artists), -1)
-	parts := make([]string, 0, len(raw))
-	for _, part := range raw {
-		part = strings.TrimSpace(part)
 		if part != "" {
 			parts = append(parts, part)
 		}

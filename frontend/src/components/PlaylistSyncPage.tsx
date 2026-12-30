@@ -10,26 +10,17 @@ import { backend } from "../../wailsjs/go/models";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import { playQueue, toPlayerTrack } from "@/lib/player";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
-import { plural } from "@/lib/utils";
+import { joinArtistField, plural } from "@/lib/utils";
 import { useDownload } from "@/hooks/useDownload";
 import type { TrackMetadata } from "@/types/api";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "@/components/ui/context-menu";
 import { FindLibraryArtistName, FindLibraryAlbum } from "../../wailsjs/go/main/App";
-import { openLibraryArtist, openLibraryAlbum } from "@/components/LibraryPage";
+import { openLibraryArtist, openLibraryAlbum, takePendingPlaylistUrl } from "@/lib/page-links";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
 
 type Synced = backend.SyncedPlaylist;
 type Detail = backend.SyncedPlaylistDetail;
 type Match = backend.MatchedTrack;
-
-// Other views (search results, profile playlists, On Spotify cards) land here:
-// stash the playlist URL, then tell App to switch to the Playlist Sync page.
-// Opening is metadata-style — retrieved and cached, NOT added to the sync list.
-let pendingOpenUrl: string | null = null;
-export function openSpotifyPlaylistView(url: string) {
-    pendingOpenUrl = url;
-    window.dispatchEvent(new CustomEvent("kazoo:open-playlist-sync"));
-}
 
 function fmtDuration(ms: number): string {
     const s = Math.round(ms / 1000);
@@ -47,12 +38,15 @@ export function PlaylistSyncPage() {
     const [fromExternal, setFromExternal] = useState(false);
     const [loadingDetail, setLoadingDetail] = useState(false);
     const [resyncing, setResyncing] = useState(false);
-    const { handleDownloadTrack, handleDownloadSelected, isDownloading, downloadingTrack } = useDownload();
+    const { handleDownloadPlaylistTrack, handleDownloadSelected, isDownloading, downloadingTrack } = useDownload();
 
     const loadList = async () => {
         try { setPlaylists(await ListSyncedPlaylists() || []); }
         catch { /* library not ready yet */ }
     };
+    // loadList sets state only after its await; the rule treats every setState
+    // reachable from an effect as synchronous.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     useEffect(() => { loadList(); }, []);
 
     const openDetail = async (id: number) => {
@@ -66,9 +60,8 @@ export function PlaylistSyncPage() {
     // were already mounted when it was pushed).
     useEffect(() => {
         const consume = () => {
-            if (pendingOpenUrl != null) {
-                const u = pendingOpenUrl;
-                pendingOpenUrl = null;
+            const u = takePendingPlaylistUrl();
+            if (u != null) {
                 setFromExternal(true);
                 setDetail(null);
                 setLoadingDetail(true);
@@ -150,16 +143,18 @@ export function PlaylistSyncPage() {
     const refToTrackMeta = (m: Match): TrackMetadata => ({
         spotify_id: m.ref.spotifyId,
         name: m.ref.name,
-        artists: (m.ref.artistNames || []).join(", "),
+        artists: joinArtistField(m.ref.artistNames || []),
         album_name: m.ref.album,
         duration_ms: m.ref.durationMs,
     } as unknown as TrackMetadata);
 
     const downloadOne = (m: Match) => {
+        if (!detail) return;
         // Clicking while something downloads enqueues it (shared chain).
-        handleDownloadTrack(
-            m.ref.spotifyId, m.ref.name, (m.ref.artistNames || []).join(", "), m.ref.album,
-            m.ref.spotifyId, detail?.playlist.name, m.ref.durationMs,
+        // Playlist context (AUD-005) with ";"-joined artists (AUD-011).
+        handleDownloadPlaylistTrack(
+            { name: detail.playlist.name, owner: detail.playlist.owner },
+            { id: m.ref.spotifyId, name: m.ref.name, artists: joinArtistField(m.ref.artistNames || []), album: m.ref.album, durationMs: m.ref.durationMs },
         );
     };
 
@@ -206,6 +201,7 @@ export function PlaylistSyncPage() {
             missing.map(refToTrackMeta),
             detail.playlist.name,
             false,
+            { name: detail.playlist.name, owner: detail.playlist.owner },
         );
     };
 

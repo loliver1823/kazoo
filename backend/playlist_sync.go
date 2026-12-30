@@ -51,7 +51,7 @@ func extractPlaylistID(url string) string {
 func fetchPlaylistRefs(url string) (name, owner, cover string, refs []SpotifyTrackRef, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
-	data, err := GetFilteredSpotifyData(ctx, url, false, time.Second, ", ", nil)
+	data, err := GetFilteredSpotifyData(ctx, url, false, time.Second, ArtistFieldSeparator, nil)
 	if err != nil {
 		return "", "", "", nil, err
 	}
@@ -66,25 +66,27 @@ func fetchPlaylistRefs(url string) (name, owner, cover string, refs []SpotifyTra
 	}
 	refs = make([]SpotifyTrackRef, 0, len(payload.TrackList))
 	for _, t := range payload.TrackList {
-		var artists []string
-		for _, a := range strings.Split(t.Artists, ",") {
-			if a = strings.TrimSpace(a); a != "" {
-				artists = append(artists, a)
-			}
-		}
-		refs = append(refs, SpotifyTrackRef{
-			SpotifyID:   t.SpotifyID,
-			Name:        t.Name,
-			ArtistNames: artists,
-			Album:       t.AlbumName,
-			DurationMs:  int64(t.DurationMS),
-			AlbumID:     t.AlbumID,
-			ArtistID:    t.ArtistID,
-		})
+		refs = append(refs, SpotifyTrackRefFromPlaylistTrack(t))
 	}
 	// formatPlaylistData maps the playlist title into Owner.Name and the owner
 	// into Owner.DisplayName.
 	return payload.PlaylistInfo.Owner.Name, payload.PlaylistInfo.Owner.DisplayName, payload.PlaylistInfo.Cover, refs, nil
+}
+
+// SpotifyTrackRefFromPlaylistTrack turns one fetched playlist row into a
+// match ref. The row was fetched with ArtistFieldSeparator, so splitting it
+// with SplitArtistField recovers exactly the credited names: a comma inside
+// a name ("Chunk! No, Captain Chunk!") stays part of that name.
+func SpotifyTrackRefFromPlaylistTrack(t AlbumTrackMetadata) SpotifyTrackRef {
+	return SpotifyTrackRef{
+		SpotifyID:   t.SpotifyID,
+		Name:        t.Name,
+		ArtistNames: SplitArtistField(t.Artists),
+		Album:       t.AlbumName,
+		DurationMs:  int64(t.DurationMS),
+		AlbumID:     t.AlbumID,
+		ArtistID:    t.ArtistID,
+	}
 }
 
 // SyncSpotifyPlaylist fetches a playlist and adds it to Playlist Sync.
@@ -161,42 +163,69 @@ func syncPlaylistSnapshot(url string, markSynced bool) (SyncedPlaylist, error) {
 			have++
 		}
 	}
+	return persistPlaylistSnapshot(spotifyID, url, name, owner, cover, refs, have, markSynced)
+}
 
+// persistPlaylistSnapshot stores a playlist's parent row (name, counts,
+// sync time) and its complete track list as ONE transaction. Every
+// statement is checked; the first failure rolls everything back, so the
+// previous snapshot stays intact and no partial snapshot or count is ever
+// reported as saved. The returned playlist reflects the committed state.
+func persistPlaylistSnapshot(spotifyID, url, name, owner, cover string, refs []SpotifyTrackRef, have int, markSynced bool) (out SyncedPlaylist, err error) {
+	if libDB == nil {
+		return out, fmt.Errorf("library not initialised")
+	}
 	now := time.Now().Unix()
 	syncedVal := 0
 	if markSynced {
 		syncedVal = 1
 	}
+	tx, err := libDB.Begin()
+	if err != nil {
+		return out, err
+	}
+	defer func() {
+		if err != nil {
+			tx.Rollback()
+			out = SyncedPlaylist{}
+		}
+	}()
 	// A browse-cache refresh (synced=0) must never unpin an explicitly
 	// synced playlist — keep the higher of the two flags.
-	if _, err := libDB.Exec(`INSERT INTO synced_playlists(spotify_id, url, name, owner, cover, total, have_count, last_synced, synced)
+	if _, err = tx.Exec(`INSERT INTO synced_playlists(spotify_id, url, name, owner, cover, total, have_count, last_synced, synced)
 		VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(spotify_id) DO UPDATE SET url=excluded.url, name=excluded.name, owner=excluded.owner,
 			cover=excluded.cover, total=excluded.total, have_count=excluded.have_count, last_synced=excluded.last_synced,
 			synced=MAX(synced_playlists.synced, excluded.synced)`,
 		spotifyID, url, name, owner, cover, len(refs), have, now, syncedVal); err != nil {
-		return out, err
+		return out, fmt.Errorf("saving playlist: %w", err)
 	}
 	var id int64
 	var syncedOut int
-	if err := libDB.QueryRow("SELECT id, synced FROM synced_playlists WHERE spotify_id = ?", spotifyID).Scan(&id, &syncedOut); err != nil {
-		return out, err
+	if err = tx.QueryRow("SELECT id, synced FROM synced_playlists WHERE spotify_id = ?", spotifyID).Scan(&id, &syncedOut); err != nil {
+		return out, fmt.Errorf("saving playlist: %w", err)
 	}
-
-	tx, err := libDB.Begin()
+	if _, err = tx.Exec("DELETE FROM synced_playlist_tracks WHERE playlist_id = ?", id); err != nil {
+		return out, fmt.Errorf("replacing playlist tracks: %w", err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO synced_playlist_tracks(playlist_id, pos, spotify_id, name, artists, album, duration_ms, album_id, artist_id)
+		VALUES(?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
-		return out, err
+		return out, fmt.Errorf("replacing playlist tracks: %w", err)
 	}
-	tx.Exec("DELETE FROM synced_playlist_tracks WHERE playlist_id = ?", id)
+	defer stmt.Close()
 	for i, r := range refs {
-		artistsJSON, _ := json.Marshal(r.ArtistNames)
-		tx.Exec(`INSERT INTO synced_playlist_tracks(playlist_id, pos, spotify_id, name, artists, album, duration_ms, album_id, artist_id)
-			VALUES(?,?,?,?,?,?,?,?,?)`, id, i, r.SpotifyID, r.Name, string(artistsJSON), r.Album, r.DurationMs, r.AlbumID, r.ArtistID)
+		var artistsJSON []byte
+		if artistsJSON, err = json.Marshal(r.ArtistNames); err != nil {
+			return out, fmt.Errorf("playlist track %d: %w", i+1, err)
+		}
+		if _, err = stmt.Exec(id, i, r.SpotifyID, r.Name, string(artistsJSON), r.Album, r.DurationMs, r.AlbumID, r.ArtistID); err != nil {
+			return out, fmt.Errorf("saving playlist track %d: %w", i+1, err)
+		}
 	}
-	if err := tx.Commit(); err != nil {
-		return out, err
+	if err = tx.Commit(); err != nil {
+		return out, fmt.Errorf("committing playlist snapshot: %w", err)
 	}
-
 	return SyncedPlaylist{ID: id, SpotifyID: spotifyID, URL: url, Name: name, Owner: owner,
 		Cover: cover, Total: len(refs), HaveCount: have, LastSynced: now, Synced: syncedOut == 1}, nil
 }
@@ -311,13 +340,11 @@ func ResyncSyncedPlaylist(id int64) (SyncedPlaylist, error) {
 	return syncPlaylistSnapshot(p.URL, false)
 }
 
-// RemoveSyncedPlaylist deletes a synced playlist and its stored tracks.
+// RemoveSyncedPlaylist deletes a synced playlist and its stored tracks. The
+// tracks go with the parent row (ON DELETE CASCADE), in one statement.
 func RemoveSyncedPlaylist(id int64) error {
 	if libDB == nil {
 		return fmt.Errorf("library not initialised")
-	}
-	if _, err := libDB.Exec("DELETE FROM synced_playlist_tracks WHERE playlist_id = ?", id); err != nil {
-		return err
 	}
 	_, err := libDB.Exec("DELETE FROM synced_playlists WHERE id = ?", id)
 	return err

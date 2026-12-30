@@ -18,22 +18,25 @@ import (
 // closing the app mid-batch is safe, and restarts resume automatically.
 
 type runnerSettings struct {
-	downloader              string
-	autoOrder               []string
-	downloadPath            string
-	folderTemplate          string
-	filenameTemplate        string
-	albumFilenameTemplate   string
-	useSeparateAlbumFile    bool
-	applyFolderToSingle     bool
-	trackNumber             bool
-	useFirstArtistOnly      bool
-	useSingleGenre          bool
-	embedGenre              bool
-	embedLyrics             bool
-	embedMaxQualityCover    bool
-	saveCover               bool
-	autoDownloadLyrics      bool
+	downloader            string
+	autoOrder             []string
+	downloadPath          string
+	folderTemplate        string
+	filenameTemplate      string
+	albumFilenameTemplate string
+	useSeparateAlbumFile  bool
+	trackNumber           bool
+	useFirstArtistOnly    bool
+	useSingleGenre        bool
+	embedGenre            bool
+	embedLyrics           bool
+	embedMaxQualityCover  bool
+	saveCover             bool
+	autoDownloadLyrics    bool
+	// Playlist downloads: own folder at the root, and whether its name
+	// carries the owner ("Road Trip, alice").
+	createPlaylistFolder    bool
+	playlistOwnerFolderName bool
 	customTidalAPI          string
 	customQobuzAPI          string
 }
@@ -72,17 +75,20 @@ func sanitizeOrder(order string) []string {
 func (a *App) loadRunnerSettings() runnerSettings {
 	m, err := a.LoadSettings()
 	if err != nil || m == nil {
-		m = map[string]interface{}{}
+		// Sanitizing an empty map fills the naming defaults, so a missing or
+		// unreadable config still files downloads into the library layout.
+		m = backend.SanitizeSettingsMap(map[string]interface{}{})
 	}
 	rs := runnerSettings{
-		downloader:            settingsString(m, "downloader", "auto"),
-		autoOrder:             sanitizeOrder(settingsString(m, "autoOrder", "tidal-qobuz-amazon")),
-		downloadPath:          settingsString(m, "downloadPath", ""),
+		downloader:   settingsString(m, "downloader", "auto"),
+		autoOrder:    sanitizeOrder(settingsString(m, "autoOrder", "tidal-qobuz-amazon")),
+		downloadPath: settingsString(m, "downloadPath", ""),
+		// Absent keys were filled by SanitizeSettingsMap; a stored "" is a
+		// deliberate "no subfolder" and must not be replaced by the default.
 		folderTemplate:        settingsString(m, "folderTemplate", ""),
-		filenameTemplate:      settingsString(m, "filenameTemplate", "{title}"),
-		albumFilenameTemplate: settingsString(m, "albumFilenameTemplate", ""),
+		filenameTemplate:      settingsString(m, "filenameTemplate", backend.DefaultFilenameTemplate),
+		albumFilenameTemplate: settingsString(m, "albumFilenameTemplate", backend.DefaultAlbumFilenameTemplate),
 		useSeparateAlbumFile:  settingsBool(m, "useSeparateAlbumFilename", false),
-		applyFolderToSingle:   settingsBool(m, "applyFolderToSingleTrack", false),
 		trackNumber:           settingsBool(m, "trackNumber", false),
 		useFirstArtistOnly:    settingsBool(m, "useFirstArtistOnly", false),
 		useSingleGenre:        settingsBool(m, "useSingleGenre", false),
@@ -91,6 +97,9 @@ func (a *App) loadRunnerSettings() runnerSettings {
 		embedMaxQualityCover:  settingsBool(m, "embedMaxQualityCover", false),
 		saveCover:             settingsBool(m, "saveCover", false),
 		autoDownloadLyrics:    settingsBool(m, "autoDownloadLyrics", true),
+		// Defaults match the frontend's (lib/settings.ts).
+		createPlaylistFolder:    settingsBool(m, "createPlaylistFolder", true),
+		playlistOwnerFolderName: settingsBool(m, "playlistOwnerFolderName", false),
 	}
 	if v := settingsString(m, "customTidalApi", ""); strings.HasPrefix(strings.TrimSpace(v), "https://") {
 		rs.customTidalAPI = strings.TrimRight(strings.TrimSpace(v), "/")
@@ -101,13 +110,60 @@ func (a *App) loadRunnerSettings() runnerSettings {
 	return rs
 }
 
+// firstArtist returns the primary (first) credited artist. Only ";" splits a
+// multi-artist field — real band names contain commas ("Chunk! No, Captain
+// Chunk!"), ampersands and slashes, so splitting on those mangles them.
+// It is backend.GetFirstArtist, so folders (here) and file names (the
+// downloaders) can never pick different primary artists.
 func firstArtist(artists string) string {
-	for _, sep := range []string{";", ","} {
-		if i := strings.Index(artists, sep); i >= 0 {
-			return strings.TrimSpace(artists[:i])
+	return backend.GetFirstArtist(artists)
+}
+
+// isExplicitSourcePin reports whether the source was chosen outright, in
+// which case no other source is tried. Two cases qualify: the Source
+// dropdown pinning a service, and a Qobuz-native search result (qobuz_
+// pseudo-ISRC), which has no Spotify ID to look up anywhere else.
+//
+// A service stamped from the quality badge is deliberately NOT a pin — it
+// is the preferred first attempt, so "best quality" never turns into "no
+// download" when that source can't actually serve the track.
+func isExplicitSourcePin(itemService, itemISRC, configuredDownloader string) bool {
+	if strings.HasPrefix(strings.ToLower(itemISRC), "qobuz_") {
+		return true
+	}
+	return itemService == "" && configuredDownloader != "auto"
+}
+
+// deliveryNote says how a successful download relates to the quality badge
+// (AUD-006: auto mode falls back, but says so). preferred is the badge's
+// source ("" when there was no badge), delivered the source that produced
+// the file, badgeErr why the badge source could not deliver. A fallback
+// returns the badge source and that reason; otherwise both are empty.
+func deliveryNote(preferred, delivered, badgeErr string) (fallbackFrom, reason string) {
+	if preferred == "" || strings.EqualFold(preferred, delivered) {
+		return "", ""
+	}
+	if strings.TrimSpace(badgeErr) == "" {
+		badgeErr = "not available from that source"
+	}
+	return strings.ToLower(preferred), badgeErr
+}
+
+// buildSourceOrder puts the preferred source (the one the quality badge
+// showed) first, then the configured order with that source removed so
+// nothing is attempted twice. Best quality leads; the rest are the safety
+// net for when it can't actually deliver the track.
+func buildSourceOrder(preferred string, autoOrder []string) []string {
+	order := make([]string, 0, len(autoOrder)+1)
+	if preferred != "" {
+		order = append(order, preferred)
+	}
+	for _, svc := range autoOrder {
+		if !strings.EqualFold(svc, preferred) {
+			order = append(order, svc)
 		}
 	}
-	return strings.TrimSpace(artists)
+	return order
 }
 
 func categoryLabel(albumType string) string {
@@ -127,17 +183,31 @@ func categoryLabel(albumType string) string {
 // {album_artist} {title} {isrc} {track} {total_tracks} {total_discs} {year}
 // {date} {playlist}. Slashes inside values become spaces; each rendered
 // segment is sanitized for the filesystem.
+// reEmptyBrackets: leftovers when a token rendered empty — "[] Album" from
+// "[{year}] {album}" with no year.
+var reEmptyBrackets = regexp.MustCompile(`\[\s*\]|\(\s*\)|\{\s*\}`)
+
 func renderFolderTemplate(tpl string, values map[string]string) []string {
 	if strings.TrimSpace(tpl) == "" {
 		return nil
 	}
 	out := tpl
 	for k, v := range values {
+		// Folders belong to the PRIMARY artist. A collaboration credited to
+		// "A; B" must land in A's folder, not a combined "A; B" folder —
+		// the library still knows both own the release. ({artists} stays
+		// full for anyone who explicitly wants every name.)
+		if k == "artist" || k == "album_artist" {
+			v = firstArtist(v)
+		}
+		// Fold Unicode punctuation so tag-spelling variants (blink‐182 vs
+		// blink-182) can't split one artist across look-alike folders.
+		v = backend.FoldPunctuation(v)
 		out = strings.ReplaceAll(out, "{"+k+"}", strings.ReplaceAll(v, "/", " "))
 	}
 	segs := []string{}
 	for _, part := range strings.Split(out, "/") {
-		part = strings.TrimSpace(part)
+		part = strings.TrimSpace(reEmptyBrackets.ReplaceAllString(part, ""))
 		if part == "" {
 			continue
 		}
@@ -177,16 +247,20 @@ func ensureCooldownClock(msg string) {
 
 // backfillItemMetadata fills gaps from a single-track Spotify fetch so the
 // folder template and tags always have album artist / release date / number.
-func (a *App) backfillItemMetadata(item *backend.DownloadItem) {
+func (a *App) backfillItemMetadata(parent context.Context, item *backend.DownloadItem) {
 	if item.SpotifyID == "" {
 		return
 	}
-	if item.ReleaseDate != "" && item.TrackNo > 0 && item.AlbumArtist != "" && item.Category != "" {
+	// A missing disc count matters too: it decides whether {disc} shows,
+	// and the existence check must use the same count the download will.
+	if item.ReleaseDate != "" && item.TrackNo > 0 && item.AlbumArtist != "" && item.Category != "" && item.TotalDiscs > 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
-	data, err := backend.GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+item.SpotifyID, false, 0, ", ", nil)
+	// Semicolon-joined: these strings feed firstArtist (folders) and the tag
+	// writer, both of which split on ";" only.
+	data, err := backend.GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+item.SpotifyID, false, 0, backend.ArtistFieldSeparator, nil)
 	if err != nil {
 		return
 	}
@@ -257,13 +331,60 @@ func (a *App) backfillItemMetadata(item *backend.DownloadItem) {
 	}
 }
 
+// playlistFolderName is the name a playlist's downloads file under and the
+// value of the {playlist} token: the playlist name, plus ", <owner>" when
+// the owner setting is on and the owner differs from the name. Mirrors
+// buildPlaylistFolderName in frontend/src/lib/playlist.ts.
+func playlistFolderName(name, owner string, includeOwner bool) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	owner = strings.TrimSpace(owner)
+	if !includeOwner || owner == "" || strings.EqualFold(owner, name) {
+		return name
+	}
+	return name + ", " + owner
+}
+
+// folderTemplateOrganizes reports whether the folder template already files
+// downloads into folders of their own.
+func folderTemplateOrganizes(tpl string) bool {
+	for _, tok := range []string{"{album}", "{album_artist}", "{artist}", "{playlist}"} {
+		if strings.Contains(tpl, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// playlistGetsOwnFolder is the folder-precedence rule for playlist
+// downloads, shared with the cover and lyrics downloads
+// (playlistGetsOwnFolder in frontend/src/lib/playlist.ts; one table of
+// cases pins both): "<root>/<playlist>" when "Create playlist folder" is on
+// and the folder template does not organize the files itself.
+func playlistGetsOwnFolder(createPlaylistFolder bool, folderTemplate, playlistFolder string) bool {
+	return createPlaylistFolder && playlistFolder != "" && !folderTemplateOrganizes(folderTemplate)
+}
+
 // resolveItemOutputDir computes the destination folder from settings + item.
+//
+// Folder precedence, the single definition for queued audio:
+//  1. the download root;
+//  2. the playlist's own folder, when playlistGetsOwnFolder says so;
+//  3. the folder template, with {playlist} = the playlist folder name.
 func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, displayArtist, displayAlbumArtist string) (outputDir string, trackForTemplate int) {
 	outputDir = rs.downloadPath
-	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != "" && (item.ApplyFolder || rs.applyFolderToSingle)
+	// Everything files into its template folder — nothing lands loose at the
+	// download root just because it was queued as a single.
+	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != ""
 	trackForTemplate = item.Position
 	if hasSubfolder && item.TrackNo > 0 {
 		trackForTemplate = item.TrackNo
+	}
+	playlist := playlistFolderName(item.PlaylistName, item.PlaylistOwner, rs.playlistOwnerFolderName)
+	if playlistGetsOwnFolder(rs.createPlaylistFolder, rs.folderTemplate, playlist) {
+		outputDir = filepath.Join(outputDir, backend.SanitizeFilename(strings.ReplaceAll(playlist, "/", " ")))
 	}
 	if !hasSubfolder {
 		return outputDir, trackForTemplate
@@ -288,7 +409,7 @@ func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, display
 		"total_discs":  fmt.Sprintf("%d", item.TotalDiscs),
 		"year":         year,
 		"date":         item.ReleaseDate,
-		"playlist":     "",
+		"playlist":     playlist,
 	}
 	for _, seg := range renderFolderTemplate(rs.folderTemplate, values) {
 		outputDir = filepath.Join(outputDir, seg)
@@ -311,42 +432,108 @@ func (a *App) runDownloadQueue() {
 			time.Sleep(time.Duration(sleep) * time.Second)
 			continue
 		}
-		item, ok := backend.ClaimNextQueued()
+		item, ctx, end, ok := backend.ClaimNextQueued()
 		if !ok {
 			time.Sleep(1200 * time.Millisecond)
 			continue
 		}
-		a.processQueueItem(item)
+		a.processQueueItem(ctx, item)
+		// Only now is the item's flow over: a removal waiting on it may
+		// drop the row.
+		end()
 	}
 }
 
-func (a *App) processQueueItem(item backend.DownloadItem) {
-	// Cross-album recording dedup: if this exact recording (same ISRC)
-	// already lives in the library under another album, link it into this
-	// album instead of downloading a second copy. Different versions
-	// (remix/live/re-record) carry different ISRCs and are never deduped.
+// firstLine keeps a failure reason to one readable line in the phase log.
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	// The downloaders' generic wrappers say nothing a queue note needs and
+	// push the actual reason past the cut ("Download failed: failed to get
+	// download URL: zarz verification failed: …").
+	for trimmed := true; trimmed; {
+		trimmed = false
+		for _, prefix := range []string{"Download failed: ", "failed to get download URL: "} {
+			if len(s) > len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+				s, trimmed = strings.TrimSpace(s[len(prefix):]), true
+			}
+		}
+	}
+	if s == "" {
+		return "no reason given"
+	}
+	// Cut by characters, not bytes, so a multi-byte character ("—") is never
+	// split into invalid UTF-8.
+	if runes := []rune(s); len(runes) > 120 {
+		s = string(runes[:117]) + "..."
+	}
+	return s
+}
+
+// processQueueItem runs one claimed item. ctx is cancelled when the row is
+// removed (see backend/download_cancel.go); the flow then stops without
+// producing or reporting a file.
+func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
+	// Phase timings: "preparing" stalls are invisible without them.
+	// KAZOO_DEBUG=1 to see where an item's startup latency goes.
+	phaseStart := time.Now()
+	lastPhase := phaseStart
+	phase := func(name string) {
+		now := time.Now()
+		backend.Dbgf("queue[%s] %s: %dms (total %dms)\n", item.TrackName, name,
+			now.Sub(lastPhase).Milliseconds(), now.Sub(phaseStart).Milliseconds())
+		lastPhase = now
+	}
+
+	if ctx.Err() != nil {
+		return // removed before it started
+	}
+
+	// Cross-album recording dedup: if this exact recording (same ISRC) is
+	// already in the library, copy that file into this album and retag the
+	// copy rather than downloading it a second time. The download is what's
+	// expensive (rate limits, scheduled breaks) — the bytes are already on
+	// disk. Copying keeps every album folder self-contained, so the library
+	// reads correctly in other players too, not just in Kazoo. Different
+	// versions (remix/live/re-record) carry different ISRCs and never dedupe.
 	if item.AlbumID != "" {
 		isrc := strings.TrimSpace(item.ISRC)
 		if !strings.HasPrefix(strings.ToLower(isrc), "qobuz_") {
 			if isrc == "" && item.SpotifyID != "" {
 				isrc = backend.ResolveTrackISRC(item.SpotifyID)
 			}
-			if t := backend.FindTrackByISRC(isrc); t != nil {
-				if t.AlbumID != item.AlbumID {
-					backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
+			if t := backend.FindTrackByISRC(isrc); t != nil && ctx.Err() == nil {
+				// Record the membership first: it carries this album's
+				// track/disc position, which the copy is retagged from.
+				backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
+				from := t.Album
+				if from == "" {
+					from = "another album"
 				}
-				note := "Same recording already in library"
-				if t.Album != "" {
-					note = "Same recording already in library on “" + t.Album + "” — linked to this album"
+				if path, err := a.MaterializeAlbumRef(backend.AlbumKeyFor(item.AlbumArtist, item.AlbumName), t.ID); err == nil {
+					backend.SkipDownloadItemWithNote(item.ID, path,
+						"Already in library on “"+from+"” — copied here instead of downloading again")
+				} else {
+					// Copy failed (permissions, disk, name clash): the link
+					// still stands, so the track shows up in the album.
+					backend.Dbgf("dedup copy failed, keeping link: %v\n", err)
+					backend.SkipDownloadItemWithNote(item.ID, t.Path,
+						"Already in library on “"+from+"” — linked to this album")
 				}
-				backend.SkipDownloadItemWithNote(item.ID, t.Path, note)
 				a.emit("library:changed", map[string]any{"kind": "albumref"})
 				return
 			}
 		}
 	}
+	phase("dedup-check")
 	rs := a.loadRunnerSettings()
-	a.backfillItemMetadata(&item)
+	a.backfillItemMetadata(ctx, &item)
+	phase("metadata-backfill")
+	if ctx.Err() != nil {
+		return // removed while preparing; nothing was produced
+	}
 
 	displayArtist := item.ArtistName
 	if displayArtist == "" {
@@ -365,7 +552,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	}
 
 	outputDir, trackForTemplate := resolveItemOutputDir(rs, &item, displayArtist, displayAlbumArtist)
-	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != "" && (item.ApplyFolder || rs.applyFolderToSingle)
+	playlistName := playlistFolderName(item.PlaylistName, item.PlaylistOwner, rs.playlistOwnerFolderName)
+	// Everything files into its template folder — nothing lands loose at the
+	// download root just because it was queued as a single.
+	hasSubfolder := strings.TrimSpace(rs.folderTemplate) != ""
 	filenameFormat := rs.filenameTemplate
 	if item.ApplyFolder && rs.useSeparateAlbumFile && strings.TrimSpace(rs.albumFilenameTemplate) != "" {
 		filenameFormat = rs.albumFilenameTemplate
@@ -393,7 +583,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			FilenameFormat:      filenameFormat,
 			IncludeTrackNumber:  rs.trackNumber,
 			AudioFormat:         "flac",
+			PlaylistName:        playlistName,
+			PlaylistOwner:       item.PlaylistOwner,
 		}})
+		phase("exists-check")
 		if len(checks) > 0 && checks[0].Exists {
 			backend.SkipDownloadItem(item.ID, checks[0].FilePath)
 			return
@@ -433,6 +626,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		SaveCover:            rs.saveCover,
 		TidalAPIURL:          rs.customTidalAPI,
 		QobuzAPIURL:          rs.customQobuzAPI,
+		// Filename tokens only ({playlist}, {creator}): the folder is
+		// already decided by resolveItemOutputDir.
+		PlaylistName:  playlistName,
+		PlaylistOwner: item.PlaylistOwner,
 	}
 	if item.TrackName != "" && displayArtist != "" {
 		baseReq.Query = item.TrackName + " " + displayArtist
@@ -444,12 +641,22 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	}
 
 	tryService := func(svc, serviceURL string) DownloadResponse {
+		phase("start-download:" + svc)
 		req := baseReq
 		req.Service = svc
 		req.ServiceURL = serviceURL
+		req.QueueAttempt = true // the runner sets the final status
 		resp, err := a.DownloadTrack(req)
 		if err != nil && resp.Error == "" {
 			resp.Error = err.Error()
+		}
+		// Say which happened. A single "download-done" on both paths makes a
+		// failed track read as a success in the log, which is how a whole
+		// batch lost to a server break looked like a clean run.
+		if resp.Success {
+			phase("download-ok:" + svc)
+		} else {
+			phase("download-failed:" + svc + " (" + firstLine(resp.Error) + ")")
 		}
 		return resp
 	}
@@ -481,10 +688,22 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		backend.FailDownloadItem(item.ID, msg)
 	}
 
-	if service != "auto" {
+	explicitPin := isExplicitSourcePin(item.Service, item.ISRC, rs.downloader)
+	if explicitPin && service != "auto" {
 		resp := tryService(service, "")
+		if resp.Success && !resp.AlreadyExists {
+			backend.SetItemDelivery(item.ID, strings.ToLower(service), "", "")
+		}
 		finish(resp, resp.Error, 1)
 		return
+	}
+	// Otherwise the stamped service is the quality badge's source — a
+	// preference, not a pin. It goes first (that's the quality you were
+	// shown, and it costs no probe), but a source that fails must never
+	// sink the download while another one has the track.
+	preferred := ""
+	if service != "auto" {
+		preferred = strings.ToLower(service)
 	}
 
 	// Auto: walk the source order; songlink URLs fetched lazily only when a
@@ -496,7 +715,7 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			return
 		}
 		urlsFetched = true
-		client := backend.NewSongLinkClient()
+		client := backend.NewSongLinkClientContext(ctx) // stops if the row is removed
 		if u, err := client.GetAllURLsFromSpotify(item.SpotifyID, ""); err == nil {
 			urls = u
 		}
@@ -527,51 +746,58 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 			probed = true
 		case <-time.After(12 * time.Second):
 			backend.Dbgln("badge-source probe timed out, using source order")
+		case <-ctx.Done():
+			return // removed while probing
 		}
+		phase("badge-probe")
 		if probed && probe.err == nil && probe.q.Found && probe.q.Source != "" {
-			q := probe.q
-			svc := strings.ToLower(q.Source)
-			serviceURL := ""
-			if svc == "tidal" || svc == "amazon" {
-				ensureURLs()
-				if urls != nil {
-					if svc == "tidal" {
-						serviceURL = urls.TidalURL
-					} else {
-						serviceURL = urls.AmazonURL
-					}
-				}
-			}
-			backend.Dbgf("auto: downloading from badge source %s (%s)\n", q.Source, q.Label)
-			resp := tryService(svc, serviceURL)
-			finish(resp, resp.Error, 1)
-			return
+			backend.Dbgf("auto: badge source %s (%s)\n", probe.q.Source, probe.q.Label)
+			preferred = strings.ToLower(probe.q.Source)
 		}
 	}
 
+	order := buildSourceOrder(preferred, rs.autoOrder)
+
 	lastErr := ""
+	badgeErr := ""        // why the badge's source could not deliver (AUD-006)
+	var attempts []string // "source: reason" for each failed source, in order
 	tried := 0
 	var lastResp DownloadResponse
-	for _, svc := range rs.autoOrder {
+	for _, svc := range order {
 		serviceURL := ""
 		switch svc {
-		case "tidal":
+		case "tidal", "amazon":
+			// A songlink URL saves a lookup, but its absence doesn't mean
+			// the source lacks the track — each downloader can resolve a
+			// Spotify ID itself (Amazon via its own ISRC search, which finds
+			// releases songlink doesn't map). Skipping on a missing URL made
+			// a source look exhausted when it was never asked.
 			ensureURLs()
-			if urls == nil || urls.TidalURL == "" {
-				continue
+			if urls != nil {
+				if svc == "tidal" {
+					serviceURL = urls.TidalURL
+				} else {
+					serviceURL = urls.AmazonURL
+				}
 			}
-			serviceURL = urls.TidalURL
-		case "amazon":
-			ensureURLs()
-			if urls == nil || urls.AmazonURL == "" {
-				continue
+			if serviceURL == "" && item.SpotifyID == "" {
+				if strings.EqualFold(svc, preferred) {
+					badgeErr = "no link to that source for this track"
+				}
+				continue // nothing to resolve from
 			}
-			serviceURL = urls.AmazonURL
 		}
 		tried++
 		resp := tryService(svc, serviceURL)
 		lastResp = resp
 		if resp.Success || resp.Cancelled {
+			if resp.Success && !resp.AlreadyExists {
+				fallbackFrom, reason := deliveryNote(preferred, svc, badgeErr)
+				if fallbackFrom != "" {
+					phase("fallback:" + fallbackFrom + "->" + svc)
+				}
+				backend.SetItemDelivery(item.ID, svc, fallbackFrom, reason)
+			}
 			finish(resp, "", tried)
 			return
 		}
@@ -579,6 +805,10 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 		if lastErr == "" {
 			lastErr = resp.Message
 		}
+		if strings.EqualFold(svc, preferred) {
+			badgeErr = firstLine(lastErr)
+		}
+		attempts = append(attempts, svc+": "+firstLine(lastErr))
 		if isCooldownError(lastErr) {
 			// Park it and let the runner loop wait the break out.
 			ensureCooldownClock(lastErr)
@@ -589,6 +819,11 @@ func (a *App) processQueueItem(item backend.DownloadItem) {
 	if tried == 0 {
 		lastResp = DownloadResponse{Success: false}
 		lastErr = "No matching sources found"
+	}
+	if len(attempts) > 1 {
+		// Every source's reason, not just the last one: "tidal: preview
+		// download" says more than the final "amazon: 404" alone.
+		lastErr = strings.Join(attempts, " · ")
 	}
 	finish(lastResp, lastErr, tried)
 }

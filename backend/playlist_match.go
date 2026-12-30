@@ -55,6 +55,13 @@ func normalizeMatch(s string) string {
 	return strings.TrimSpace(reNormMatch.ReplaceAllString(s, " "))
 }
 
+// FoldPunctuation maps Unicode punctuation variants to ASCII (blink‐182 →
+// blink-182) without touching case or spacing — for user-visible names like
+// folder paths, so one artist never splits into look-alike folders.
+func FoldPunctuation(s string) string {
+	return matchCharFolder.Replace(s)
+}
+
 // Greedy from the first opening bracket to a closing bracket at the end, so
 // nested qualifiers ("[International Version (Explicit)]") strip whole.
 var reTrailBracket = regexp.MustCompile(`\s*[(\[].*[)\]]\s*$`)

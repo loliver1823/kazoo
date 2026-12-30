@@ -3,6 +3,8 @@ package backend
 import (
 	"archive/tar"
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 
 	"fmt"
 	"io"
@@ -13,7 +15,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ulikunitz/xz"
@@ -320,14 +321,6 @@ func IsFFprobeInstalled() (bool, error) {
 }
 
 func IsFFmpegInstalled() (bool, error) {
-	// Android can't run FFmpeg at all: apps may only execute code shipped
-	// inside the APK, so a downloaded binary would be blocked by the OS.
-	// Report "nothing to install" — everything essential (downloads,
-	// tagging, FLAC playback) is pure Go; transcode/waveform/converter
-	// features degrade gracefully at point of use.
-	if runtime.GOOS == "android" {
-		return true, nil
-	}
 	if _, err := GetFFmpegPath(); err != nil {
 		return false, nil
 	}
@@ -415,9 +408,61 @@ func getFFmpegDownloadURLs() ([]string, []string, error) {
 	}
 }
 
+// maxFFmpegDownloadBytes is the maximum size for a single FFmpeg archive.
+// FFmpeg zips are typically 30-60 MB; this caps at 150 MB.
+const maxFFmpegDownloadBytes = 150 * 1024 * 1024
+
+// ffmpegDownloadTimeout bounds the entire download+extract operation.
+const ffmpegDownloadTimeout = 10 * time.Minute
+
+// FFmpegRemoteInstallEnabled controls whether FFmpeg can be downloaded and
+// installed at runtime. Every archive is checked against ffmpegPinnedSHA256
+// before extraction (AUD-002), so a replaced or tampered upstream asset is
+// refused rather than installed.
+const FFmpegRemoteInstallEnabled = true
+
+// ffmpegPinnedSHA256 pins the FFmpeg-8.1 release assets. Digests taken from
+// the GitHub release on 2026-11-03; the Windows pair was also downloaded and
+// hashed locally and matched. Moving to a new FFmpeg release means updating
+// ffmpegReleaseBaseURL and every digest here together.
+var ffmpegPinnedSHA256 = map[string]string{
+	"ffmpeg-windows.zip":        "32ce843a699eb08ac4efc3d6b794c3e3fa4cf499d2d0e72473043576a2b0d56e",
+	"ffprobe-windows.zip":       "1caa5994a439d36cc148861ae354c542c2d27530fcdcbdf47fff59311a94c7c0",
+	"ffmpeg-linux-amd64.zip":    "49f9a3642387626f82fd70dd6a268807efe23e0560d6934a6531d6e3e668f18f",
+	"ffprobe-linux-amd64.zip":   "422082501af33fabb3946d101d098e5105f44492e5a16357c3fac79421544b0e",
+	"ffmpeg-linux-arm64v8.zip":  "87000dd625a4f409a5baf71ac177c22210db04ea144e01241713ab196ed39689",
+	"ffprobe-linux-arm64v8.zip": "eb56a190dea6bdd08da2c1e63d7c7523817384eff4dff227f4b088e56205414b",
+	"ffmpeg-macos-amd64.zip":    "eaa8aa619f8eccc7f548a730097f5d299cbf2d418888421c137557344d821130",
+	"ffprobe-macos-amd64.zip":   "221bd0716dc15daf5745c5503773e5c23264c10c5ea956aa17ef492bbc0b0ac7",
+	"ffmpeg-macos-arm64.zip":    "cc3a7e0cce36c5eca6c17eeb93830984c657637a8e710dc98f19c8051201fa3a",
+	"ffprobe-macos-arm64.zip":   "fd2e6b7fad9c9aa2bec17c0d7211b5afcc00b4b5c9b63c120985e80c3c198af6",
+}
+
+// verifyPinnedArchive refuses an archive whose SHA-256 is not the pinned one
+// for its asset name (or whose name has no pin at all).
+func verifyPinnedArchive(path, assetName string) error {
+	want, ok := ffmpegPinnedSHA256[assetName]
+	if !ok {
+		return fmt.Errorf("no pinned digest for %s — refusing to install it", assetName)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != want {
+		return fmt.Errorf("%s SHA-256 mismatch: expected %s, got %s — refusing to install it", assetName, want, got)
+	}
+	return nil
+}
+
 func DownloadFFmpeg(progressCallback func(int)) error {
-	if runtime.GOOS == "android" {
-		return fmt.Errorf("FFmpeg can't be installed on Android — the OS only allows executing code bundled in the app")
+	if !FFmpegRemoteInstallEnabled {
+		return fmt.Errorf("FFmpeg remote installation is disabled until artifact hashes are pinned or binaries are bundled (AUD-002)")
 	}
 
 	SetDownloadProgress(0)
@@ -477,7 +522,11 @@ func downloadWithFallback(urls []string, destDir string, progressCallback func(i
 	return fmt.Errorf("all download attempts failed: %w", lastErr)
 }
 
-func downloadAndExtract(url, destDir string, progressCallback func(int), progressStart, progressEnd int) error {
+func downloadAndExtract(dlURL, destDir string, progressCallback func(int), progressStart, progressEnd int) error {
+	// AUD-002: validate that the URL points to a trusted host over HTTPS.
+	if err := validateDownloadURL(dlURL); err != nil {
+		return fmt.Errorf("FFmpeg download URL rejected: %w", err)
+	}
 
 	tmpFile, err := os.CreateTemp("", "ffmpeg-*")
 	if err != nil {
@@ -486,8 +535,11 @@ func downloadAndExtract(url, destDir string, progressCallback func(int), progres
 	defer os.Remove(tmpFile.Name())
 	defer tmpFile.Close()
 
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", url, nil)
+	client := &http.Client{
+		Timeout:       ffmpegDownloadTimeout,
+		CheckRedirect: restrictRedirects,
+	}
+	req, err := http.NewRequest("GET", dlURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -524,6 +576,9 @@ func downloadAndExtract(url, destDir string, progressCallback func(int), progres
 				return fmt.Errorf("failed to write to temp file: %w", writeErr)
 			}
 			downloaded += int64(n)
+			if downloaded > maxFFmpegDownloadBytes {
+				return fmt.Errorf("FFmpeg download exceeds %d bytes — aborting", maxFFmpegDownloadBytes)
+			}
 
 			mbDownloaded := float64(downloaded) / (1024 * 1024)
 			now := time.Now()
@@ -575,6 +630,10 @@ func downloadAndExtract(url, destDir string, progressCallback func(int), progres
 
 	tmpFile.Close()
 
+	if err := verifyPinnedArchive(tmpFile.Name(), dlURL[strings.LastIndex(dlURL, "/")+1:]); err != nil {
+		return err
+	}
+
 	if totalSize > 0 {
 		Dbgf("\r[FFmpeg] Download complete: %.2f MB / %.2f MB (100%%)          \n",
 			float64(downloaded)/(1024*1024), float64(totalSize)/(1024*1024))
@@ -583,13 +642,13 @@ func downloadAndExtract(url, destDir string, progressCallback func(int), progres
 	}
 	Dbgf("[FFmpeg] Extracting...\n")
 
-	if strings.HasSuffix(url, ".tar.xz") {
+	if strings.HasSuffix(dlURL, ".tar.xz") {
 		return extractTarXz(tmpFile.Name(), destDir)
 	}
-	if strings.HasSuffix(url, ".zip") {
+	if strings.HasSuffix(dlURL, ".zip") {
 		return extractZip(tmpFile.Name(), destDir)
 	}
-	return fmt.Errorf("unsupported archive format for %s", url)
+	return fmt.Errorf("unsupported archive format for %s", dlURL)
 }
 
 func extractZip(zipPath, destDir string) error {
@@ -765,6 +824,11 @@ type ConvertAudioResult struct {
 }
 
 func ConvertAudio(req ConvertAudioRequest) ([]ConvertAudioResult, error) {
+	// AUD-027: validate every field before touching the filesystem or ffmpeg.
+	if err := validateConvertRequest(req); err != nil {
+		return nil, err
+	}
+
 	ffmpegPath, err := GetFFmpegPath()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ffmpeg path: %w", err)
@@ -779,191 +843,170 @@ func ConvertAudio(req ConvertAudioRequest) ([]ConvertAudioResult, error) {
 		return nil, fmt.Errorf("ffmpeg is not installed")
 	}
 
-	results := make([]ConvertAudioResult, len(req.InputFiles))
-	var wg sync.WaitGroup
-	var mu sync.Mutex
+	plan := planAudioBatch(req.InputFiles, convertInputExts, func(clean string) (string, error) {
+		return convertOutputPath(clean, req.OutputFormat)
+	})
 
-	for i, inputFile := range req.InputFiles {
-		wg.Add(1)
-		go func(idx int, inputFile string) {
-			defer wg.Done()
+	results := make([]ConvertAudioResult, len(plan))
+	runBounded(len(plan), audioBatchWorkers(len(plan)), func(i int) {
+		results[i] = convertOne(ffmpegPath, req, req.InputFiles[i], plan[i])
+	})
+	return results, nil
+}
 
-			result := ConvertAudioResult{
-				InputFile: inputFile,
-			}
+// convertOutputPath is where a validated input's converted copy goes: a
+// subfolder named after the (validated) output format inside the input's
+// own directory.
+func convertOutputPath(cleanInput, outputFormat string) (string, error) {
+	inputExt := strings.ToLower(filepath.Ext(cleanInput))
+	outputExt := "." + strings.ToLower(outputFormat)
+	if inputExt == outputExt {
+		return "", fmt.Errorf("Input and output formats are the same")
+	}
+	baseName := strings.TrimSuffix(filepath.Base(cleanInput), inputExt)
+	outputDir := filepath.Join(filepath.Dir(cleanInput), strings.ToUpper(outputFormat))
+	return norm.NFC.String(filepath.Join(outputDir, baseName+outputExt)), nil
+}
 
-			inputExt := strings.ToLower(filepath.Ext(inputFile))
-			baseName := strings.TrimSuffix(filepath.Base(inputFile), inputExt)
-			inputDir := filepath.Dir(inputFile)
+// convertOne runs ffmpeg for one validated batch item.
+func convertOne(ffmpegPath string, req ConvertAudioRequest, original string, item audioBatchItem) ConvertAudioResult {
+	result := ConvertAudioResult{InputFile: original}
+	if item.err != nil {
+		result.Error = item.err.Error()
+		return result
+	}
+	inputFile, outputFile := item.input, item.output
 
-			outputFormatUpper := strings.ToUpper(req.OutputFormat)
-			outputDir := filepath.Join(inputDir, outputFormatUpper)
+	if err := os.MkdirAll(filepath.Dir(outputFile), 0755); err != nil {
+		result.Error = fmt.Sprintf("failed to create output directory: %v", err)
+		return result
+	}
+	result.OutputFile = outputFile
 
-			if err := os.MkdirAll(outputDir, 0755); err != nil {
-				result.Error = fmt.Sprintf("failed to create output directory: %v", err)
-				result.Success = false
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			outputExt := "." + strings.ToLower(req.OutputFormat)
-			outputFile := filepath.Join(outputDir, baseName+outputExt)
-			outputFile = norm.NFC.String(outputFile)
-
-			if inputExt == outputExt {
-				result.Error = "Input and output formats are the same"
-				result.Success = false
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-				return
-			}
-
-			result.OutputFile = outputFile
-
-			var coverArtPath string
-			var lyrics string
-			var inputMetadata Metadata
-
-			inputMetadata, err = ExtractFullMetadataFromFile(inputFile)
-			if err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to extract metadata from %s: %v\n", inputFile, err)
-			}
-
-			inputFile = norm.NFC.String(inputFile)
-			coverArtPath, err = ExtractCoverArt(inputFile)
-			if err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to extract cover art from %s: %v\n", inputFile, err)
-			}
-			lyrics, err = ExtractLyrics(inputFile)
-			if err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to extract lyrics from %s: %v\n", inputFile, err)
-			} else if lyrics != "" {
-				Dbgf("[FFmpeg] Lyrics extracted from %s: %d characters\n", inputFile, len(lyrics))
-			} else {
-				Dbgf("[FFmpeg] No lyrics found in %s\n", inputFile)
-			}
-
-			inputMetadata.Lyrics = lyrics
-
-			args := []string{
-				"-i", inputFile,
-				"-y",
-			}
-
-			switch req.OutputFormat {
-			case "mp3":
-				args = append(args,
-					"-codec:a", "libmp3lame",
-					"-b:a", req.Bitrate,
-					"-map", "0:a",
-					"-id3v2_version", "3",
-				)
-			case "m4a":
-
-				codec := req.Codec
-				if codec == "" {
-					codec = "aac"
-				}
-
-				if codec == "alac" {
-
-					args = append(args,
-						"-codec:a", "alac",
-						"-map", "0:a",
-					)
-				} else {
-
-					args = append(args,
-						"-codec:a", "aac",
-						"-b:a", req.Bitrate,
-						"-map", "0:a",
-					)
-				}
-			case "wav", "aiff":
-				sampleFmt, rawBits := pcmSampleFormatForInput(inputFile)
-				pcmCodec := "pcm_s16le"
-				if req.OutputFormat == "aiff" {
-					pcmCodec = "pcm_s16be"
-				}
-				if sampleFmt == "s32" {
-					if req.OutputFormat == "aiff" {
-						pcmCodec = "pcm_s24be"
-					} else {
-						pcmCodec = "pcm_s24le"
-					}
-				}
-				args = append(args,
-					"-codec:a", pcmCodec,
-					"-map", "0:a",
-				)
-				if rawBits > 0 {
-					args = append(args, "-bits_per_raw_sample", strconv.Itoa(rawBits))
-				}
-			case "opus":
-				bitrate := req.Bitrate
-				if bitrate == "" {
-					bitrate = "192k"
-				}
-				args = append(args,
-					"-codec:a", "libopus",
-					"-b:a", bitrate,
-					"-map", "0:a",
-				)
-			}
-
-			args = append(args, outputFile)
-
-			Dbgf("[FFmpeg] Converting: %s -> %s\n", inputFile, outputFile)
-
-			cmd := exec.Command(ffmpegPath, args...)
-
-			setHideWindow(cmd)
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				result.Error = fmt.Sprintf("conversion failed: %s - %s", err.Error(), string(output))
-				result.Success = false
-				mu.Lock()
-				results[idx] = result
-				mu.Unlock()
-
-				if coverArtPath != "" {
-					os.Remove(coverArtPath)
-				}
-				return
-			}
-
-			if err := EmbedMetadataToConvertedFile(outputFile, inputMetadata, coverArtPath); err != nil {
-				Dbgf("[FFmpeg] Warning: Failed to embed metadata: %v\n", err)
-			} else {
-				Dbgf("[FFmpeg] Metadata embedded successfully\n")
-			}
-
-			if lyrics != "" {
-				if err := EmbedLyricsOnlyUniversal(outputFile, lyrics); err != nil {
-					Dbgf("[FFmpeg] Warning: Failed to embed lyrics: %v\n", err)
-				} else {
-					Dbgf("[FFmpeg] Lyrics embedded successfully\n")
-				}
-			}
-
-			if coverArtPath != "" {
-				os.Remove(coverArtPath)
-			}
-
-			result.Success = true
-			Dbgf("[FFmpeg] Successfully converted: %s\n", outputFile)
-
-			mu.Lock()
-			results[idx] = result
-			mu.Unlock()
-		}(i, inputFile)
+	inputMetadata, err := ExtractFullMetadataFromFile(inputFile)
+	if err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to extract metadata from %s: %v\n", inputFile, err)
 	}
 
-	wg.Wait()
-	return results, nil
+	inputFile = norm.NFC.String(inputFile)
+	coverArtPath, err := ExtractCoverArt(inputFile)
+	if err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to extract cover art from %s: %v\n", inputFile, err)
+	}
+	lyrics, err := ExtractLyrics(inputFile)
+	if err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to extract lyrics from %s: %v\n", inputFile, err)
+	} else if lyrics != "" {
+		Dbgf("[FFmpeg] Lyrics extracted from %s: %d characters\n", inputFile, len(lyrics))
+	} else {
+		Dbgf("[FFmpeg] No lyrics found in %s\n", inputFile)
+	}
+
+	inputMetadata.Lyrics = lyrics
+
+	args := []string{
+		"-i", inputFile,
+		"-y",
+	}
+
+	switch req.OutputFormat {
+	case "mp3":
+		args = append(args,
+			"-codec:a", "libmp3lame",
+			"-b:a", req.Bitrate,
+			"-map", "0:a",
+			"-id3v2_version", "3",
+		)
+	case "m4a":
+
+		codec := req.Codec
+		if codec == "" {
+			codec = "aac"
+		}
+
+		if codec == "alac" {
+
+			args = append(args,
+				"-codec:a", "alac",
+				"-map", "0:a",
+			)
+		} else {
+
+			args = append(args,
+				"-codec:a", "aac",
+				"-b:a", req.Bitrate,
+				"-map", "0:a",
+			)
+		}
+	case "wav", "aiff":
+		sampleFmt, rawBits := pcmSampleFormatForInput(inputFile)
+		pcmCodec := "pcm_s16le"
+		if req.OutputFormat == "aiff" {
+			pcmCodec = "pcm_s16be"
+		}
+		if sampleFmt == "s32" {
+			if req.OutputFormat == "aiff" {
+				pcmCodec = "pcm_s24be"
+			} else {
+				pcmCodec = "pcm_s24le"
+			}
+		}
+		args = append(args,
+			"-codec:a", pcmCodec,
+			"-map", "0:a",
+		)
+		if rawBits > 0 {
+			args = append(args, "-bits_per_raw_sample", strconv.Itoa(rawBits))
+		}
+	case "opus":
+		bitrate := req.Bitrate
+		if bitrate == "" {
+			bitrate = "192k"
+		}
+		args = append(args,
+			"-codec:a", "libopus",
+			"-b:a", bitrate,
+			"-map", "0:a",
+		)
+	}
+
+	args = append(args, outputFile)
+
+	Dbgf("[FFmpeg] Converting: %s -> %s\n", inputFile, outputFile)
+
+	cmd := exec.Command(ffmpegPath, args...)
+
+	setHideWindow(cmd)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		result.Error = fmt.Sprintf("conversion failed: %s - %s", err.Error(), string(output))
+		if coverArtPath != "" {
+			os.Remove(coverArtPath)
+		}
+		return result
+	}
+
+	if err := EmbedMetadataToConvertedFile(outputFile, inputMetadata, coverArtPath); err != nil {
+		Dbgf("[FFmpeg] Warning: Failed to embed metadata: %v\n", err)
+	} else {
+		Dbgf("[FFmpeg] Metadata embedded successfully\n")
+	}
+
+	if lyrics != "" {
+		if err := EmbedLyricsOnlyUniversal(outputFile, lyrics); err != nil {
+			Dbgf("[FFmpeg] Warning: Failed to embed lyrics: %v\n", err)
+		} else {
+			Dbgf("[FFmpeg] Lyrics embedded successfully\n")
+		}
+	}
+
+	if coverArtPath != "" {
+		os.Remove(coverArtPath)
+	}
+
+	result.Success = true
+	Dbgf("[FFmpeg] Successfully converted: %s\n", outputFile)
+	return result
 }
 
 func pcmSampleFormatForInput(inputFile string) (sampleFmt string, rawBits int) {

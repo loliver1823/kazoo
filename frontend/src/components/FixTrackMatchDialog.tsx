@@ -21,11 +21,22 @@ export function FixTrackMatchDialog({ open, spotifyId, initialQuery, currentTrac
     const [q, setQ] = useState(initialQuery);
     const [results, setResults] = useState<backend.LibraryTrack[]>([]);
     const [loading, setLoading] = useState(false);
-    useEffect(() => { if (open) setQ(initialQuery); }, [open, initialQuery]);
+    // Opening (or a new initial query while open) re-seeds the search box, and
+    // each new search shows the spinner at once; both happen during render.
+    const [seeded, setSeeded] = useState({ open, initialQuery });
+    let nextQ = q;
+    if (seeded.open !== open || seeded.initialQuery !== initialQuery) {
+        setSeeded({ open, initialQuery });
+        if (open) { nextQ = initialQuery; setQ(initialQuery); }
+    }
+    const [searched, setSearched] = useState<{ q: string; open: boolean } | null>(null);
+    if (searched === null || searched.q !== nextQ || searched.open !== open) {
+        setSearched({ q: nextQ, open });
+        if (open) setLoading(true);
+    }
     useEffect(() => {
         if (!open) return;
         let alive = true;
-        setLoading(true);
         const t = setTimeout(async () => {
             try {
                 const res = await GetLibraryTracks({

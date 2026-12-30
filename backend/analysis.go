@@ -1,15 +1,166 @@
 package backend
 
 import (
-	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// Analysis resource bounds (AUD-017). Audio for the frontend analyzer crosses
+// the Wails bridge as base64 (~1.33x) and is decoded again in the WebView, so
+// every byte read here is amplified on both sides. Inputs are capped before
+// they are read or decoded, and buffers are streamed straight into the
+// base64 output instead of holding a raw copy alongside it.
+const (
+	// MaxAnalysisFileBytes caps a file read whole for frontend analysis.
+	// Keep in step with MAX_ANALYSIS_FILE_BYTES in frontend/src/lib/flac-analysis.ts.
+	MaxAnalysisFileBytes int64 = 256 << 20
+	// MaxAnalysisPCMBytes caps FFmpeg-decoded mono s16le PCM (2 bytes per
+	// sample): 2^27 samples, about 46 min at 48 kHz or 11.6 min at 192 kHz.
+	MaxAnalysisPCMBytes int64 = 256 << 20
+
+	analysisDecodeTimeout = 3 * time.Minute
+	analysisStderrLimit   = 16 << 10
+)
+
+// ErrAnalysisInputTooLarge reports that a file or its decoded audio exceeds
+// the analysis bounds.
+var ErrAnalysisInputTooLarge = errors.New("audio is too large to analyze")
+
+func formatMiB(n int64) string {
+	return fmt.Sprintf("%.0f MiB", float64(n)/(1<<20))
+}
+
+// ReadFileForAnalysisBase64 returns the file as base64 for the frontend
+// analyzer, refusing anything over MaxAnalysisFileBytes before reading it.
+func ReadFileForAnalysisBase64(filePath string) (string, error) {
+	return readFileBase64Bounded(filePath, MaxAnalysisFileBytes)
+}
+
+func readFileBase64Bounded(filePath string, maxBytes int64) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file: %s", filePath)
+	}
+	if info.Size() > maxBytes {
+		return "", fmt.Errorf("%w: file is %s (limit %s)", ErrAnalysisInputTooLarge, formatMiB(info.Size()), formatMiB(maxBytes))
+	}
+
+	var out strings.Builder
+	out.Grow(base64.StdEncoding.EncodedLen(int(info.Size())))
+	enc := base64.NewEncoder(base64.StdEncoding, &out)
+	// Read at most one byte past the cap so a file that grew after Stat is
+	// still refused rather than read without bound.
+	n, err := io.Copy(enc, io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if n > maxBytes {
+		return "", fmt.Errorf("%w: file grew past %s while reading", ErrAnalysisInputTooLarge, formatMiB(maxBytes))
+	}
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+// estimatedAnalysisPCMBytes is the mono s16le size FFmpeg will produce for the
+// probed duration, or 0 when the duration or rate is unknown.
+func estimatedAnalysisPCMBytes(duration float64, sampleRate uint32) int64 {
+	if duration <= 0 || sampleRate == 0 {
+		return 0
+	}
+	return int64(duration*float64(sampleRate)) * 2
+}
+
+// cappedBuffer keeps the first limit bytes written and discards the rest, so
+// a chatty or malicious child cannot grow stderr capture without bound.
+type cappedBuffer struct {
+	buf   []byte
+	limit int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.limit - len(c.buf); room > 0 {
+		if len(p) > room {
+			c.buf = append(c.buf, p[:room]...)
+		} else {
+			c.buf = append(c.buf, p...)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return string(c.buf) }
+
+// runAnalysisDecode runs one decoder command and streams its stdout into
+// base64, capped at maxBytes. Past the cap, on ctx cancellation or timeout the
+// child process is killed instead of being left to decode the whole input.
+func runAnalysisDecode(ctx context.Context, name string, args []string, maxBytes int64, sizeHint int64) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	setHideWindow(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	stderr := &cappedBuffer{limit: analysisStderrLimit}
+	cmd.Stderr = stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("ffmpeg analysis decode failed to start: %w", err)
+	}
+
+	var out strings.Builder
+	if sizeHint > 0 && sizeHint <= maxBytes {
+		out.Grow(base64.StdEncoding.EncodedLen(int(sizeHint)))
+	}
+	enc := base64.NewEncoder(base64.StdEncoding, &out)
+	n, copyErr := io.Copy(enc, io.LimitReader(stdout, maxBytes+1))
+	if n > maxBytes {
+		cancel()
+		_ = cmd.Wait()
+		return "", fmt.Errorf("%w: decoded audio exceeds %s", ErrAnalysisInputTooLarge, formatMiB(maxBytes))
+	}
+	waitErr := cmd.Wait()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return "", fmt.Errorf("ffmpeg analysis decode timed out: %w", ctxErr)
+		}
+		return "", fmt.Errorf("ffmpeg analysis decode cancelled: %w", ctxErr)
+	}
+	if waitErr != nil {
+		return "", fmt.Errorf("ffmpeg analysis decode failed: %w - %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	if copyErr != nil {
+		return "", fmt.Errorf("ffmpeg analysis decode failed reading output: %w", copyErr)
+	}
+	if n == 0 {
+		return "", fmt.Errorf("ffmpeg analysis decode returned empty PCM output")
+	}
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
 
 type AnalysisResult struct {
 	FilePath      string  `json:"file_path"`
@@ -132,7 +283,17 @@ func DecodeAudioForAnalysis(filePath string) (*AnalysisDecodeResponse, error) {
 		return nil, err
 	}
 
-	pcmBase64, err := extractAnalysisPCMBase64(filePath)
+	// Refuse before decoding when the probed length already exceeds the cap;
+	// the streaming cap in runAnalysisDecode covers unknown or lying durations.
+	estimate := estimatedAnalysisPCMBytes(metadata.Duration, metadata.SampleRate)
+	if estimate > MaxAnalysisPCMBytes {
+		return nil, fmt.Errorf("%w: %.0f s at %d Hz decodes to about %s (limit %s)",
+			ErrAnalysisInputTooLarge, metadata.Duration, metadata.SampleRate, formatMiB(estimate), formatMiB(MaxAnalysisPCMBytes))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), analysisDecodeTimeout)
+	defer cancel()
+	pcmBase64, err := extractAnalysisPCMBase64(ctx, filePath, estimate)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +314,7 @@ func DecodeAudioForAnalysis(filePath string) (*AnalysisDecodeResponse, error) {
 	return resp, nil
 }
 
-func extractAnalysisPCMBase64(filePath string) (string, error) {
+func extractAnalysisPCMBase64(ctx context.Context, filePath string, sizeHint int64) (string, error) {
 	ffmpegPath, err := GetFFmpegPath()
 	if err != nil {
 		return "", err
@@ -185,25 +346,15 @@ func extractAnalysisPCMBase64(filePath string) (string, error) {
 	var lastErr error
 
 	for _, args := range argSets {
-		var stdout bytes.Buffer
-		var stderr bytes.Buffer
-
-		cmd := exec.Command(ffmpegPath, args...)
-		setHideWindow(cmd)
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-
-		if err := cmd.Run(); err != nil {
-			lastErr = fmt.Errorf("ffmpeg analysis decode failed: %w - %s", err, strings.TrimSpace(stderr.String()))
-			continue
+		pcmBase64, err := runAnalysisDecode(ctx, ffmpegPath, args, MaxAnalysisPCMBytes, sizeHint)
+		if err == nil {
+			return pcmBase64, nil
 		}
-
-		if stdout.Len() == 0 {
-			lastErr = fmt.Errorf("ffmpeg analysis decode returned empty PCM output")
-			continue
+		// Too large or out of time: the alternate arguments would not help.
+		if errors.Is(err, ErrAnalysisInputTooLarge) || ctx.Err() != nil {
+			return "", err
 		}
-
-		return base64.StdEncoding.EncodeToString(stdout.Bytes()), nil
+		lastErr = err
 	}
 
 	if lastErr != nil {

@@ -9,7 +9,9 @@ export function AddToDownloadQueue(arg1:string,arg2:string,arg3:string,arg4:stri
 
 export function AddTracksToPlaylist(arg1:number,arg2:Array<number>):Promise<number>;
 
-export function ApplyUpdate(arg1:string):Promise<string>;
+export function ApplyUpdate():Promise<string>;
+
+export function AuditLibraryGenres():Promise<backend.GenreAuditReport>;
 
 export function CancelAllQueuedItems():Promise<void>;
 
@@ -131,6 +133,8 @@ export function GetBrewPath():Promise<string>;
 
 export function GetCommonMetadata(arg1:Array<number>):Promise<backend.CommonMeta>;
 
+export function GetCommunityBreakStatuses():Promise<Record<string, main.CommunityBreakStatus>>;
+
 export function GetConfigPath():Promise<string>;
 
 export function GetCurrentIPInfo():Promise<string>;
@@ -174,6 +178,8 @@ export function GetLibraryStats():Promise<backend.LibStats>;
 export function GetLibraryTracks(arg1:backend.LibraryQuery):Promise<Array<backend.LibraryTrack>>;
 
 export function GetLibraryTracksByIDs(arg1:Array<number>):Promise<Array<backend.LibraryTrack>>;
+
+export function GetPendingVerification():Promise<string>;
 
 export function GetPlaylistTracks(arg1:number):Promise<Array<backend.LibraryTrack>>;
 
@@ -233,13 +239,21 @@ export function MarkDownloadItemFailed(arg1:string,arg2:string):Promise<void>;
 
 export function MatchSpotifyPlaylist(arg1:string):Promise<backend.PlaylistMatchResult>;
 
+export function MaterializeAlbumRef(arg1:string,arg2:number):Promise<string>;
+
 export function OpenConfigFolder():Promise<void>;
 
 export function OpenFolder(arg1:string):Promise<void>;
 
 export function OpenSpotifyPlaylist(arg1:string):Promise<backend.SyncedPlaylist>;
 
+export function OrganizeLibraryFolders():Promise<main.OrganizeResult>;
+
+export function PreviewLibraryOrganize(arg1:number):Promise<Array<string>>;
+
 export function PreviewRenameFiles(arg1:Array<string>,arg2:string):Promise<Array<backend.RenamePreview>>;
+
+export function PurgeArtistArt(arg1:string):Promise<void>;
 
 export function Quit():Promise<void>;
 
@@ -252,6 +266,8 @@ export function ReadFileMetadata(arg1:string):Promise<backend.AudioMetadata>;
 export function ReadImageAsBase64(arg1:string):Promise<string>;
 
 export function ReadTextFile(arg1:string):Promise<string>;
+
+export function ReconcileLibraryGenres():Promise<number>;
 
 export function RefreshArtistMetadata(arg1:string):Promise<backend.EnrichResult>;
 
@@ -272,6 +288,8 @@ export function RenameFileTo(arg1:string,arg2:string):Promise<void>;
 export function RenameFilesByMetadata(arg1:Array<string>,arg2:string):Promise<Array<backend.RenameResult>>;
 
 export function RenamePlaylist(arg1:number,arg2:string):Promise<void>;
+
+export function RepairLibraryGenres(arg1:string):Promise<backend.GenreAuditReport>;
 
 export function RequeueDownloadItems(arg1:Array<string>):Promise<void>;
 
@@ -342,6 +360,8 @@ export function SetTrackMatch(arg1:string,arg2:number):Promise<void>;
 export function SkipDownloadItem(arg1:string,arg2:string):Promise<void>;
 
 export function StartServe(arg1:string):Promise<void>;
+
+export function SubmitVerificationGrant(arg1:string):Promise<void>;
 
 export function SyncSpotifyPlaylist(arg1:string):Promise<backend.SyncedPlaylist>;
 

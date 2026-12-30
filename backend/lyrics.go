@@ -370,7 +370,7 @@ func buildLyricsFilename(trackName, artistName, albumName, albumArtist, releaseD
 		filenameFormat = ApplyExtraFilenameTokens(filenameFormat, artists, totalTracks, totalDiscs)
 		filenameFormat = ApplyFilenameContextTokens(filenameFormat, category, playlistName, "", upc)
 	}
-	base := buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, "", isrc, includeTrackNumber, position, discNumber, useAlbumTrackNumber)
+	base := buildFormattedFilenameBase(trackName, artistName, albumName, albumArtist, releaseDate, filenameFormat, playlistName, "", isrc, includeTrackNumber, position, discNumber, totalDiscs, useAlbumTrackNumber)
 	return base + ".lrc"
 }
 

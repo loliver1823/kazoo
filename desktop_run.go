@@ -1,5 +1,3 @@
-//go:build !android
-
 package main
 
 import (
@@ -13,8 +11,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
 
-// runDesktop opens the Wails window — everything desktop-specific lives
-// here so the Android build (which only ever serves) excludes Wails.
+// runDesktop opens the Wails window.
 func runDesktop(app *App) {
 	err := wails.Run(&options.App{
 		Title:     "Kazoo Music Manager",

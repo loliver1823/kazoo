@@ -4,6 +4,7 @@ import { getSettings, parseTemplate, templateUsesAlbumTrackNumber, getAlbumCateg
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { joinPath, sanitizePath, getFirstArtist } from "@/lib/utils";
 import { logger } from "@/lib/logger";
+import { playlistGetsOwnFolder } from "@/lib/playlist";
 import type { TrackMetadata } from "@/types/api";
 export function useCover() {
     const [downloadingCover, setDownloadingCover] = useState(false);
@@ -42,12 +43,10 @@ export function useCover() {
                 date: releaseDate,
                 playlist: playlistName?.replace(/\//g, placeholder),
             };
-            const folderTemplate = settings.folderTemplate || "";
-            const useAlbumSubfolder = folderTemplate.includes("{album}") || folderTemplate.includes("{album_artist}") || folderTemplate.includes("{artist}") || folderTemplate.includes("{playlist}");
-            if (settings.createPlaylistFolder && playlistName && !useAlbumSubfolder && !isAlbum) {
+            if (playlistName && playlistGetsOwnFolder(settings, playlistName, isAlbum)) {
                 outputDir = joinPath(os, outputDir, sanitizePath(playlistName.replace(/\//g, " "), os));
             }
-            if (settings.folderTemplate && (isAlbum || settings.applyFolderToSingleTrack)) {
+            if (settings.folderTemplate) {
                 const folderPath = parseTemplate(settings.folderTemplate, templateData);
                 if (folderPath) {
                     const parts = folderPath.split("/").filter((p: string) => p.trim());
@@ -147,12 +146,10 @@ export function useCover() {
                     date: track.release_date,
                     playlist: playlistName?.replace(/\//g, placeholder),
                 };
-                const folderTemplate = settings.folderTemplate || "";
-                const useAlbumSubfolder = folderTemplate.includes("{album}") || folderTemplate.includes("{album_artist}") || folderTemplate.includes("{artist}") || folderTemplate.includes("{playlist}");
-                if (settings.createPlaylistFolder && playlistName && !useAlbumSubfolder && !isAlbum) {
+                if (playlistName && playlistGetsOwnFolder(settings, playlistName, isAlbum)) {
                     outputDir = joinPath(os, outputDir, sanitizePath(playlistName.replace(/\//g, " "), os));
                 }
-                if (settings.folderTemplate && (isAlbum || settings.applyFolderToSingleTrack)) {
+                if (settings.folderTemplate) {
                     const folderPath = parseTemplate(settings.folderTemplate, templateData);
                     if (folderPath) {
                         const parts = folderPath.split("/").filter((p: string) => p.trim());

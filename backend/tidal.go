@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -20,6 +19,7 @@ type TidalDownloader struct {
 	timeout    time.Duration
 	maxRetries int
 	apiURL     string
+	hifiFirst  bool
 	SourceURL  string
 }
 
@@ -49,7 +49,7 @@ type TidalBTSManifest struct {
 	URLs           []string `json:"urls"`
 }
 
-func buildTidalOutputPath(outputDir, filenameFormat string, includeTrackNumber bool, position int, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate string, useAlbumTrackNumber bool, spotifyTrackNumber, spotifyDiscNumber int, isrcOverride string, useFirstArtistOnly bool) (string, bool, error) {
+func buildTidalOutputPath(outputDir, filenameFormat string, includeTrackNumber bool, position int, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate string, useAlbumTrackNumber bool, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalDiscs int, isrcOverride string, useFirstArtistOnly bool) (string, bool, error) {
 	if outputDir != "." {
 		if err := os.MkdirAll(outputDir, 0755); err != nil {
 			return "", false, fmt.Errorf("directory error: %w", err)
@@ -66,7 +66,7 @@ func buildTidalOutputPath(outputDir, filenameFormat string, includeTrackNumber b
 	trackTitleForFile := sanitizeFilename(spotifyTrackName)
 	albumTitleForFile := sanitizeFilename(spotifyAlbumName)
 
-	filename := buildTidalFilename(trackTitleForFile, artistNameForFile, albumTitleForFile, albumArtistForFile, spotifyReleaseDate, spotifyTrackNumber, spotifyDiscNumber, filenameFormat, includeTrackNumber, position, useAlbumTrackNumber, isrcOverride)
+	filename := buildTidalFilename(trackTitleForFile, artistNameForFile, albumTitleForFile, albumArtistForFile, spotifyReleaseDate, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalDiscs, filenameFormat, includeTrackNumber, position, useAlbumTrackNumber, isrcOverride)
 	outputFilename := filepath.Join(outputDir, filename)
 
 	outputFilename, alreadyExists := ResolveOutputPathForDownload(outputFilename, GetRedownloadWithSuffixSetting())
@@ -142,12 +142,15 @@ func finalizeTidalDownload(outputFilename, spotifyTrackName, spotifyArtistName, 
 
 	coverPath := ""
 	if spotifyCoverURL != "" {
-		coverPath = outputFilename + ".cover.jpg"
+		// The saved extension follows the validated format (.cover.jpg,
+		// .cover.png, ...); use the returned path.
 		coverClient := NewCoverClient()
-		if err := coverClient.DownloadCoverToPath(spotifyCoverURL, coverPath, embedMaxQualityCover); err != nil {
+		saved, err := coverClient.DownloadCoverToPath(spotifyCoverURL, outputFilename+".cover.jpg", embedMaxQualityCover)
+		if err != nil {
 			Dbgf("Warning: Failed to download Spotify cover: %v\n", err)
 			coverPath = ""
 		} else {
+			coverPath = saved
 			defer os.Remove(coverPath)
 			Dbgln("Spotify cover downloaded")
 		}
@@ -237,8 +240,23 @@ func (t *TidalDownloader) GetTrackIDFromURL(tidalURL string) (int64, error) {
 func (t *TidalDownloader) GetDownloadURL(trackID int64, quality string) (string, error) {
 	Dbgln("Fetching URL...")
 	if strings.TrimSpace(t.apiURL) == "" {
+		if t.hifiFirst {
+			url, err := getHifiDownloadURL(hifiClient, trackID, quality)
+			if err == nil {
+				Dbgln("Success (independent Tidal gateway)")
+				return url, nil
+			}
+			if IsDownloadCancelledError(err) {
+				return "", err
+			}
+			Dbgf("Independent Tidal gateways failed: %v; trying existing community sources\n", err)
+		}
 		Dbgln("No custom Tidal instance configured, using community tdl-a endpoint")
-		return t.getTidalCommunityDownloadURL(trackID, quality)
+		return tidalCommunityWithFallback(
+			func() (string, error) { return t.getTidalCommunityDownloadURL(trackID, quality) },
+			func() (string, error) { return t.getTidalZarzDownloadURL(trackID, quality) },
+			zarzSession.hasUsableSession,
+		)
 	}
 
 	url := fmt.Sprintf("%s/track/?id=%d&quality=%s", t.apiURL, trackID, quality)
@@ -307,7 +325,7 @@ func (t *TidalDownloader) DownloadFile(url, filepath string, quality string) err
 		return t.DownloadFromManifest(strings.TrimPrefix(url, "MANIFEST:"), filepath, quality)
 	}
 
-	req, err := NewRequestWithDefaultHeaders(http.MethodGet, url, nil)
+	req, err := newDownloadRequest(url)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -363,7 +381,7 @@ func (t *TidalDownloader) DownloadFromManifest(manifestB64, outputPath string, q
 	}
 
 	doRequest := func(url string) (*http.Response, error) {
-		req, err := NewRequestWithDefaultHeaders(http.MethodGet, url, nil)
+		req, err := newDownloadRequest(url)
 		if err != nil {
 			return nil, err
 		}
@@ -525,11 +543,18 @@ func (t *TidalDownloader) DownloadFromManifest(manifestB64, outputPath string, q
 		return fmt.Errorf("invalid ffmpeg executable: %w", err)
 	}
 
-	cmd := exec.Command(ffmpegPath, "-y", "-i", tempPath, "-vn", "-c:a", "flac", outputPath)
+	cmd := DownloadCommand(ffmpegPath, "-y", "-i", tempPath, "-vn", "-c:a", "flac", outputPath)
 	setHideWindow(cmd)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if cancelErr := CheckDownloadCancelled(); cancelErr != nil {
+			// Killed mid-transcode: neither the source nor a partial
+			// output may outlive the cancelled download.
+			os.Remove(tempPath)
+			os.Remove(outputPath)
+			return cancelErr
+		}
 
 		m4aPath := strings.TrimSuffix(outputPath, ".flac") + ".m4a"
 		os.Rename(tempPath, m4aPath)
@@ -555,7 +580,7 @@ func (t *TidalDownloader) DownloadByURL(tidalURL, outputDir, quality, filenameFo
 		return "", fmt.Errorf("no track ID found")
 	}
 
-	outputFilename, alreadyExists, err := buildTidalOutputPath(outputDir, filenameFormat, includeTrackNumber, position, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate, useAlbumTrackNumber, spotifyTrackNumber, spotifyDiscNumber, isrcOverride, useFirstArtistOnly)
+	outputFilename, alreadyExists, err := buildTidalOutputPath(outputDir, filenameFormat, includeTrackNumber, position, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate, useAlbumTrackNumber, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalDiscs, isrcOverride, useFirstArtistOnly)
 	if err != nil {
 		return "", err
 	}
@@ -785,62 +810,10 @@ func isTidalHiResQuality(quality string) bool {
 	return normalized == "HI_RES" || normalized == "HI_RES_LOSSLESS"
 }
 
-func buildTidalFilename(title, artist, album, albumArtist, releaseDate string, trackNumber, discNumber int, format string, includeTrackNumber bool, position int, useAlbumTrackNumber bool, extra ...string) string {
-	var filename string
+func buildTidalFilename(title, artist, album, albumArtist, releaseDate string, trackNumber, discNumber, totalDiscs int, format string, includeTrackNumber bool, position int, useAlbumTrackNumber bool, extra ...string) string {
 	isrc := ""
 	if len(extra) > 0 {
-		isrc = SanitizeOptionalFilename(extra[0])
+		isrc = extra[0]
 	}
-
-	numberToUse := position
-	if useAlbumTrackNumber && trackNumber > 0 {
-		numberToUse = trackNumber
-	}
-
-	year := ""
-	if len(releaseDate) >= 4 {
-		year = releaseDate[:4]
-	}
-
-	if strings.Contains(format, "{") {
-		filename = format
-		filename = strings.ReplaceAll(filename, "{title}", title)
-		filename = strings.ReplaceAll(filename, "{artist}", artist)
-		filename = strings.ReplaceAll(filename, "{album}", album)
-		filename = strings.ReplaceAll(filename, "{album_artist}", albumArtist)
-		filename = strings.ReplaceAll(filename, "{year}", year)
-		filename = strings.ReplaceAll(filename, "{date}", SanitizeFilename(releaseDate))
-		filename = strings.ReplaceAll(filename, "{isrc}", isrc)
-
-		if discNumber > 0 {
-			filename = strings.ReplaceAll(filename, "{disc}", fmt.Sprintf("%d", discNumber))
-		} else {
-			filename = strings.ReplaceAll(filename, "{disc}", "")
-		}
-
-		if numberToUse > 0 {
-			filename = strings.ReplaceAll(filename, "{track}", fmt.Sprintf("%02d", numberToUse))
-		} else {
-
-			filename = regexp.MustCompile(`\{track\}\.\s*`).ReplaceAllString(filename, "")
-			filename = regexp.MustCompile(`\{track\}\s*-\s*`).ReplaceAllString(filename, "")
-			filename = regexp.MustCompile(`\{track\}\s*`).ReplaceAllString(filename, "")
-		}
-	} else {
-
-		switch format {
-		case "artist-title":
-			filename = fmt.Sprintf("%s - %s", artist, title)
-		case "title":
-			filename = title
-		default:
-			filename = fmt.Sprintf("%s - %s", title, artist)
-		}
-
-		if includeTrackNumber && position > 0 {
-			filename = fmt.Sprintf("%02d. %s", numberToUse, filename)
-		}
-	}
-
-	return filename + ".flac"
+	return buildSourceFilename(title, artist, album, albumArtist, releaseDate, trackNumber, discNumber, totalDiscs, format, includeTrackNumber, position, useAlbumTrackNumber, isrc)
 }

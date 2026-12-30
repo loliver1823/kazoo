@@ -4,16 +4,33 @@ import { getCachedQuality, getCachedAlbumQuality } from "@/lib/quality";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { getFirstArtist } from "@/lib/utils";
 import { logger } from "@/lib/logger";
+import { useServeCapabilities } from "@/lib/serve-mode";
+import { buildPlaylistFolderName, type PlaylistContext } from "@/lib/playlist";
 import type { TrackMetadata } from "@/types/api";
+import type { ServeCapabilities } from "@/lib/serve-mode";
+import { CreateLogFile, CreateM3U8File, EnqueueDownload, ForceStopDownloads, GetDownloadQueue, RemoveDownloadItems } from "../../wailsjs/go/main/App";
+import type { backend } from "../../wailsjs/go/models";
 
 // Downloads are executed by the backend queue runner. This hook only
 // enqueues items (with full metadata) and watches the queue to keep the
 // per-component UI state (spinners, checkmarks, batch progress) alive.
 
-const App = () => (window as any)["go"]["main"]["App"];
+/**
+ * Production gating predicate: returns true only when the settings flag,
+ * actual data, AND the serve-mode capability all agree. Used by
+ * finishBatchExtras and tested directly by the behavioral test suite.
+ */
+export function shouldExportM3u(caps: ServeCapabilities, createM3u8File: boolean, pathCount: number): boolean {
+    return createM3u8File && pathCount > 0 && caps.m3uExport;
+}
 
-const CreateM3U8File = (playlistName: string, outputDir: string, filePaths: string[]): Promise<void> => App()["CreateM3U8File"](playlistName, outputDir, filePaths);
-const CreateLogFile = (fileName: string, outputDir: string, logs: string[]): Promise<void> => App()["CreateLogFile"](fileName, outputDir, logs);
+/**
+ * Production gating predicate for failure-log exports.
+ */
+export function shouldExportLog(caps: ServeCapabilities, exportLogsFile: boolean, failureCount: number): boolean {
+    return exportLogsFile && failureCount > 0 && caps.logExport;
+}
+
 
 interface EnqueueMeta {
     id: string;
@@ -37,6 +54,8 @@ interface EnqueueMeta {
     isrc?: string;
     albumId?: string;
     applyFolder: boolean;
+    /** Set only for tracks queued from a playlist (not albums or artists). */
+    playlist?: PlaylistContext;
 }
 
 async function enqueue(meta: EnqueueMeta): Promise<string> {
@@ -51,7 +70,8 @@ async function enqueue(meta: EnqueueMeta): Promise<string> {
         const q = getCachedQuality(meta.spotifyId || meta.id) ?? getCachedAlbumQuality(meta.albumId);
         if (q?.found && q.source) badgeService = q.source.toLowerCase();
     }
-    const item: Record<string, unknown> = {
+    // The backend assigns id/status/progress; send only what the UI knows.
+    const item: Partial<backend.DownloadItem> = {
         track_name: meta.trackName || "",
         artist_name: meta.artistName || "",
         album_name: meta.albumName || "",
@@ -74,8 +94,13 @@ async function enqueue(meta: EnqueueMeta): Promise<string> {
         position: meta.position || 0,
         service: qobuzDirect ? "qobuz" : badgeService,
         apply_folder: meta.applyFolder,
+        // Persisted with the queue item: the backend files the audio by the
+        // same playlist folder rule as covers, lyrics and the M3U, even
+        // after a restart.
+        playlist_name: meta.playlist?.name?.trim() || "",
+        playlist_owner: meta.playlist?.owner?.trim() || "",
     };
-    return App()["EnqueueDownload"](item);
+    return EnqueueDownload(item as backend.DownloadItem);
 }
 
 type ItemState = { status: string; file: string; error: string };
@@ -96,6 +121,13 @@ export function useDownload() {
     const [failedTracks, setFailedTracks] = useState<Set<string>>(new Set());
     const [skippedTracks, setSkippedTracks] = useState<Set<string>>(new Set());
     const [currentDownloadInfo, setCurrentDownloadInfo] = useState<{ name: string; artists: string } | null>(null);
+
+    // Serve-mode capabilities: gate M3U/log exports on actual capability
+    // flags rather than a blanket isServeMode() check. The ref lets async
+    // callbacks (finishBatchExtras) read the latest value.
+    const caps = useServeCapabilities();
+    const capsRef = useRef<ServeCapabilities>(caps);
+    useEffect(() => { capsRef.current = caps; }, [caps]);
 
     // itemID -> the caller-facing track key (spotify id / qobuz_ pseudo id).
     const trackedRef = useRef<Map<string, string>>(new Map());
@@ -118,7 +150,7 @@ export function useDownload() {
             if ((st.status === "completed" || st.status === "skipped") && st.file) paths.push(st.file);
             if (st.status === "failed") failures.push(`${key}: ${st.error || "failed"}`);
         }
-        if (settings.createM3u8File && paths.length > 0) {
+        if (shouldExportM3u(capsRef.current, !!settings.createM3u8File, paths.length)) {
             try {
                 await CreateM3U8File(batch.folderName, settings.downloadPath, paths);
                 toast.success("M3U8 playlist created");
@@ -126,7 +158,7 @@ export function useDownload() {
                 logger.error(`failed to create m3u8 playlist: ${err}`);
             }
         }
-        if (settings.exportLogsFile && failures.length > 0) {
+        if (shouldExportLog(capsRef.current, !!settings.exportLogsFile, failures.length)) {
             const lines = [`Download Report - ${new Date().toLocaleString()}`, "-".repeat(50), "", ...failures];
             try { await CreateLogFile(batch.folderName, settings.downloadPath, lines); } catch { /* ignore */ }
         }
@@ -144,8 +176,8 @@ export function useDownload() {
         pollRef.current = window.setInterval(async () => {
             const tracked = trackedRef.current;
             if (tracked.size === 0) { stopPolling(); return; }
-            let info: any = null;
-            try { info = await App()["GetDownloadQueue"](); } catch { return; }
+            let info: backend.DownloadQueueInfo;
+            try { info = await GetDownloadQueue(); } catch { return; }
             const states = new Map<string, ItemState>();
             for (const q of info?.queue || []) {
                 if (tracked.has(q.id)) states.set(q.id, { status: q.status, file: q.file_path || "", error: q.error_message || "" });
@@ -164,7 +196,7 @@ export function useDownload() {
                     case "failed": failed++; nextFailed.add(key); break;
                     case "downloading": {
                         downloading = key;
-                        const q = (info?.queue || []).find((x: any) => x.id === itemID);
+                        const q = (info?.queue || []).find((x) => x.id === itemID);
                         if (q) current = { name: q.track_name, artists: q.artist_name };
                         break;
                     }
@@ -201,7 +233,7 @@ export function useDownload() {
         }, 800);
     };
 
-    const trackMetaToEnqueue = (track: TrackMetadata, position: number, applyFolder: boolean): EnqueueMeta => ({
+    const trackMetaToEnqueue = (track: TrackMetadata, position: number, applyFolder: boolean, playlist?: PlaylistContext): EnqueueMeta => ({
         id: track.spotify_id || "",
         trackName: track.name,
         artistName: track.artists,
@@ -223,27 +255,16 @@ export function useDownload() {
         isrc: track.isrc,
         albumId: track.album_id,
         applyFolder,
+        playlist,
     });
 
-    const handleDownloadTrack = async (id: string, trackName?: string, artistName?: string, albumName?: string, spotifyId?: string, _playlistName?: string, durationMs?: number, position?: number, albumArtist?: string, releaseDate?: string, coverUrl?: string, spotifyTrackNumber?: number, spotifyDiscNumber?: number, spotifyTotalTracks?: number, spotifyTotalDiscs?: number, copyright?: string, publisher?: string, albumTypeHint?: string, upcHint?: string, albumIdHint?: string, isrcHint?: string) => {
-        if (!id) {
-            toast.error("No ID found for this track");
-            return;
-        }
+    const queueSingle = async (key: string, meta: EnqueueMeta) => {
         const settings = getSettings();
-        const displayArtist = settings.useFirstArtistOnly && artistName ? getFirstArtist(artistName) : artistName;
-        logger.info(`queued download: ${trackName} - ${displayArtist}`);
+        const displayArtist = settings.useFirstArtistOnly && meta.artistName ? getFirstArtist(meta.artistName) : meta.artistName;
+        logger.info(`queued download: ${meta.trackName} - ${displayArtist}`);
         try {
-            const itemID = await enqueue({
-                id, trackName, artistName, albumName, spotifyId, durationMs, position,
-                albumArtist, releaseDate, coverUrl,
-                trackNumber: spotifyTrackNumber, discNumber: spotifyDiscNumber,
-                totalTracks: spotifyTotalTracks, totalDiscs: spotifyTotalDiscs,
-                copyright, publisher, albumType: albumTypeHint, upc: upcHint,
-                albumId: albumIdHint, isrc: isrcHint,
-                applyFolder: false,
-            });
-            trackedRef.current.set(itemID, id);
+            const itemID = await enqueue(meta);
+            trackedRef.current.set(itemID, key);
             setIsDownloading(true);
             ensurePolling();
         } catch (err) {
@@ -251,7 +272,46 @@ export function useDownload() {
         }
     };
 
-    const enqueueBatch = async (tracks: TrackMetadata[], folderName?: string, kind: "all" | "selected" = "all") => {
+    // _folderName is the page's folder label (album, artist or playlist
+    // name). It does not decide where audio goes: only an explicit playlist
+    // context does, so album and artist pages never file into a "playlist".
+    const handleDownloadTrack = async (id: string, trackName?: string, artistName?: string, albumName?: string, spotifyId?: string, _folderName?: string, durationMs?: number, position?: number, albumArtist?: string, releaseDate?: string, coverUrl?: string, spotifyTrackNumber?: number, spotifyDiscNumber?: number, spotifyTotalTracks?: number, spotifyTotalDiscs?: number, copyright?: string, publisher?: string, albumTypeHint?: string, upcHint?: string, albumIdHint?: string, isrcHint?: string, playlist?: PlaylistContext) => {
+        if (!id) {
+            toast.error("No ID found for this track");
+            return;
+        }
+        await queueSingle(id, {
+            id, trackName, artistName, albumName, spotifyId, durationMs, position,
+            albumArtist, releaseDate, coverUrl,
+            trackNumber: spotifyTrackNumber, discNumber: spotifyDiscNumber,
+            totalTracks: spotifyTotalTracks, totalDiscs: spotifyTotalDiscs,
+            copyright, publisher, albumType: albumTypeHint, upc: upcHint,
+            albumId: albumIdHint, isrc: isrcHint,
+            applyFolder: false,
+            playlist,
+        });
+    };
+
+    /** handleDownloadTrack with a playlist bound, for playlist track lists. */
+    const downloadTrackForPlaylist = (playlist: PlaylistContext): typeof handleDownloadTrack =>
+        (id, trackName, artistName, albumName, spotifyId, folderName, durationMs, position, albumArtist, releaseDate, coverUrl, trackNumber, discNumber, totalTracks, totalDiscs, copyright, publisher, albumType, upc, albumId, isrc) =>
+            handleDownloadTrack(id, trackName, artistName, albumName, spotifyId, folderName, durationMs, position, albumArtist, releaseDate, coverUrl, trackNumber, discNumber, totalTracks, totalDiscs, copyright, publisher, albumType, upc, albumId, isrc, playlist);
+
+    /** Queue one track from a playlist surface that has no full TrackMetadata. */
+    const handleDownloadPlaylistTrack = async (playlist: PlaylistContext, track: { id: string; name?: string; artists?: string; album?: string; durationMs?: number }) => {
+        if (!track.id) {
+            toast.error("No ID found for this track");
+            return;
+        }
+        await queueSingle(track.id, {
+            id: track.id, trackName: track.name, artistName: track.artists, albumName: track.album,
+            spotifyId: track.id, durationMs: track.durationMs,
+            applyFolder: false,
+            playlist,
+        });
+    };
+
+    const enqueueBatch = async (tracks: TrackMetadata[], folderName?: string, kind: "all" | "selected" = "all", playlist?: PlaylistContext) => {
         const withIds = tracks.filter((t) => t.spotify_id);
         if (withIds.length === 0) {
             toast.error("No tracks available for download");
@@ -263,13 +323,24 @@ export function useDownload() {
         setIsDownloading(true);
         setDownloadProgress(0);
         setDownloadRemainingCount(withIds.length);
-        batchRef.current = { folderName, total: withIds.length };
+        // A playlist batch's M3U carries the same name as its folder.
+        const extrasName = playlist
+            ? buildPlaylistFolderName(playlist.name, playlist.owner, !!getSettings().playlistOwnerFolderName) || folderName
+            : folderName;
+        batchRef.current = { folderName: extrasName, total: withIds.length };
+        // The backend returns the existing item's ID for a track that is
+        // already queued (the same track can be listed on several releases),
+        // so distinct IDs are the real count.
+        const queuedIDs = new Set<string>();
+        let failed = 0;
         try {
             for (let i = 0; i < withIds.length; i++) {
                 try {
-                    const itemID = await enqueue(trackMetaToEnqueue(withIds[i], i + 1, true));
+                    const itemID = await enqueue(trackMetaToEnqueue(withIds[i], i + 1, true, playlist));
                     trackedRef.current.set(itemID, withIds[i].spotify_id || "");
+                    queuedIDs.add(itemID);
                 } catch (err) {
+                    failed++;
                     logger.error(`failed to queue ${withIds[i].name}: ${err}`);
                 }
             }
@@ -277,14 +348,20 @@ export function useDownload() {
             setIsEnqueuing(false);
         }
         ensurePolling();
-        toast.info(`${withIds.length} track${withIds.length === 1 ? "" : "s"} added to the queue`);
+        const added = queuedIDs.size;
+        const duplicates = withIds.length - added - failed;
+        const extra = [
+            duplicates > 0 ? `${duplicates} already queued` : "",
+            failed > 0 ? `${failed} could not be queued` : "",
+        ].filter(Boolean).join(", ");
+        toast.info(`${added} track${added === 1 ? "" : "s"} added to the queue${extra ? ` (${extra})` : ""}`);
     };
 
-    const handleDownloadAll = async (tracks: TrackMetadata[], folderName?: string, _isAlbum?: boolean) => {
-        await enqueueBatch(tracks, folderName, "all");
+    const handleDownloadAll = async (tracks: TrackMetadata[], folderName?: string, _isAlbum?: boolean, playlist?: PlaylistContext) => {
+        await enqueueBatch(tracks, folderName, "all", playlist);
     };
 
-    const handleDownloadSelected = async (selectedTracks: string[], allTracks: TrackMetadata[], folderName?: string, _isAlbum?: boolean) => {
+    const handleDownloadSelected = async (selectedTracks: string[], allTracks: TrackMetadata[], folderName?: string, _isAlbum?: boolean, playlist?: PlaylistContext) => {
         if (selectedTracks.length === 0) {
             toast.error("No tracks selected");
             return;
@@ -292,7 +369,7 @@ export function useDownload() {
         const chosen = selectedTracks
             .map((id) => allTracks.find((t) => t.spotify_id === id))
             .filter((t): t is TrackMetadata => t !== undefined);
-        await enqueueBatch(chosen, folderName, "selected");
+        await enqueueBatch(chosen, folderName, "selected", playlist);
     };
 
     const handleStopDownload = () => {
@@ -300,12 +377,12 @@ export function useDownload() {
         void (async () => {
             try {
                 // Drop this hook's still-queued items, then cancel the active one.
-                const info = await App()["GetDownloadQueue"]();
+                const info = await GetDownloadQueue();
                 const mineQueued = (info?.queue || [])
-                    .filter((q: any) => trackedRef.current.has(q.id) && q.status === "queued")
-                    .map((q: any) => q.id);
-                if (mineQueued.length > 0) await App()["RemoveDownloadItems"](mineQueued);
-                await App()["ForceStopDownloads"]();
+                    .filter((q) => trackedRef.current.has(q.id) && q.status === "queued")
+                    .map((q) => q.id);
+                if (mineQueued.length > 0) await RemoveDownloadItems(mineQueued);
+                await ForceStopDownloads();
             } catch (err) {
                 console.error("Failed to stop downloads:", err);
             }
@@ -331,6 +408,8 @@ export function useDownload() {
         skippedTracks,
         currentDownloadInfo,
         handleDownloadTrack,
+        downloadTrackForPlaylist,
+        handleDownloadPlaylistTrack,
         handleDownloadSelected,
         handleDownloadAll,
         handleStopDownload,

@@ -59,5 +59,6 @@ export function saveAudioAnalysisPreferences(preferences: AudioAnalysisPreferenc
         }));
     }
     catch {
+        // Storage unavailable or full: keep the preferences for this session only.
     }
 }

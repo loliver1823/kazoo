@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,8 +82,118 @@ func SanitizeSettingsMap(settings map[string]interface{}) map[string]interface{}
 	sanitized["customTidalApi"] = customAPI
 	sanitized["downloader"] = sanitizeDownloaderValue(sanitized["downloader"])
 	sanitized["autoOrder"] = sanitizeAutoOrderValue(sanitized["autoOrder"])
+	applyLegacyFilenameFormat(sanitized)
+	applyNamingDefaults(sanitized)
+	applyFilenameDiscPrefixDefault(sanitized)
 
 	return sanitized
+}
+
+// The library layout: <Album Artist>/[Year] Album/<disc>-<track>. Title,
+// where {disc} renders only for multi-disc releases (so single-disc albums
+// read "01. Title"). Mirrored by DEFAULT_SETTINGS in
+// frontend/src/lib/settings.ts — keep the two in step.
+const (
+	DefaultFolderTemplate        = "{album_artist}/[{year}] {album}"
+	DefaultFilenameTemplate      = discPrefixFilenameTemplate
+	DefaultAlbumFilenameTemplate = discPrefixAlbumTemplate
+)
+
+// applyNamingDefaults fills naming templates that were never set.
+//
+// The download queue and the library organizer read config.json directly,
+// not the frontend's normalized copy. Without this, a config that lacks
+// these keys — a partial file, or one written before they existed — makes
+// the queue file downloads loose at the download root as "{title}" while
+// Settings shows the default template. Only an absent key is filled: an
+// empty string is a deliberate "no subfolder" and is left alone.
+func applyNamingDefaults(settings map[string]interface{}) {
+	defaults := map[string]string{
+		"folderTemplate":        DefaultFolderTemplate,
+		"filenameTemplate":      DefaultFilenameTemplate,
+		"albumFilenameTemplate": DefaultAlbumFilenameTemplate,
+	}
+	for key, def := range defaults {
+		if _, ok := settings[key].(string); !ok {
+			settings[key] = def
+		}
+	}
+}
+
+// legacyFilenamePresets maps the pre-template "filenameFormat" setting to
+// the preset (and template) that names files identically. The old
+// trackNumber flag prefixed "NN. ", which a template only does through
+// {track}, so it selects the numbered variant.
+var legacyFilenamePresets = map[string]struct {
+	plain, numbered       string
+	plainTpl, numberedTpl string
+}{
+	"title-artist": {"title-artist", "track-title-artist", "{title} - {artist}", "{track}. {title} - {artist}"},
+	"artist-title": {"artist-title", "track-artist-title", "{artist} - {title}", "{track}. {artist} - {title}"},
+	"title":        {"title", "track-title", "{title}", "{track}. {title}"},
+}
+
+// applyLegacyFilenameFormat migrates a config that still has only the old
+// "filenameFormat" key. It mirrors normalizeSettingsPayload in
+// frontend/src/lib/settings.ts (shared cases in
+// testdata/legacy_filename_migrations.json): the queue and organizer read
+// config.json directly, so without this they would name files by the
+// default template while Settings showed the user's legacy choice. A
+// stored filenamePreset means the migration already happened; an unknown
+// value is not guessed at and the default template applies.
+func applyLegacyFilenameFormat(settings map[string]interface{}) {
+	if _, migrated := settings["filenamePreset"]; migrated {
+		return
+	}
+	format, _ := settings["filenameFormat"].(string)
+	legacy, ok := legacyFilenamePresets[format]
+	if !ok {
+		return
+	}
+	if numbered, _ := settings["trackNumber"].(bool); numbered {
+		settings["filenamePreset"] = legacy.numbered
+		settings["filenameTemplate"] = legacy.numberedTpl
+		return
+	}
+	settings["filenamePreset"] = legacy.plain
+	settings["filenameTemplate"] = legacy.plainTpl
+}
+
+// Filename templates before and after the disc/track prefix became default.
+// The artist is deliberately not in the new one: files already live under
+// "<Album Artist>/[Year] Album", so repeating it in every file name is noise.
+const (
+	legacyFilenameTemplate      = "{artist} - {title}"
+	legacyAlbumFilenameTemplate = "{track}. {title}"
+	// Briefly the default between the prefix landing and the artist being
+	// dropped from it. Migrated too, so nobody is left carrying it.
+	interimFilenameTemplate    = "{disc}-{track}. {artist} - {title}"
+	discPrefixFilenameTemplate = "{disc}-{track}. {title}"
+	discPrefixAlbumTemplate    = "{disc}-{track}. {title}"
+)
+
+// applyFilenameDiscPrefixDefault moves anyone still on the old default
+// filename onto the disc/track-prefixed one.
+//
+// This has to happen here rather than only in the settings UI: the download
+// queue and the library organizer read the stored settings directly, so a
+// migration that runs when Settings is opened would leave them naming files
+// the old way until someone happened to visit that screen — and the two
+// would disagree in the meantime. A template that was chosen deliberately is
+// left alone, and the flag the UI writes on save stops a deliberate return
+// to the old naming being undone on the next load.
+func applyFilenameDiscPrefixDefault(settings map[string]interface{}) {
+	if migrated, ok := settings["filenameDiscPrefixMigrated"].(bool); ok && migrated {
+		return
+	}
+	if v, ok := settings["filenameTemplate"].(string); ok &&
+		(v == legacyFilenameTemplate || v == interimFilenameTemplate) {
+		settings["filenameTemplate"] = discPrefixFilenameTemplate
+		settings["filenamePreset"] = "disc-track-title"
+	}
+	if v, ok := settings["albumFilenameTemplate"].(string); ok && v == legacyAlbumFilenameTemplate {
+		settings["albumFilenameTemplate"] = discPrefixAlbumTemplate
+	}
 }
 
 func CleanupLegacyTidalPublicAPIState() error {
@@ -125,11 +236,36 @@ func SanitizePersistedConfigSettings() error {
 		return err
 	}
 
-	return os.WriteFile(configPath, payload, 0o644)
+	return WriteFileAtomic(configPath, payload, 0o644)
+}
+
+// SaveConfigSettings sanitizes settings and persists them as config.json.
+//
+// The write is atomic (WriteFileAtomic): a failure — full disk, no
+// permission, a value JSON cannot encode — returns an error and leaves the
+// previous config.json intact, so the UI can say the save failed instead
+// of showing success over a truncated or stale file.
+func SaveConfigSettings(settings map[string]interface{}) error {
+	if settings == nil {
+		// Writing "null" would silently wipe every setting on next load.
+		return errors.New("no settings to save")
+	}
+	configPath, err := GetConfigPath()
+	if err != nil {
+		return err
+	}
+	payload, err := json.MarshalIndent(SanitizeSettingsMap(settings), "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode settings: %w", err)
+	}
+	if err := WriteFileAtomic(configPath, payload, 0o644); err != nil {
+		return fmt.Errorf("save settings: %w", err)
+	}
+	return nil
 }
 
 func GetDefaultMusicPath() string {
-	// The Android shell points this at app-scoped external storage.
+	// Environment override for the default music directory.
 	if p := strings.TrimSpace(os.Getenv("KAZOO_DEFAULT_MUSIC_DIR")); p != "" {
 		return p
 	}

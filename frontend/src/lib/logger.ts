@@ -8,6 +8,9 @@ class Logger {
     private logs: LogEntry[] = [];
     private maxLogs = 500;
     private listeners: Set<() => void> = new Set();
+    // Copy handed to React's useSyncExternalStore: the same array until the
+    // next change, then rebuilt on demand.
+    private snapshot: LogEntry[] | null = null;
     private addLog(level: LogLevel, message: string) {
         const entry: LogEntry = {
             timestamp: new Date(),
@@ -38,6 +41,12 @@ class Logger {
     getLogs(): LogEntry[] {
         return [...this.logs];
     }
+    getSnapshot(): LogEntry[] {
+        if (this.snapshot === null) {
+            this.snapshot = [...this.logs];
+        }
+        return this.snapshot;
+    }
     clear() {
         this.logs = [];
         this.notifyListeners();
@@ -47,6 +56,7 @@ class Logger {
         return () => this.listeners.delete(listener);
     }
     private notifyListeners() {
+        this.snapshot = null;
         this.listeners.forEach((listener) => listener());
     }
 }

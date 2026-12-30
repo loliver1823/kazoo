@@ -24,9 +24,16 @@ export async function createPreviewPlayback(url: string, volume: number): Promis
     };
     window.addEventListener("settingsUpdated", handleSettingsUpdated);
     window.addEventListener(PREVIEW_VOLUME_CHANGED_EVENT, handlePreviewVolumeChanged);
+    let destroyed = false;
     return {
         audio,
+        // Idempotent: a superseded preview may be released by both the newer
+        // request and its own failed continuation.
         destroy: () => {
+            if (destroyed) {
+                return;
+            }
+            destroyed = true;
             window.removeEventListener("settingsUpdated", handleSettingsUpdated);
             window.removeEventListener(PREVIEW_VOLUME_CHANGED_EVENT, handlePreviewVolumeChanged);
             audio.pause();

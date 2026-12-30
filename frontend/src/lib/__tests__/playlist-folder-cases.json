@@ -1,0 +1,20 @@
+{
+  "_comment": "Shared by playlist.test.ts and playlist_context_test.go: the frontend (covers, lyrics, M3U) and the queue runner (audio) must file a playlist identically.",
+  "folderName": [
+    { "name": "Road Trip", "owner": "alice", "includeOwner": false, "want": "Road Trip" },
+    { "name": "Road Trip", "owner": "alice", "includeOwner": true, "want": "Road Trip, alice" },
+    { "name": "Road Trip", "owner": "road trip", "includeOwner": true, "want": "Road Trip" },
+    { "name": "Road Trip", "owner": "", "includeOwner": true, "want": "Road Trip" },
+    { "name": "", "owner": "alice", "includeOwner": true, "want": "" },
+    { "name": "  Mix  ", "owner": " bob ", "includeOwner": true, "want": "Mix, bob" }
+  ],
+  "ownFolder": [
+    { "createPlaylistFolder": true, "folderTemplate": "", "playlist": "Road Trip", "want": true },
+    { "createPlaylistFolder": true, "folderTemplate": "[{year}]", "playlist": "Road Trip", "want": true },
+    { "createPlaylistFolder": true, "folderTemplate": "{album_artist}/[{year}] {album}", "playlist": "Road Trip", "want": false },
+    { "createPlaylistFolder": true, "folderTemplate": "{artist}", "playlist": "Road Trip", "want": false },
+    { "createPlaylistFolder": true, "folderTemplate": "Playlists/{playlist}", "playlist": "Road Trip", "want": false },
+    { "createPlaylistFolder": false, "folderTemplate": "", "playlist": "Road Trip", "want": false },
+    { "createPlaylistFolder": true, "folderTemplate": "", "playlist": "", "want": false }
+  ]
+}

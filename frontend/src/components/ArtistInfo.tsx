@@ -18,6 +18,7 @@ import { useState, useMemo } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { useServeCapabilities } from "@/lib/serve-mode";
 interface ArtistInfoProps {
     artistInfo: {
         name: string;
@@ -106,6 +107,7 @@ interface ArtistInfoProps {
     onBack?: () => void;
 }
 export function ArtistInfo({ artistInfo, albumList, trackList, onBrowseQobuz, searchQuery, sortBy, selectedTracks, downloadedTracks, failedTracks, skippedTracks, downloadingTrack, isDownloading, isEnqueuing, bulkDownloadType, downloadProgress, downloadRemainingCount, currentDownloadInfo, currentPage, itemsPerPage, downloadedLyrics, failedLyrics, skippedLyrics, downloadingLyricsTrack, checkingAvailabilityTrack, availabilityMap, downloadedCovers, failedCovers, skippedCovers, downloadingCoverTrack, isBulkDownloadingCovers, isBulkDownloadingLyrics, isMetadataLoading = false, onSearchChange, onSortChange, onToggleTrack, onToggleSelectAll, onSelectTrackRange, onDownloadTrack, onDownloadLyrics, onDownloadCover, onCheckAvailability, onDownloadAllLyrics, onDownloadAllCovers, onDownloadAll, onDownloadSelected, onStopDownload, onOpenFolder, onAlbumClick, onArtistClick, onPageChange, onTrackClick, onBack, }: ArtistInfoProps) {
+    const caps = useServeCapabilities();
     const [downloadingHeader, setDownloadingHeader] = useState(false);
     const [downloadingAvatar, setDownloadingAvatar] = useState(false);
     const [downloadingGalleryIndex, setDownloadingGalleryIndex] = useState<number | null>(null);
@@ -319,7 +321,7 @@ export function ArtistInfo({ artistInfo, albumList, trackList, onBrowseQobuz, se
                         failCount++;
                     }
                 }
-                catch (error) {
+                catch {
                     failCount++;
                 }
             }
@@ -718,7 +720,7 @@ export function ArtistInfo({ artistInfo, albumList, trackList, onBrowseQobuz, se
                     <p>Download All Separate Covers</p>
                   </TooltipContent>
                 </Tooltip>)}
-              {downloadedTracks.size > 0 && (<Tooltip>
+              {downloadedTracks.size > 0 && caps.folderOpen && (<Tooltip>
                   <TooltipTrigger asChild>
                     <Button onClick={onOpenFolder} size="icon" variant="outline">
                       <FolderOpen className="h-4 w-4"/>

@@ -1,61 +1,209 @@
 package backend
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 )
 
-func mapQobuzQualityToCommunity(quality string) string {
+// mapQobuzQualityToZarz maps Kazoo's Qobuz format ids to the zarz quality
+// names (qobuz-web mapMusicDLQuality).
+func mapQobuzQualityToZarz(quality string) string {
 	switch strings.TrimSpace(quality) {
-	case "27", "7":
-		return "24"
+	case "27":
+		return "hi-res-max"
+	case "7":
+		return "hi-res"
 	default:
-		return "16"
+		return "cd"
 	}
 }
 
-func (q *QobuzDownloader) getQobuzCommunityDownloadURL(trackID int64, quality string) (string, error) {
-	payload, err := json.Marshal(map[string]string{
-		"id":      fmt.Sprintf("%d", trackID),
-		"quality": mapQobuzQualityToCommunity(quality),
-	})
+// qobuzZarzTrackURL is the track reference the zarz /dl/qbz route hashes
+// for its ticket check, so the ticket must be minted for the same string.
+func qobuzZarzTrackURL(trackID int64) string {
+	return fmt.Sprintf("https://open.qobuz.com/track/%d", trackID)
+}
+
+const arcodDefaultBaseURL = "https://arcod.xyz"
+
+// arcodBaseURL is replaceable by tests. Arcod serves Qobuz FLACs through
+// plain HTTPS JSON; there is no login, Turnstile challenge or local pacer.
+// Its shared account pool is still operated by someone else, so a temporary
+// server limit or outage can never be guaranteed away.
+var arcodBaseURL = arcodDefaultBaseURL
+
+// dabBaseURL is replaceable by tests. DAB serves Qobuz FLACs using the same
+// public track ID; neither its stream endpoint nor the audio ticket requires
+// a Kazoo login or browser challenge.
+const dabDefaultBaseURL = "https://dabmusic.xyz"
+
+var dabBaseURL = dabDefaultBaseURL
+
+const (
+	dabLookupTimeout  = 10 * time.Second
+	dabBreakerTimeout = 5 * time.Minute
+)
+
+var dabCircuit = struct {
+	sync.Mutex
+	until time.Time
+}{}
+
+// The browserless gateways should fail quickly without becoming a queue-wide
+// cooldown. One unhealthy DAB response buys five minutes for Arcod and Zarz,
+// then a single new lookup tests whether DAB has recovered.
+func (q *QobuzDownloader) getQobuzDABDownloadURL(trackID int64, quality string) (string, error) {
+	dabCircuit.Lock()
+	if time.Now().Before(dabCircuit.until) {
+		dabCircuit.Unlock()
+		return "", fmt.Errorf("DAB gateway health breaker open")
+	}
+	dabCircuit.Unlock()
+	streamURL, err := q.resolveQobuzDABDownloadURL(trackID, quality)
+	if err != nil && !IsDownloadCancelledError(err) {
+		dabCircuit.Lock()
+		dabCircuit.until = time.Now().Add(dabBreakerTimeout)
+		dabCircuit.Unlock()
+	}
+	return streamURL, err
+}
+
+type dabStreamResponse struct {
+	URL       string `json:"url"`
+	StreamURL string `json:"streamUrl"`
+}
+
+func (q *QobuzDownloader) resolveQobuzDABDownloadURL(trackID int64, quality string) (string, error) {
+	switch quality {
+	case "5", "6", "7", "27":
+	default:
+		quality = "27"
+	}
+	endpoint := fmt.Sprintf("%s/api/stream?trackId=%d&quality=%s", strings.TrimRight(dabBaseURL, "/"), trackID, url.QueryEscape(quality))
+	req, err := NewRequestWithDefaultHeaders(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}
+	ctx, cancel := context.WithTimeout(ActiveDownloadContext(), dabLookupTimeout)
+	defer cancel()
+	req = req.WithContext(ctx)
+	req.Header.Set("Accept", "application/json")
+	resp, err := q.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("DAB stream lookup failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, zarzMaxResponseBody))
+	if err != nil {
+		return "", fmt.Errorf("failed to read DAB stream response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("DAB stream lookup returned status %d: %s", resp.StatusCode, previewQobuzResponseBody(body, 200))
+	}
+	var stream dabStreamResponse
+	if err := json.Unmarshal(body, &stream); err != nil {
+		return "", fmt.Errorf("failed to decode DAB stream response: %w", err)
+	}
+	streamURL := strings.TrimSpace(stream.StreamURL)
+	if streamURL == "" {
+		streamURL = strings.TrimSpace(stream.URL)
+	}
+	if !qobuzURLLooksStreamable(streamURL) {
+		return "", fmt.Errorf("DAB returned no streamable URL")
+	}
+	return streamURL, nil
+}
 
-	resp, err := doCommunityRequest(q.client, "Qobuz", func() (*http.Request, error) {
-		req, err := NewRequestWithDefaultHeaders(http.MethodPost, GetQobuzCommunityDownloadURL(), bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-		if err := setCommunityRequestHeaders(req); err != nil {
-			return nil, err
-		}
-		return req, nil
-	})
+type arcodStreamResponse struct {
+	URL      string `json:"url"`
+	MimeType string `json:"mimeType"`
+	Quality  int    `json:"quality"`
+	TrackID  string `json:"trackId"`
+}
+
+func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string) (string, error) {
+	switch quality {
+	case "5", "6", "7", "27":
+	default:
+		quality = "27"
+	}
+
+	endpoint := fmt.Sprintf("%s/api/player/stream/%d?quality=%s", strings.TrimRight(arcodBaseURL, "/"), trackID, url.QueryEscape(quality))
+	req, err := NewRequestWithDefaultHeaders(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
+	}
+	req = req.WithContext(ActiveDownloadContext())
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := q.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("arcod stream lookup failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, zarzMaxResponseBody))
+	if err != nil {
+		return "", fmt.Errorf("failed to read arcod stream response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("arcod stream lookup returned status %d: %s", resp.StatusCode, previewQobuzResponseBody(body, 200))
+	}
+
+	var stream arcodStreamResponse
+	if err := json.Unmarshal(body, &stream); err != nil {
+		return "", fmt.Errorf("failed to decode arcod stream response: %w", err)
+	}
+	if !qobuzURLLooksStreamable(stream.URL) {
+		return "", fmt.Errorf("arcod returned no streamable URL")
+	}
+	if quality != "5" && !strings.EqualFold(strings.TrimSpace(stream.MimeType), "audio/flac") {
+		return "", fmt.Errorf("arcod returned %q, not a FLAC stream", stream.MimeType)
+	}
+	return strings.TrimSpace(stream.URL), nil
+}
+
+func (q *QobuzDownloader) getQobuzZarzDownloadURL(trackID int64, quality string) (string, error) {
+	trackURL := qobuzZarzTrackURL(trackID)
+	payload, err := json.Marshal(struct {
+		Quality    string `json:"quality"`
+		UploadToR2 bool   `json:"upload_to_r2"`
+		ID         string `json:"id"`
+		Type       string `json:"type"`
+		URL        string `json:"url"`
+	}{
+		Quality: mapQobuzQualityToZarz(quality),
+		ID:      fmt.Sprintf("%d", trackID),
+		Type:    "track",
+		URL:     trackURL,
+	})
 	if err != nil {
 		return "", err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("qobuz community API returned status %d", resp.StatusCode)
+
+	resp, err := zarzProviderRequest(q.client, zarzQobuzService, "qbz", trackURL, "/dl/qbz", payload)
+	if err != nil {
+		return "", err
+	}
+	if resp.Status != http.StatusOK {
+		// The server explains itself in the body ("not available in this
+		// region", a quality complaint, …); keep it in the message.
+		return "", zarzStatusError("qobuz zarz API", resp)
+	}
+	if message := zarzPayloadError(resp.Body); message != "" {
+		return "", fmt.Errorf("qobuz zarz API error: %s", message)
 	}
 
-	downloadURL := extractQobuzStreamingURL(body)
+	downloadURL := extractQobuzStreamingURL(resp.Body)
 	if downloadURL == "" {
-		return "", fmt.Errorf("no streamable URL in qobuz community response")
+		return "", fmt.Errorf("no streamable URL in qobuz zarz response: %s", previewQobuzResponseBody(resp.Body, 200))
 	}
 	return downloadURL, nil
 }

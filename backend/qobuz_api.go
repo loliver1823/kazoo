@@ -384,7 +384,13 @@ func doQobuzSignedRequest(method string, path string, params url.Values, client 
 }
 
 func doQobuzSignedJSONRequest(path string, params url.Values, target interface{}) error {
-	resp, err := doQobuzSignedRequest(http.MethodGet, path, params, &http.Client{Timeout: 20 * time.Second})
+	return doQobuzSignedJSONRequestWithClient(&http.Client{Timeout: 20 * time.Second}, path, params, target)
+}
+
+// doQobuzSignedJSONRequestWithClient is doQobuzSignedJSONRequest over a
+// caller-supplied client (for example one bound to an operation's context).
+func doQobuzSignedJSONRequestWithClient(client *http.Client, path string, params url.Values, target interface{}) error {
+	resp, err := doQobuzSignedRequest(http.MethodGet, path, params, client)
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Download, FolderOpen, ImageDown, FileText, ArrowLeft, ListMusic } from "lucide-react";
 import { SyncSpotifyPlaylist } from "../../wailsjs/go/main/App";
-import { openSpotifyPlaylistView } from "@/components/PlaylistSyncPage";
+import { openSpotifyPlaylistView } from "@/lib/page-links";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchAndSort } from "./SearchAndSort";
@@ -16,6 +16,7 @@ import { joinPath, sanitizePath } from "@/lib/utils";
 import { parseTemplate, type TemplateData } from "@/lib/settings";
 import { buildPlaylistFolderName } from "@/lib/playlist";
 import { SourceSelect } from "./SourceSelect";
+import { useServeCapabilities } from "@/lib/serve-mode";
 import type { TrackMetadata, TrackAvailability } from "@/types/api";
 interface PlaylistInfoProps {
     playlistInfo: {
@@ -96,6 +97,7 @@ interface PlaylistInfoProps {
     onBack?: () => void;
 }
 export function PlaylistInfo({ playlistInfo, trackList, playlistUrl, searchQuery, sortBy, selectedTracks, downloadedTracks, failedTracks, skippedTracks, downloadingTrack, isDownloading, isEnqueuing, bulkDownloadType, downloadProgress, downloadRemainingCount, currentDownloadInfo, currentPage, itemsPerPage, downloadedLyrics, failedLyrics, skippedLyrics, downloadingLyricsTrack, checkingAvailabilityTrack, availabilityMap, downloadedCovers, failedCovers, skippedCovers, downloadingCoverTrack, isBulkDownloadingCovers, isBulkDownloadingLyrics, isMetadataLoading = false, onSearchChange, onSortChange, onToggleTrack, onToggleSelectAll, onSelectTrackRange, onDownloadTrack, onDownloadLyrics, onDownloadCover, onCheckAvailability, onDownloadAllLyrics, onDownloadAllCovers, onDownloadAll, onDownloadSelected, onStopDownload, onOpenFolder, onPageChange, onAlbumClick, onArtistClick, onTrackClick, onBack, }: PlaylistInfoProps) {
+    const caps = useServeCapabilities();
     const settings = getSettings();
     const playlistName = playlistInfo.owner.name;
     const playlistFolderName = buildPlaylistFolderName(playlistName, playlistInfo.owner.display_name, settings.playlistOwnerFolderName);
@@ -254,7 +256,7 @@ export function PlaylistInfo({ playlistInfo, trackList, playlistUrl, searchQuery
                       <p>Download All Separate Covers</p>
                     </TooltipContent>
                   </Tooltip>)}
-                {downloadedTracks.size > 0 && (<Tooltip>
+                {downloadedTracks.size > 0 && caps.folderOpen && (<Tooltip>
                     <TooltipTrigger asChild>
                       <Button onClick={onOpenFolder} variant="outline" size="icon">
                         <FolderOpen className="h-4 w-4"/>

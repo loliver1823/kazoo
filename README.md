@@ -6,7 +6,7 @@ plays them, and can download whatever you're missing in FLAC from Tidal, Qobuz
 or Amazon Music, tagged and filed to match the rest of your collection.
 
 Built with Go, [Wails](https://wails.io) and React. Runs on Windows, macOS and
-Linux, with a beta Android build.
+Linux.
 
 ## Features
 
@@ -31,6 +31,14 @@ Linux, with a beta Android build.
 - Search artists, albums, tracks and playlists, or paste a Spotify URL.
 - Downloads come from the source shown on the quality badge. If you want a
   specific source, pin it with the dropdown.
+- If that source can't deliver a track, Kazoo tries the others and the queue row
+  says where the file came from and why. A pinned source never falls back.
+- No accounts needed. Downloads go through independent community gateways, so
+  availability changes from day to day. Some of them ask for a browser check
+  now and then. Kazoo runs it in a hidden browser (Edge, Chrome or Chromium) with
+  a temporary profile of its own. If that doesn't finish, it opens the check for
+  you to complete, and there's a paste box as a last resort.
+- You can point Tidal or Qobuz at your own gateway in Settings.
 - Artists whose music isn't on Spotify (or is only partially there) can be
   browsed and downloaded through the Qobuz catalog view.
 - The queue survives restarts, skips files you already have, and when a source
@@ -77,7 +85,6 @@ Grab the latest build from [Releases](../../releases):
 | macOS | `Kazoo.dmg` |
 | Linux x64 | `Kazoo.AppImage` |
 | Linux ARM64 | `Kazoo-ARM.AppImage` |
-| Android (beta) | `Kazoo.apk` (arm64, sideload) |
 
 Desktop builds check for updates at launch and can update themselves in place.
 There's also a "Check now" button in Settings.
@@ -114,20 +121,6 @@ browser on the machine:
 ```bash
 kazoo serve 127.0.0.1:8899
 ```
-
-### Android
-
-The backend is pure Go, so it cross-compiles to a native Android binary that a
-small WebView shell runs on-device:
-
-```powershell
-wails build                       # produces frontend/dist
-.\scripts\build-android.ps1       # cross-compiles the server + assembles the APK
-# -> android-app/app/build/outputs/apk/debug/app-debug.apk (arm64)
-```
-
-Requires JDK 17+, the Android SDK and Gradle 8.5+. Downloads go to the app's
-scoped storage (`Android/data/wtf.kazoo/files/Music`).
 
 ## File layout
 

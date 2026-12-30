@@ -1,4 +1,5 @@
 import { CHECK_TIMEOUT_MS, withTimeout } from "@/lib/async-timeout";
+import { FetchKazooStatusPayload as FetchKazooStatusPayloadBinding, LogStatusConsole as LogStatusConsoleBinding } from "../../wailsjs/go/main/App";
 export type ApiCheckStatus = "checking" | "online" | "offline" | "idle";
 export interface ApiSource {
     id: string;
@@ -28,8 +29,8 @@ export const KAZOO_NEXT_SOURCES: KazooNextSource[] = [
 type KazooStatusPayloadKind = "next" | "current";
 const KAZOO_STATUS_MAX_ATTEMPTS = 3;
 const KAZOO_STATUS_RETRY_DELAY_MS = 1200;
-const LogStatusConsole = (level: string, message: string): Promise<void> => (window as any)["go"]["main"]["App"]["LogStatusConsole"](level, message);
-const FetchKazooStatusPayload = (kind: KazooStatusPayloadKind): Promise<KazooNextStatusResponse> => (window as any)["go"]["main"]["App"]["FetchKazooStatusPayload"](kind);
+const LogStatusConsole = (level: string, message: string): Promise<void> => LogStatusConsoleBinding(level, message);
+const FetchKazooStatusPayload = (kind: KazooStatusPayloadKind): Promise<KazooNextStatusResponse> => FetchKazooStatusPayloadBinding(kind);
 type ApiStatusState = {
     checkingSources: Record<string, boolean>;
     statuses: Record<string, ApiCheckStatus>;

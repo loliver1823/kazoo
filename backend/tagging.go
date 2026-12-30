@@ -1,16 +1,16 @@
 package backend
 
 import (
+	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	pathfilepath "path/filepath"
 	"strconv"
 	"strings"
 
-	"go.senan.xyz/taglib"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 )
 
 func TagFile(filePath string, metadata Metadata, coverPath string) error {
@@ -65,14 +65,14 @@ func buildTagMap(filePath string, metadata Metadata) map[string][]string {
 
 	addTag(taglib.Title, metadata.Title)
 
-	addTagValues(taglib.Artist, SplitArtistCredits(metadata.Artist, separator))
+	addTagValues(taglib.Artist, SplitArtistCredits(metadata.Artist))
 	if _, ok := tags[taglib.Artist]; !ok {
 		addTag(taglib.Artist, metadata.Artist)
 	}
 
 	addTag(taglib.Album, metadata.Album)
 
-	addTagValues(taglib.AlbumArtist, SplitArtistCredits(metadata.AlbumArtist, separator))
+	addTagValues(taglib.AlbumArtist, SplitArtistCredits(metadata.AlbumArtist))
 	if _, ok := tags[taglib.AlbumArtist]; !ok {
 		addTag(taglib.AlbumArtist, metadata.AlbumArtist)
 	}
@@ -113,7 +113,7 @@ func buildTagMap(filePath string, metadata Metadata) map[string][]string {
 		addTag("PUBLISHER", metadata.Publisher)
 	}
 
-	addTagValues(taglib.Composer, SplitArtistCredits(metadata.Composer, separator))
+	addTagValues(taglib.Composer, SplitArtistCredits(metadata.Composer))
 	if _, ok := tags[taglib.Composer]; !ok {
 		addTag(taglib.Composer, metadata.Composer)
 	}
@@ -138,23 +138,22 @@ func buildTagMap(filePath string, metadata Metadata) map[string][]string {
 }
 
 func writeTagImage(filePath string, coverPath string) error {
-	imgData, err := os.ReadFile(coverPath)
+	imgData, err := ReadLocalImageBytes(coverPath, MaxImageFileBytes)
 	if err != nil {
 		return fmt.Errorf("failed to read cover image: %w", err)
 	}
 	if len(imgData) == 0 {
 		return fmt.Errorf("cover image is empty")
 	}
-
-	mimeType := http.DetectContentType(imgData)
-	if idx := strings.Index(mimeType, ";"); idx >= 0 {
-		mimeType = mimeType[:idx]
+	// Fully decode (complete, within limits) and apply the embedding format
+	// policy: JPEG/PNG kept as-is, WebP/GIF transcoded to JPEG. The MIME type
+	// written to the tag is the validated format's (AUD-004/AUD-019).
+	embData, mimeType, verr := toEmbeddable(imgData, "")
+	if verr != nil {
+		return fmt.Errorf("cover image invalid: %w", verr)
 	}
-	if mimeType == "application/octet-stream" {
-		mimeType = ""
-	}
 
-	if err := taglib.WriteImageOptions(norm.NFC.String(filePath), imgData, 0, "Front Cover", "Cover", mimeType); err != nil {
+	if err := taglib.WriteImageOptions(norm.NFC.String(filePath), embData, 0, "Front Cover", "Cover", mimeType); err != nil {
 		return fmt.Errorf("failed to write image: %w", err)
 	}
 	return nil
@@ -255,23 +254,43 @@ func shouldRetryM4ARewriteWithMP4(output string) bool {
 		strings.Contains(lower, "could not write header")
 }
 
+// errNoEmbeddedArt means the reader found no picture (as opposed to refusing
+// or failing to read one).
+var errNoEmbeddedArt = errors.New("no cover art found")
+
 func extractCoverArtWithTagLib(filePath string) (string, error) {
-	imgData, err := taglib.ReadImage(norm.NFC.String(filePath))
+	// Bounded before any copy into Go memory (AUD-004/AUD-019); an
+	// oversized picture comes back as taglib.ErrImageTooLarge.
+	imgData, err := readEmbeddedImage(filePath)
 	if err != nil {
 		return "", err
 	}
 	if len(imgData) == 0 {
-		return "", fmt.Errorf("no cover art found")
+		return "", errNoEmbeddedArt
 	}
+	return writeValidatedTempCover(imgData)
+}
 
-	ext := imageExtensionFromBytes(imgData)
-	tmpFile, err := os.CreateTemp("", "cover-*"+ext)
+// writeValidatedTempCover checks extracted cover bytes against
+// MaxImageFileBytes, fully validates them, and writes them to a new temp
+// file whose extension is the validated format's. Nothing is written for
+// invalid data.
+func writeValidatedTempCover(data []byte) (string, error) {
+	if int64(len(data)) > MaxImageFileBytes {
+		return "", fmt.Errorf("embedded cover art exceeds %d byte limit", MaxImageFileBytes)
+	}
+	_, format, err := ValidateImageBytes(data)
+	if err != nil {
+		return "", fmt.Errorf("embedded cover art invalid: %w", err)
+	}
+	tmpFile, err := os.CreateTemp("", "cover-*"+ImageFormatExt(format))
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file: %w", err)
 	}
 	defer tmpFile.Close()
 
-	if _, err := tmpFile.Write(imgData); err != nil {
+	if _, err := tmpFile.Write(data); err != nil {
+		tmpFile.Close()
 		os.Remove(tmpFile.Name())
 		return "", fmt.Errorf("failed to write cover art: %w", err)
 	}
@@ -294,19 +313,6 @@ func extractLyricsWithTagLib(filePath string) (string, error) {
 	}
 
 	return "", nil
-}
-
-func imageExtensionFromBytes(data []byte) string {
-	switch http.DetectContentType(data) {
-	case "image/png":
-		return ".png"
-	case "image/gif":
-		return ".gif"
-	case "image/webp":
-		return ".webp"
-	default:
-		return ".jpg"
-	}
 }
 
 func extractFullMetadataWithTagLib(filePath string) (Metadata, error) {

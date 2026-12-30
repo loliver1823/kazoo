@@ -96,9 +96,10 @@ function StaticBugIcon() {
 }
 function BugReportIcon({ className, size = 28, loop = false, ...props }: BugReportIconProps) {
     const [mode, setMode] = useState<ReportIconMode>("bug");
+    // Looping off returns to the bug face (during render).
+    if (!loop && mode !== "bug") setMode("bug");
     useEffect(() => {
         if (!loop) {
-            setMode("bug");
             return;
         }
         const intervalId = window.setInterval(() => {

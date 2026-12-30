@@ -8,7 +8,6 @@ package backend
 
 import (
 	"crypto/sha1"
-	"encoding/base64"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -17,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"go.senan.xyz/taglib"
 	"golang.org/x/text/unicode/norm"
+	"kazoo/backend/internal/taglib"
 )
 
 // --- Plex-style field locks --------------------------------------------------
@@ -245,11 +244,11 @@ func artistArtFile(key, ext string) (string, error) {
 // storeArtistImageFile loads an image (path/URL), normalises it, writes it under
 // artist_art keyed by `key`, and returns the destination path + ".jpg"/".png".
 func storeArtistImageFile(key, source string) (string, error) {
-	raw, err := loadImageBytes(source)
+	raw, declared, err := loadImageBytes(source)
 	if err != nil {
 		return "", err
 	}
-	data, mime, err := toEmbeddable(raw)
+	data, mime, err := toEmbeddable(raw, declared)
 	if err != nil {
 		return "", err
 	}
@@ -271,15 +270,17 @@ func artistImageDataURL(path string) string {
 	if path == "" {
 		return ""
 	}
-	data, err := os.ReadFile(path)
+	data, err := ReadLocalImageBytes(path, MaxImageFileBytes)
 	if err != nil || len(data) == 0 {
 		return ""
 	}
-	mime := "image/jpeg"
-	if strings.HasSuffix(strings.ToLower(path), ".png") {
-		mime = "image/png"
+	// Validate before serving to the browser; the MIME type is the validated
+	// format's, not the file extension's (AUD-004/AUD-019).
+	_, format, verr := ValidateImageBytes(data)
+	if verr != nil {
+		return ""
 	}
-	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+	return imageDataURL(format, data)
 }
 
 // SetArtistImage stores an image (local path or URL) as the artist's photo.

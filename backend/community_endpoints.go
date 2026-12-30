@@ -24,6 +24,10 @@ var communityURLSeedParts = [][]byte{
 
 var communityURLAAD = []byte("spotiflac|community|url|v1")
 
+// The spotbye Qobuz (qbz-oss) and Amazon (amz-oss) hosts were retired
+// upstream (every request 404s, measured 2026-11-03); those sources now go
+// through the zarz backend (zarz_session.go). Only Tidal and the
+// verification service remain here.
 var (
 	tidalCommunityURLNonce = []byte{
 		0x67, 0xfc, 0xe8, 0xc2, 0x2e, 0x43, 0xef, 0x00, 0x03, 0x8e, 0xf7, 0x7c,
@@ -36,32 +40,6 @@ var (
 	tidalCommunityURLTag = []byte{
 		0xa8, 0x67, 0xc6, 0x71, 0x4c, 0x5c, 0x2a, 0xfc, 0x4e, 0x83, 0xfc, 0x0b,
 		0x36, 0xcc, 0x21, 0xe9,
-	}
-
-	qobuzCommunityURLNonce = []byte{
-		0x36, 0xf7, 0x2d, 0xdf, 0x93, 0xea, 0x36, 0x68, 0xb6, 0x66, 0xf0, 0x5a,
-	}
-	qobuzCommunityURLCiphertext = []byte{
-		0x56, 0x5d, 0x00, 0xd6, 0x0b, 0x39, 0x8a, 0x14, 0xd3, 0x88, 0x30, 0x04,
-		0x58, 0x3d, 0x8f, 0x1b, 0x09, 0x87, 0x02, 0xb3, 0x37, 0xf7, 0x09, 0xd3,
-		0xeb, 0x44, 0x72, 0x47, 0xc9, 0x44,
-	}
-	qobuzCommunityURLTag = []byte{
-		0x40, 0x9f, 0xa0, 0xe8, 0x50, 0x4a, 0x7e, 0xee, 0x29, 0x7e, 0x29, 0x01,
-		0x6b, 0x05, 0x3a, 0xdc,
-	}
-
-	amazonCommunityURLNonce = []byte{
-		0x3a, 0xb7, 0xd4, 0xd5, 0xd1, 0x7b, 0xbf, 0x11, 0x1d, 0x50, 0xfa, 0x81,
-	}
-	amazonCommunityURLCiphertext = []byte{
-		0x7a, 0x2b, 0x4e, 0x52, 0x98, 0x85, 0x24, 0xa9, 0x58, 0xb9, 0x85, 0x63,
-		0xef, 0x8e, 0x5a, 0x01, 0x3c, 0xa4, 0xf5, 0x94, 0xe4, 0x68, 0x46, 0x19,
-		0x06, 0x48, 0x32, 0xd8, 0xb8, 0xfa,
-	}
-	amazonCommunityURLTag = []byte{
-		0x6e, 0x13, 0x44, 0x7b, 0x9e, 0x5e, 0x7f, 0x95, 0x57, 0xc7, 0x8e, 0x80,
-		0x42, 0x8e, 0x76, 0x49,
 	}
 
 	communityVerifyURLNonce = []byte{
@@ -146,21 +124,6 @@ func GetTidalCommunityDownloadURL() string {
 	return base + communityDownloadPath
 }
 
-func GetQobuzCommunityDownloadURL() string {
-	base, _ := decryptCommunityURL(qobuzCommunityURLNonce, qobuzCommunityURLCiphertext, qobuzCommunityURLTag)
-	return base + communityDownloadPath
-}
-
-func GetQobuzCommunityHealthURL() string {
-	base, _ := decryptCommunityURL(qobuzCommunityURLNonce, qobuzCommunityURLCiphertext, qobuzCommunityURLTag)
-	return base + "/health"
-}
-
-func GetAmazonCommunityDownloadURL() string {
-	base, _ := decryptCommunityURL(amazonCommunityURLNonce, amazonCommunityURLCiphertext, amazonCommunityURLTag)
-	return base + communityDownloadPath
-}
-
 func GetCommunityVerifyURL() string {
 	base, _ := decryptCommunityURL(communityVerifyURLNonce, communityVerifyURLCiphertext, communityVerifyURLTag)
 	return base
@@ -222,12 +185,26 @@ func doCommunityRequest(client *http.Client, service string, reqFn func() (*http
 	var lastErr error
 	verificationRetried := false
 	for attempt := 0; attempt <= communityRateLimitMaxRetries; attempt++ {
+		// Wait out the learned meter first. Asking early only earns a 429
+		// telling us to wait exactly this long anyway.
+		if delay := communityPaceDelay(service); delay > 0 {
+			Dbgf("%s pacing: next download in %.0fs\n", service, delay.Seconds())
+			SetRateLimitCooldown(delay.Seconds())
+			sleepErr := SleepWithDownloadContext(delay)
+			ClearRateLimitCooldown()
+			if sleepErr != nil {
+				return nil, sleepErr
+			}
+		}
+
 		req, err := reqFn()
 		if err != nil {
 			return nil, err
 		}
 
-		resp, err := client.Do(req)
+		// Bound to the executing download: removing or cancelling its queue
+		// row aborts the request in flight.
+		resp, err := client.Do(req.WithContext(ActiveDownloadContext()))
 		if err != nil {
 			return nil, err
 		}
@@ -250,12 +227,14 @@ func doCommunityRequest(client *http.Client, service string, reqFn func() (*http
 			resp.StatusCode != http.StatusGatewayTimeout {
 			ClearRateLimitCooldown()
 			ClearCommunityCooldown()
+			noteCommunityAccepted(service)
 			return resp, nil
 		}
 
 		var wait time.Duration
 		if resp.StatusCode == http.StatusTooManyRequests {
 			wait = communityRetryAfter(resp)
+			noteCommunityRefused(service, wait)
 			lastErr = fmt.Errorf("%s community API rate limited (429)", service)
 		} else {
 			wait = time.Duration(attempt+1) * 5 * time.Second

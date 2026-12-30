@@ -31,7 +31,7 @@ func main() {
 	app := NewApp()
 
 	// Headless mode: `kazoo serve [addr]` runs the full app behind an HTTP
-	// bridge — the portability layer for browsers and the Android shell.
+	// bridge — the portability layer for browsers.
 	if len(os.Args) > 1 && os.Args[1] == "serve" {
 		addr := "127.0.0.1:8899"
 		if len(os.Args) > 2 {

@@ -2,9 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { fetchSpotifyMetadata } from "@/lib/api";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { logger } from "@/lib/logger";
-import { SearchSpotifyByType } from "../../wailsjs/go/main/App";
+import { GetQobuzArtistDiscography, SearchSpotifyByType } from "../../wailsjs/go/main/App";
 import { EventsOff, EventsOn } from "../../wailsjs/runtime/runtime";
-import type { SpotifyMetadataResponse } from "@/types/api";
+import type { SpotifyMetadataResponse, TrackMetadata } from "@/types/api";
+// "metadata-stream" events: first the release/artist header (a metadata
+// response whose track list may not have arrived yet), then track batches.
+type MetadataStreamEvent = TrackMetadata[] | (SpotifyMetadataResponse & { track_list?: TrackMetadata[] }) | null;
 export function useMetadata() {
     const [loading, setLoading] = useState(false);
     const [metadata, setMetadata] = useState<SpotifyMetadataResponse | null>(null);
@@ -61,7 +64,7 @@ export function useMetadata() {
         }
     }, [loading]);
     useEffect(() => {
-        const handler = (data: any) => {
+        const handler = (data: MetadataStreamEvent) => {
             if (!data) {
                 return;
             }
@@ -195,12 +198,12 @@ export function useMetadata() {
         setMetadata(null);
         logger.info(`fetching ${artistName} discography from Qobuz...`);
         try {
-            const jsonString = await (window as any)["go"]["main"]["App"]["GetQobuzArtistDiscography"](artistName);
+            const jsonString = await GetQobuzArtistDiscography(artistName);
             const data = JSON.parse(jsonString);
             // Switching catalog source shouldn't lose the artist's identity —
             // keep the richer Spotify profile (bio, banner, gallery, stats)
             // and only swap the discography underneath it.
-            const prev: any = previousView;
+            const prev = previousView;
             if (prev && "artist_info" in prev && prev.artist_info) {
                 const p = prev.artist_info;
                 data.artist_info = {
@@ -256,9 +259,9 @@ export function useMetadata() {
         if (album.id?.startsWith("qobuz_album_")) {
             const cur = metadataRef.current;
             if (cur && "track_list" in cur) {
-                const tracks = (cur.track_list || []).filter((t: any) => t.album_id === album.id);
+                const tracks = (cur.track_list || []).filter((t) => t.album_id === album.id);
                 if (tracks.length > 0) {
-                    const first = tracks[0] as any;
+                    const first = tracks[0];
                     pushView(metadataRef.current);
                     setMetadata({
                         album_info: {
@@ -269,7 +272,7 @@ export function useMetadata() {
                             images: first.images || "",
                         },
                         track_list: tracks,
-                    } as any);
+                    });
                     return album.external_urls;
                 }
             }

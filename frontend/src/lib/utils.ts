@@ -37,7 +37,7 @@ export function openExternal(url: string) {
     try {
         BrowserOpenURL(url);
     }
-    catch (error) {
+    catch {
         if (typeof window !== "undefined") {
             window.open(url, "_blank", "noopener,noreferrer");
         }
@@ -46,15 +46,26 @@ export function openExternal(url: string) {
 export function plural(count: number, noun: string): string {
     return `${count.toLocaleString()} ${noun}${count === 1 ? "" : "s"}`;
 }
-// First artist out of a joined credit string, for the "use first artist only"
-// download setting. Splits on ";" (the tag separator), Spotify's ", " join and
-// feat markers — never on "&" or "/", which live inside real names (AC/DC,
-// Simon & Garfunkel). A band name containing ", " still truncates; that's
-// inherent to flat joined strings and the setting is an explicit opt-in.
+// Only ";" separates artists in a serialized artist field (CLAUDE.md
+// "Artist separators"; the fullwidth form is accepted like the library
+// scanner does). Commas, "&", "/" and "feat." live inside real names —
+// "Chunk! No, Captain Chunk!", "Simon & Garfunkel", "AC/DC" — so they never
+// split. Mirrors backend SplitArtistField.
+export const ARTIST_FIELD_SEPARATOR = "; ";
+export function splitArtistField(value: string): string[] {
+    if (!value)
+        return [];
+    return value.split(/\s*[;；]\s*/).map((part) => part.trim()).filter(Boolean);
+}
+// Serializes names into one artist field that splitArtistField recovers.
+export function joinArtistField(names: readonly string[]): string {
+    return names.map((name) => (name || "").trim()).filter(Boolean).join(ARTIST_FIELD_SEPARATOR);
+}
+// First (primary) artist of a serialized credit, for "use first artist only"
+// and template previews. Mirrors backend GetFirstArtist, so cover/lyrics
+// sidecars are named exactly like the audio file the backend writes.
 export function getFirstArtist(artistString: string): string {
     if (!artistString)
         return artistString;
-    const delimiters = /\s*;\s*|,\s+|\s+(?:feat\.?|ft\.?|featuring)\s+/i;
-    const parts = artistString.split(delimiters);
-    return parts[0].trim();
+    return splitArtistField(artistString)[0] ?? artistString.trim();
 }

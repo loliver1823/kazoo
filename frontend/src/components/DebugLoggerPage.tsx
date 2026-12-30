@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useSyncExternalStore } from "react";
 import { Trash2, Copy, Check, FileDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { logger, type LogEntry } from "@/lib/logger";
@@ -20,8 +20,10 @@ function formatTime(date: Date): string {
         second: "2-digit",
     });
 }
+const subscribeToLogs = (listener: () => void) => logger.subscribe(listener);
+const getLogsSnapshot = (): LogEntry[] => logger.getSnapshot();
 export function DebugLoggerPage() {
-    const [logs, setLogs] = useState<LogEntry[]>([]);
+    const logs = useSyncExternalStore(subscribeToLogs, getLogsSnapshot);
     const [copied, setCopied] = useState(false);
     const scrollRef = useRef<HTMLDivElement>(null);
     const queueInfo = useDownloadQueueData();
@@ -31,15 +33,6 @@ export function DebugLoggerPage() {
         queueInfo.failed_count > 0 ||
         queueInfo.skipped_count > 0;
     const canExportFailed = hasDownloadActivity && queueInfo.failed_count > 0;
-    useEffect(() => {
-        const unsubscribe = logger.subscribe(() => {
-            setLogs(logger.getLogs());
-        });
-        setLogs(logger.getLogs());
-        return () => {
-            unsubscribe();
-        };
-    }, []);
     useEffect(() => {
         if (scrollRef.current) {
             scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
