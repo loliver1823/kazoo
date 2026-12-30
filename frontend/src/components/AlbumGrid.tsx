@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Check, Disc3, ListEnd, Pencil, Play, RefreshCw, Trash2, User } from "lucide-react";
+import { Bookmark, Check, Disc3, ListEnd, Pencil, Play, RefreshCw, Trash2, User } from "lucide-react";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { Cover, QualityStamp } from "@/components/LibraryArt";
 import { GetAlbumTracks } from "../../wailsjs/go/main/App";
@@ -39,12 +39,14 @@ export function SelectBox({ checked, onToggle }: { checked: boolean; onToggle: (
 interface AlbumActions {
     onOpen: (a: Album) => void; onArtist?: (name: string) => void; onEdit?: (a: Album) => void;
     onDelete?: (a: Album) => void; onRefresh?: (a: Album) => void;
+    // "My library" of a home library; the item shows only with a label.
+    saveLabel?: string; onSave?: (a: Album) => void;
     selectedKeys?: Set<string>; onToggle?: (key: string) => void;
 }
 
 // One library album: cover, title and quality, with play on hover and its
 // actions on right-click. extra goes under the card (it may hold a button).
-export function AlbumCard({ album: a, sub, extra, onOpen, onArtist, onEdit, onDelete, onRefresh, selectedKeys, onSelect, onToggle }: AlbumActions & {
+export function AlbumCard({ album: a, sub, extra, onOpen, onArtist, onEdit, onDelete, onRefresh, saveLabel, onSave, selectedKeys, onSelect, onToggle }: AlbumActions & {
     album: Album; sub?: string; extra?: ReactNode; onSelect?: (e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => void;
 }) {
     const card = (
@@ -69,6 +71,7 @@ export function AlbumCard({ album: a, sub, extra, onOpen, onArtist, onEdit, onDe
             <ContextMenuContent className="w-48">
                 <ContextMenuItem onSelect={() => void playAlbumNow(a)}><Play className="h-4 w-4 mr-2" /> Play</ContextMenuItem>
                 <ContextMenuItem onSelect={() => void queueAlbumTracks(a)}><ListEnd className="h-4 w-4 mr-2" /> Add to queue</ContextMenuItem>
+                {saveLabel && onSave && <ContextMenuItem onSelect={() => onSave(a)}><Bookmark className="h-4 w-4 mr-2" /> {saveLabel}</ContextMenuItem>}
                 <ContextMenuSeparator />
                 <ContextMenuItem onSelect={() => onOpen(a)}><Disc3 className="h-4 w-4 mr-2" /> Go to album</ContextMenuItem>
                 {onArtist && a.albumArtist && <ContextMenuItem onSelect={() => onArtist(a.albumArtist)}><User className="h-4 w-4 mr-2" /> Go to artist</ContextMenuItem>}

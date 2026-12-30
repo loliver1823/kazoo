@@ -7,6 +7,7 @@
 // malformed data, the frontend stays locked down.
 
 import { createContext, createElement, useContext, useState, useEffect, type ReactNode } from "react";
+import { getHome } from "@/lib/home";
 
 export interface ServeCapabilities {
     selfUpdate: boolean;
@@ -40,6 +41,16 @@ export const desktopCapabilities: ServeCapabilities = {
     spectrumSave: true,
     lyricsFolder: true,
     imageSelection: true,
+};
+
+// Desktop app on a home library: this PC's tools all work, but the library's
+// folders are on the server, so nothing here can open or write them.
+export const homeCapabilities: ServeCapabilities = {
+    ...desktopCapabilities,
+    nativeDialogs: false,
+    folderOpen: false,
+    m3uExport: false,
+    logExport: false,
 };
 
 // Serve mode: DENY-BY-DEFAULT. The initial state before GetServeCapabilities
@@ -106,7 +117,7 @@ export function ServeCapabilitiesProvider({ children }: { children: ReactNode })
     // Lazy initializer: evaluate isServeMode() at render time so the
     // provider picks up serve-mode even if the module loaded earlier.
     const [serveCaps, setServeCaps] = useState<ServeCapabilities>(() =>
-        isServeMode() ? serveDefaultCapabilities : desktopCapabilities
+        isServeMode() ? serveDefaultCapabilities : getHome() ? homeCapabilities : desktopCapabilities
     );
 
     useEffect(() => {

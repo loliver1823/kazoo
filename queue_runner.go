@@ -91,7 +91,7 @@ func (a *App) loadRunnerSettings() runnerSettings {
 		trackNumber:           settingsBool(m, "trackNumber", false),
 		useFirstArtistOnly:    settingsBool(m, "useFirstArtistOnly", false),
 		useSingleGenre:        settingsBool(m, "useSingleGenre", false),
-		embedGenre:            settingsBool(m, "embedGenre", false),
+		embedGenre:            settingsBool(m, "embedGenre", len(m) == 0), // on for new installs, as in settings.ts
 		embedLyrics:           settingsBool(m, "embedLyrics", false),
 		embedMaxQualityCover:  settingsBool(m, "embedMaxQualityCover", false),
 		saveCover:             settingsBool(m, "saveCover", false),
@@ -403,7 +403,8 @@ var (
 // runDownloadQueue is the worker loop. Started once at app startup.
 func (a *App) runDownloadQueue() {
 	for {
-		if backend.IsQueuePaused() {
+		// A home library has its own queue; this PC's waits until disconnect.
+		if backend.IsQueuePaused() || a.home.Load() != nil {
 			time.Sleep(1500 * time.Millisecond)
 			continue
 		}
@@ -413,6 +414,15 @@ func (a *App) runDownloadQueue() {
 			continue
 		}
 		a.processQueueItem(ctx, item)
+		if path, people := backend.QueueItemResult(item.ID); path != "" && len(people) > 0 {
+			a.libraryJob(func() {
+				if err := backend.SaveDownloadedTrack(people, path); err != nil {
+					backend.Dbgf("My library: %v\n", err)
+					return
+				}
+				a.emit("library:changed", map[string]any{"kind": "saved"})
+			})
+		}
 		// Only now is the item's flow over: a removal waiting on it may
 		// drop the row.
 		end()

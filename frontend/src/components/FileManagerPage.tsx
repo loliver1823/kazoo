@@ -1,3 +1,4 @@
+import { getHome } from "@/lib/home";
 import { useState, useEffect, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -66,7 +67,8 @@ function formatFileSize(bytes: number): string {
 export function FileManagerPage() {
     const [rootPath, setRootPath] = useState(() => {
         const settings = getSettings();
-        return settings.downloadPath || "";
+        // A home library's folder is on the server, not on this PC.
+        return getHome() ? "" : settings.downloadPath || "";
     });
     const [allFiles, setAllFiles] = useState<FileNode[]>([]);
     const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());

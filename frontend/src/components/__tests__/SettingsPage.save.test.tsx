@@ -104,3 +104,18 @@ describe('SettingsPage save', () => {
         expect(getSettings().filenameTemplate).toBe('{title} - {artist}')
     })
 })
+
+describe('SettingsPage without a home library', () => {
+    it('shows no Home library tab until someone asks for it', async () => {
+        const { SettingsPage } = await loadPage()
+        render(createElement(SettingsPage, { onUnsavedChangesChange: vi.fn() }))
+        expect(screen.queryByRole('button', { name: 'Home library' })).toBeNull()
+        expect(goApp.HomeDiscover).toBeUndefined()
+
+        fireEvent.click(screen.getByRole('button', { name: 'Connect to a home library' }))
+        expect(screen.getByRole('button', { name: 'Home library' })).toBeTruthy()
+
+        fireEvent.click(screen.getByRole('button', { name: 'General' }))
+        expect(screen.queryByRole('button', { name: 'Home library' })).toBeNull()
+    })
+})

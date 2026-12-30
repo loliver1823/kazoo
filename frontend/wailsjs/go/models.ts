@@ -488,6 +488,7 @@ export namespace backend {
 	    source?: string;
 	    fallback_from?: string;
 	    fallback_reason?: string;
+	    people?: number[];
 	
 	    static createFrom(source: any = {}) {
 	        return new DownloadItem(source);
@@ -531,6 +532,7 @@ export namespace backend {
 	        this.source = source["source"];
 	        this.fallback_from = source["fallback_from"];
 	        this.fallback_reason = source["fallback_reason"];
+	        this.people = source["people"];
 	    }
 	}
 	export class DownloadQueueInfo {
@@ -896,6 +898,22 @@ export namespace backend {
 	        this.timestamp = source["timestamp"];
 	    }
 	}
+	export class HomePerson {
+	    id: number;
+	    name: string;
+	    owner: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new HomePerson(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.owner = source["owner"];
+	    }
+	}
 	export class ImageInfo {
 	    width: number;
 	    height: number;
@@ -974,6 +992,7 @@ export namespace backend {
 	    desc: boolean;
 	    limit: number;
 	    offset: number;
+	    mine: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new LibraryQuery(source);
@@ -987,6 +1006,7 @@ export namespace backend {
 	        this.desc = source["desc"];
 	        this.limit = source["limit"];
 	        this.offset = source["offset"];
+	        this.mine = source["mine"];
 	    }
 	}
 	export class TrackArtist {
@@ -2220,6 +2240,64 @@ export namespace main {
 	        this.artist_name = source["artist_name"];
 	        this.output_dir = source["output_dir"];
 	    }
+	}
+	export class HomeFound {
+	    name: string;
+	    address: string;
+	    version: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new HomeFound(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.address = source["address"];
+	        this.version = source["version"];
+	    }
+	}
+	export class HomeStatus {
+	    connected: boolean;
+	    online: boolean;
+	    signedOut: boolean;
+	    name: string;
+	    os: string;
+	    person: backend.HomePerson;
+	    localMethods: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new HomeStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.connected = source["connected"];
+	        this.online = source["online"];
+	        this.signedOut = source["signedOut"];
+	        this.name = source["name"];
+	        this.os = source["os"];
+	        this.person = this.convertValues(source["person"], backend.HomePerson);
+	        this.localMethods = source["localMethods"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class InstallFFmpegWithBrewResponse {
 	    success: boolean;

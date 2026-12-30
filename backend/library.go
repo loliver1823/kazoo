@@ -141,6 +141,10 @@ type LibraryQuery struct {
 	Desc    bool              `json:"desc"`
 	Limit   int               `json:"limit"`
 	Offset  int               `json:"offset"`
+	// Mine limits the result to the person's saved tracks ("My library").
+	Mine bool `json:"mine"`
+	// Person is set by the app, never by a caller over the network.
+	Person PersonID `json:"-"`
 }
 
 var audioExts = map[string]bool{
@@ -175,7 +179,8 @@ func libraryDSN(path string) (string, error) {
 		// The driver splits the DSN at '?'; such a path would be misparsed.
 		return "", fmt.Errorf("library database path contains '?': %s", path)
 	}
-	return path + "?_pragma=foreign_keys(1)", nil
+	// Wait briefly for another Kazoo process (kazoo home-code) instead of failing.
+	return path + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", nil
 }
 
 // initLibraryDBAt opens (creating if needed) the library database at path,
@@ -294,6 +299,10 @@ func initLibraryDBAt(path string) error {
 	if err := migrateIntegrity(db); err != nil {
 		db.Close()
 		return fmt.Errorf("library database integrity migration: %w", err)
+	}
+	if err := migratePeople(db); err != nil {
+		db.Close()
+		return fmt.Errorf("library database people migration: %w", err)
 	}
 	backfillFolders(db)
 	libDB = db
@@ -1073,6 +1082,9 @@ func QueryLibrary(q LibraryQuery) ([]LibraryTrack, error) {
 			args = append(args, v)
 		}
 	}
+	if q.Mine && q.Person != LocalPerson {
+		where = append(where, "id IN "+savedTracks(q.Person))
+	}
 	sqlStr := "SELECT " + trackCols + " FROM tracks"
 	if len(where) > 0 {
 		sqlStr += " WHERE " + strings.Join(where, " AND ")
@@ -1145,20 +1157,22 @@ func loadArtistsInto(tracks []LibraryTrack, byID map[int64]int) {
 	}
 }
 
-func LibraryFacets(field string) ([]Facet, error) {
+// The lists below take the person whose "My library" to show; LocalPerson
+// lists the whole library.
+func LibraryFacets(field string, mine PersonID) ([]Facet, error) {
 	if libDB == nil {
 		return nil, fmt.Errorf("library not initialized")
 	}
 	if field == "genre" {
-		return genreFacets()
+		return genreFacets(mine)
 	}
 	var query string
 	switch field {
 	case "artist":
-		query = "SELECT name, COUNT(DISTINCT track_id) FROM track_artists WHERE name != '' GROUP BY name ORDER BY 2 DESC, 1 ASC LIMIT 2000"
+		query = "SELECT name, COUNT(DISTINCT track_id) FROM track_artists WHERE name != ''" + onlySaved(mine, "track_id") + " GROUP BY name ORDER BY 2 DESC, 1 ASC LIMIT 2000"
 	case "album", "year", "album_artist":
-		query = fmt.Sprintf("SELECT %s, COUNT(*) FROM tracks WHERE %s IS NOT NULL AND %s != '' GROUP BY %s ORDER BY 2 DESC, 1 ASC LIMIT 2000",
-			field, field, field, field)
+		query = fmt.Sprintf("SELECT %s, COUNT(*) FROM tracks WHERE %s IS NOT NULL AND %s != ''%s GROUP BY %s ORDER BY 2 DESC, 1 ASC LIMIT 2000",
+			field, field, field, onlySaved(mine, "id"), field)
 	default:
 		return nil, fmt.Errorf("invalid facet field: %s", field)
 	}
@@ -1199,8 +1213,8 @@ func splitGenres(genre string) []string {
 
 // genreFacets lists each genre separately, so a track tagged "Rock; Punk"
 // counts under both rather than creating a bucket per combination.
-func genreFacets() ([]Facet, error) {
-	rows, err := libDB.Query("SELECT genre, COUNT(*) FROM tracks WHERE genre IS NOT NULL AND genre != '' GROUP BY genre")
+func genreFacets(mine PersonID) ([]Facet, error) {
+	rows, err := libDB.Query("SELECT genre, COUNT(*) FROM tracks WHERE genre IS NOT NULL AND genre != ''" + onlySaved(mine, "id") + " GROUP BY genre")
 	if err != nil {
 		return nil, err
 	}
@@ -1241,14 +1255,14 @@ func genreFacets() ([]Facet, error) {
 // the spacing variations tags carry ("Rock; Punk", "Rock;Punk").
 const genreMatchExpr = `(';' || REPLACE(REPLACE(genre, '; ', ';'), ' ;', ';') || ';') LIKE ('%;' || ? || ';%')`
 
-func LibraryStatsInfo() (LibStats, error) {
+func LibraryStatsInfo(mine PersonID) (LibStats, error) {
 	var s LibStats
 	if libDB == nil {
 		return s, fmt.Errorf("library not initialized")
 	}
-	libDB.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT album_id), COALESCE(SUM(size),0), COALESCE(SUM(duration),0) FROM tracks`).
+	libDB.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT album_id), COALESCE(SUM(size),0), COALESCE(SUM(duration),0) FROM tracks WHERE 1`+onlySaved(mine, "id")).
 		Scan(&s.Tracks, &s.Albums, &s.TotalSize, &s.TotalDuration)
-	libDB.QueryRow(`SELECT COUNT(DISTINCT name) FROM track_artists`).Scan(&s.Artists)
+	libDB.QueryRow(`SELECT COUNT(DISTINCT name) FROM track_artists WHERE 1`+onlySaved(mine, "track_id")).Scan(&s.Artists)
 	return s, nil
 }
 
@@ -1347,11 +1361,11 @@ func scanAlbums(rows *sql.Rows) ([]LibraryAlbum, error) {
 	return out, nil
 }
 
-func GetLibraryAlbums(search, sort string, desc bool) ([]LibraryAlbum, error) {
+func GetLibraryAlbums(search, sort string, desc bool, mine PersonID) ([]LibraryAlbum, error) {
 	if libDB == nil {
 		return nil, fmt.Errorf("library not initialized")
 	}
-	where := "album_id != ''"
+	where := "album_id != ''" + onlySaved(mine, "id")
 	var args []any
 	if s := strings.TrimSpace(search); s != "" {
 		where += " AND (album LIKE ? OR album_artist LIKE ? OR artist LIKE ?)"
@@ -1371,7 +1385,7 @@ func GetLibraryAlbums(search, sort string, desc bool) ([]LibraryAlbum, error) {
 	// Fold in virtual memberships: albums whose tracks (partly or wholly)
 	// live in other albums' folders via album_refs.
 	refRows, err := libDB.Query(`SELECT r.album_id, r.album, r.album_artist, MAX(r.year), COUNT(*), MIN(t.path)
-		FROM album_refs r JOIN tracks t ON t.id = r.track_id GROUP BY r.album_id`)
+		FROM album_refs r JOIN tracks t ON t.id = r.track_id WHERE 1` + onlySaved(mine, "t.id") + ` GROUP BY r.album_id`)
 	if err == nil {
 		index := map[string]int{}
 		for i := range out {
@@ -1851,11 +1865,11 @@ func GetAlbumTracks(albumID string) ([]LibraryTrack, error) {
 	return out, nil
 }
 
-func GetLibraryArtistsList(search, sort string, desc bool) ([]LibraryArtist, error) {
+func GetLibraryArtistsList(search, sort string, desc bool, mine PersonID) ([]LibraryArtist, error) {
 	if libDB == nil {
 		return nil, fmt.Errorf("library not initialized")
 	}
-	where := "name != ''"
+	where := "name != ''" + onlySaved(mine, "track_id")
 	var args []any
 	if s := strings.TrimSpace(search); s != "" {
 		where += " AND name LIKE ?"
@@ -2372,11 +2386,11 @@ func RemoveLibraryFolder(path string) (int, error) {
 // GetLibraryAlbumArtists lists the distinct album-artist field values (the main
 // credited artist per release) — distinct from GetLibraryArtistsList, which
 // includes every featuring/guest credit.
-func GetLibraryAlbumArtists(search, sort string, desc bool) ([]LibraryArtist, error) {
+func GetLibraryAlbumArtists(search, sort string, desc bool, mine PersonID) ([]LibraryArtist, error) {
 	if libDB == nil {
 		return nil, fmt.Errorf("library not initialized")
 	}
-	where := "album_artist != ''"
+	where := "album_artist != ''" + onlySaved(mine, "id")
 	var args []any
 	if s := strings.TrimSpace(search); s != "" {
 		where += " AND album_artist LIKE ?"

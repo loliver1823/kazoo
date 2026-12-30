@@ -78,7 +78,7 @@ func TestGenreFacetsAndFilterAgree(t *testing.T) {
 		{`C:\m\g.flac`, ""},
 	})
 
-	facets, err := LibraryFacets("genre")
+	facets, err := LibraryFacets("genre", LocalPerson)
 	if err != nil {
 		t.Fatalf("LibraryFacets: %v", err)
 	}

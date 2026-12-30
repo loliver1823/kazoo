@@ -161,17 +161,17 @@ export function GetFontsPath():Promise<string>;
 
 export function GetImageInfo(arg1:string):Promise<backend.ImageInfo>;
 
-export function GetLibraryAlbumArtists(arg1:string,arg2:string,arg3:boolean):Promise<Array<backend.LibraryArtist>>;
+export function GetLibraryAlbumArtists(arg1:string,arg2:string,arg3:boolean,arg4:boolean):Promise<Array<backend.LibraryArtist>>;
 
-export function GetLibraryAlbums(arg1:string,arg2:string,arg3:boolean):Promise<Array<backend.LibraryAlbum>>;
+export function GetLibraryAlbums(arg1:string,arg2:string,arg3:boolean,arg4:boolean):Promise<Array<backend.LibraryAlbum>>;
 
-export function GetLibraryArtistsList(arg1:string,arg2:string,arg3:boolean):Promise<Array<backend.LibraryArtist>>;
+export function GetLibraryArtistsList(arg1:string,arg2:string,arg3:boolean,arg4:boolean):Promise<Array<backend.LibraryArtist>>;
 
-export function GetLibraryFacets(arg1:string):Promise<Array<backend.Facet>>;
+export function GetLibraryFacets(arg1:string,arg2:boolean):Promise<Array<backend.Facet>>;
 
 export function GetLibraryFolders():Promise<Array<backend.LibraryFolder>>;
 
-export function GetLibraryStats():Promise<backend.LibStats>;
+export function GetLibraryStats(arg1:boolean):Promise<backend.LibStats>;
 
 export function GetLibraryTracks(arg1:backend.LibraryQuery):Promise<Array<backend.LibraryTrack>>;
 
@@ -191,6 +191,8 @@ export function GetQueueItemStatus(arg1:string):Promise<string>;
 
 export function GetRecentFetches():Promise<string>;
 
+export function GetSavedTrackIDs():Promise<Array<number>>;
+
 export function GetSpotifyMetadata(arg1:main.SpotifyMetadataRequest):Promise<string>;
 
 export function GetStreamingURLs(arg1:string,arg2:string):Promise<string>;
@@ -208,6 +210,16 @@ export function GetTrackISRC(arg1:string):Promise<string>;
 export function GetTrackWaveform(arg1:number):Promise<Array<number>>;
 
 export function GetUserPlaylists(arg1:string):Promise<Array<backend.ProfilePlaylist>>;
+
+export function HomeCall(arg1:string,arg2:string):Promise<string>;
+
+export function HomeConnect(arg1:string,arg2:string):Promise<main.HomeStatus>;
+
+export function HomeDisconnect():Promise<void>;
+
+export function HomeDiscover():Promise<Array<main.HomeFound>>;
+
+export function HomeStatus():Promise<main.HomeStatus>;
 
 export function InstallFFmpegWithBrew():Promise<main.InstallFFmpegWithBrewResponse>;
 
@@ -358,6 +370,8 @@ export function SetPlaylistSynced(arg1:number,arg2:boolean):Promise<void>;
 export function SetQueuePaused(arg1:boolean):Promise<void>;
 
 export function SetTrackMatch(arg1:string,arg2:number):Promise<void>;
+
+export function SetTracksSaved(arg1:Array<number>,arg2:boolean):Promise<void>;
 
 export function SkipDownloadItem(arg1:string,arg2:string):Promise<void>;
 

@@ -123,6 +123,31 @@ browser on the machine:
 kazoo serve 127.0.0.1:8899
 ```
 
+### Home library
+
+One computer at home, such as a NAS, can hold the music for everyone. It does
+the downloading; the Kazoo on each PC plays from it. Everyone shares the same
+files, and has their own playlists and their own "My library".
+
+On the computer with the music (Linux, Windows or macOS), using its download
+folder as the shared library:
+
+```bash
+kazoo home -name "Home" -owner "Your name"
+```
+
+It prints a code. On your PC, open Settings, choose "Connect to a home library",
+and enter it. The first person to connect is the owner, and adds everyone else
+from Settings, Home library. Kazoo doesn't show that page until you connect.
+`kazoo home-code` prints a new code for the owner if you ever need one.
+[deploy/kazoo-home.service](deploy/kazoo-home.service) runs it as a Linux
+service.
+
+It listens on port 8897 (TCP, and UDP so PCs can find it) and only answers
+devices on your home network or Tailscale. Do not forward the port to the
+internet. Deleting music, moving files and changing the download settings is up
+to the owner.
+
 ## File layout
 
 File and folder names come from configurable templates. The default:

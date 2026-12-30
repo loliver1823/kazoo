@@ -117,7 +117,7 @@ func assertForeignKeysConsistent(t *testing.T) {
 
 func newPlaylist(t *testing.T) int64 {
 	t.Helper()
-	id, err := CreatePlaylist("Test")
+	id, err := CreatePlaylist(LocalPerson, "Test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestDeletedTrackIDReuseInheritsNothing(t *testing.T) {
 				t.Fatalf("test setup: expected SQLite to reuse id %d, got %d", old, reused)
 			}
 			assertNoDependents(t, reused)
-			tracks, err := GetPlaylistTracks(pl)
+			tracks, err := GetPlaylistTracks(LocalPerson, pl)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -515,13 +515,13 @@ func TestIntegrityMigrationFromLegacySchema(t *testing.T) {
 	if got := mustCount(t, libDB, "SELECT COUNT(*) FROM playlist_tracks"); got != 1 {
 		t.Errorf("playlist_tracks has %d rows after deleting track 1, want 1", got)
 	}
-	if err := DeletePlaylist(1); err != nil {
+	if err := DeletePlaylist(LocalPerson, 1); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustCount(t, libDB, "SELECT COUNT(*) FROM playlist_tracks"); got != 0 {
 		t.Errorf("deleting the playlist left %d entries", got)
 	}
-	if err := RemoveSyncedPlaylist(1); err != nil {
+	if err := RemoveSyncedPlaylist(LocalPerson, 1); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustCount(t, libDB, "SELECT COUNT(*) FROM synced_playlist_tracks"); got != 0 {

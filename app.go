@@ -17,6 +17,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kazoo/backend"
@@ -29,6 +30,18 @@ type App struct {
 	// serveMode: running headless behind the HTTP bridge (browser) instead
 	// of a Wails window — no native dialogs, events go via WebSocket.
 	serveMode bool
+
+	// person owns the playlists this App works on. It is LocalPerson except
+	// in the per-device Apps of a home server (home_server.go).
+	person backend.PersonID
+
+	// reply sends an event only to the device this App serves, and root is
+	// the App it was made from. Both are nil except on a home server.
+	reply func(name string, data ...interface{})
+	root  *App
+
+	// home is the home library this desktop app is connected to, or nil.
+	home atomic.Pointer[homeClient]
 
 	// Test seams for DownloadTrack; nil in production. sourceDownloader
 	// replaces the network sources, stageHook observes post-transfer stages.
@@ -43,6 +56,10 @@ type App struct {
 
 // libraryJob runs fn on its own goroutine, tracked by libraryWork.
 func (a *App) libraryJob(fn func()) {
+	if a.root != nil {
+		a.root.libraryJob(fn)
+		return
+	}
 	a.libraryWork.Add(1)
 	go func() {
 		defer a.libraryWork.Done()
@@ -61,10 +78,28 @@ func (a *App) downloadStage(itemID, stage string) {
 // emit sends a frontend event through whichever bridge is live: the Wails
 // runtime in desktop mode, the WebSocket hub in serve mode.
 func (a *App) emit(name string, data ...interface{}) {
+	// While connected to a home library the window shows that library, so
+	// news about this PC's own (its folder watcher still runs) would mislead.
+	if a.home.Load() == nil || strings.HasPrefix(name, "ffmpeg:") {
+		a.emitWindow(name, data...)
+	}
+	serveBroadcast(name, data...)
+}
+
+func (a *App) emitWindow(name string, data ...interface{}) {
 	if !a.serveMode && a.ctx != nil {
 		runtime.EventsEmit(a.ctx, name, data...)
 	}
-	serveBroadcast(name, data...)
+}
+
+// emitReply sends an event that answers the current call. On a home server
+// only the device that asked gets it; everywhere else it is a normal event.
+func (a *App) emitReply(name string, data ...interface{}) {
+	if a.reply != nil {
+		a.reply(name, data...)
+		return
+	}
+	a.emit(name, data...)
 }
 
 type CurrentIPInfo struct {
@@ -351,6 +386,9 @@ func (a *App) startup(ctx context.Context) {
 	if err := backend.LoadDownloadQueue(); err != nil {
 		backend.Dbgf("Failed to restore download queue: %v\n", err)
 	}
+	if !a.serveMode {
+		a.startHome()
+	}
 	go a.runDownloadQueue()
 	// Real-time library watching: OS file events → targeted scans → UI event.
 	if err := backend.StartLibraryWatcher(func(ch backend.WatchChange) {
@@ -392,6 +430,10 @@ func openSystemBrowser(target string) {
 // EnqueueDownload adds a metadata-rich item to the download queue; the
 // backend runner downloads it. Returns the queue item ID.
 func (a *App) EnqueueDownload(item backend.DownloadItem) string {
+	item.People = nil // set here only, never by the caller
+	if a.person != backend.LocalPerson {
+		item.People = []backend.PersonID{a.person}
+	}
 	return backend.AddToQueueEx(item)
 }
 
@@ -520,16 +562,41 @@ func (a *App) scanProgress(done, total int, current string) {
 	})
 }
 
+// only returns whose "My library" a list is limited to: this person's when
+// mine is set, everything otherwise. A Kazoo on its own has just the one.
+func (a *App) only(mine bool) backend.PersonID {
+	if mine {
+		return a.person
+	}
+	return backend.LocalPerson
+}
+
+// GetSavedTrackIDs lists the tracks in this person's "My library".
+func (a *App) GetSavedTrackIDs() ([]int64, error) {
+	return backend.SavedTrackIDs(a.person)
+}
+
+// SetTracksSaved adds tracks to, or takes them out of, "My library". The
+// files are not touched.
+func (a *App) SetTracksSaved(ids []int64, saved bool) error {
+	if err := backend.SetTracksSaved(a.person, ids, saved); err != nil {
+		return err
+	}
+	a.emitReply("library:changed", map[string]any{"kind": "saved"})
+	return nil
+}
+
 func (a *App) GetLibraryTracks(q backend.LibraryQuery) ([]backend.LibraryTrack, error) {
+	q.Person = a.person
 	return backend.QueryLibrary(q)
 }
 
-func (a *App) GetLibraryFacets(field string) ([]backend.Facet, error) {
-	return backend.LibraryFacets(field)
+func (a *App) GetLibraryFacets(field string, mine bool) ([]backend.Facet, error) {
+	return backend.LibraryFacets(field, a.only(mine))
 }
 
-func (a *App) GetLibraryStats() (backend.LibStats, error) {
-	return backend.LibraryStatsInfo()
+func (a *App) GetLibraryStats(mine bool) (backend.LibStats, error) {
+	return backend.LibraryStatsInfo(a.only(mine))
 }
 
 func (a *App) SetLibraryRating(id int64, rating int) error {
@@ -540,8 +607,8 @@ func (a *App) RemoveMissingLibraryTracks() (int, error) {
 	return backend.RemoveMissingTracks()
 }
 
-func (a *App) GetLibraryAlbums(search, sort string, desc bool) ([]backend.LibraryAlbum, error) {
-	return backend.GetLibraryAlbums(search, sort, desc)
+func (a *App) GetLibraryAlbums(search, sort string, desc bool, mine bool) ([]backend.LibraryAlbum, error) {
+	return backend.GetLibraryAlbums(search, sort, desc, a.only(mine))
 }
 
 func (a *App) GetLibraryTracksByIDs(ids []int64) ([]backend.LibraryTrack, error) {
@@ -552,12 +619,12 @@ func (a *App) GetAlbumTracks(albumID string) ([]backend.LibraryTrack, error) {
 	return backend.GetAlbumTracks(albumID)
 }
 
-func (a *App) GetLibraryArtistsList(search, sort string, desc bool) ([]backend.LibraryArtist, error) {
-	return backend.GetLibraryArtistsList(search, sort, desc)
+func (a *App) GetLibraryArtistsList(search, sort string, desc bool, mine bool) ([]backend.LibraryArtist, error) {
+	return backend.GetLibraryArtistsList(search, sort, desc, a.only(mine))
 }
 
-func (a *App) GetLibraryAlbumArtists(search, sort string, desc bool) ([]backend.LibraryArtist, error) {
-	return backend.GetLibraryAlbumArtists(search, sort, desc)
+func (a *App) GetLibraryAlbumArtists(search, sort string, desc bool, mine bool) ([]backend.LibraryArtist, error) {
+	return backend.GetLibraryAlbumArtists(search, sort, desc, a.only(mine))
 }
 
 func (a *App) GetArtistReleases(name, sort string, desc bool) (backend.ArtistReleases, error) {
@@ -660,31 +727,31 @@ func (a *App) EmbedCoverFromSource(trackIDs []int64, source string) (int, error)
 // ---- Playlists -------------------------------------------------------------
 
 func (a *App) CreatePlaylist(name string) (int64, error) {
-	return backend.CreatePlaylist(name)
+	return backend.CreatePlaylist(a.person, name)
 }
 
 func (a *App) GetPlaylists() ([]backend.Playlist, error) {
-	return backend.GetPlaylists()
+	return backend.GetPlaylists(a.person)
 }
 
 func (a *App) RenamePlaylist(id int64, name string) error {
-	return backend.RenamePlaylist(id, name)
+	return backend.RenamePlaylist(a.person, id, name)
 }
 
 func (a *App) DeletePlaylist(id int64) error {
-	return backend.DeletePlaylist(id)
+	return backend.DeletePlaylist(a.person, id)
 }
 
 func (a *App) AddTracksToPlaylist(id int64, trackIDs []int64) (int, error) {
-	return backend.AddTracksToPlaylist(id, trackIDs)
+	return backend.AddTracksToPlaylist(a.person, id, trackIDs)
 }
 
 func (a *App) RemoveTrackFromPlaylist(id, trackID int64) error {
-	return backend.RemoveTrackFromPlaylist(id, trackID)
+	return backend.RemoveTrackFromPlaylist(a.person, id, trackID)
 }
 
 func (a *App) GetPlaylistTracks(id int64) ([]backend.LibraryTrack, error) {
-	return backend.GetPlaylistTracks(id)
+	return backend.GetPlaylistTracks(a.person, id)
 }
 
 func (a *App) GetArtistAlbums(name string) ([]backend.LibraryAlbum, error) {
@@ -762,7 +829,7 @@ func (a *App) GetArtistSpotifyPlaylists(name string) ([]backend.ProfilePlaylist,
 // fetch sends the bare list ahead as an "artist:catalog" event.
 func (a *App) GetArtistCatalog(name string, refresh bool) (backend.ArtistCatalog, error) {
 	return backend.GetArtistCatalog(name, refresh, func(partial backend.ArtistCatalog) {
-		a.emit("artist:catalog", map[string]interface{}{"name": name, "catalog": partial})
+		a.emitReply("artist:catalog", map[string]interface{}{"name": name, "catalog": partial})
 	})
 }
 
@@ -935,39 +1002,39 @@ func (a *App) MatchSpotifyPlaylist(url string) (backend.PlaylistMatchResult, err
 
 // SyncSpotifyPlaylist saves a playlist as a synced snapshot in the library DB.
 func (a *App) SyncSpotifyPlaylist(url string) (backend.SyncedPlaylist, error) {
-	return backend.SyncSpotifyPlaylist(url)
+	return backend.SyncSpotifyPlaylist(a.person, url)
 }
 
 // OpenSpotifyPlaylist retrieves a playlist for viewing (cached, metadata-style)
 // without adding it to Playlist Sync.
 func (a *App) OpenSpotifyPlaylist(url string) (backend.SyncedPlaylist, error) {
-	return backend.OpenSpotifyPlaylist(url)
+	return backend.OpenSpotifyPlaylist(a.person, url)
 }
 
 // SetPlaylistSynced pins or unpins a cached playlist in the Playlist Sync list.
 func (a *App) SetPlaylistSynced(id int64, synced bool) error {
-	return backend.SetPlaylistSynced(id, synced)
+	return backend.SetPlaylistSynced(a.person, id, synced)
 }
 
 // ListSyncedPlaylists returns all synced playlists.
 func (a *App) ListSyncedPlaylists() ([]backend.SyncedPlaylist, error) {
-	return backend.ListSyncedPlaylists()
+	return backend.ListSyncedPlaylists(a.person)
 }
 
 // GetSyncedPlaylistDetail returns a synced playlist re-matched against the
 // current library.
 func (a *App) GetSyncedPlaylistDetail(id int64) (backend.SyncedPlaylistDetail, error) {
-	return backend.GetSyncedPlaylistDetail(id)
+	return backend.GetSyncedPlaylistDetail(a.person, id)
 }
 
 // ResyncSyncedPlaylist re-fetches a synced playlist from Spotify.
 func (a *App) ResyncSyncedPlaylist(id int64) (backend.SyncedPlaylist, error) {
-	return backend.ResyncSyncedPlaylist(id)
+	return backend.ResyncSyncedPlaylist(a.person, id)
 }
 
 // RemoveSyncedPlaylist deletes a synced playlist.
 func (a *App) RemoveSyncedPlaylist(id int64) error {
-	return backend.RemoveSyncedPlaylist(id)
+	return backend.RemoveSyncedPlaylist(a.person, id)
 }
 
 // SetTrackMatch pins a Spotify track to a library track (Fix Match) — applies
@@ -1152,7 +1219,7 @@ func (a *App) GetSpotifyMetadata(req SpotifyMetadataRequest) (string, error) {
 	}
 
 	data, err := backend.GetFilteredSpotifyData(ctx, req.URL, req.Batch, time.Duration(req.Delay*float64(time.Second)), separator, func(tracks interface{}) {
-		a.emit("metadata-stream", tracks)
+		a.emitReply("metadata-stream", tracks)
 	})
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch metadata: %v", err)
@@ -1862,6 +1929,12 @@ func (a *App) ExportFailedDownloads() (string, error) {
 		return "", fmt.Errorf("save dialog not available in server mode")
 	}
 	queueInfo := backend.GetDownloadQueue()
+	if c := a.home.Load(); c != nil {
+		queueInfo = backend.DownloadQueueInfo{}
+		if err := c.callInto(context.Background(), "GetDownloadQueue", &queueInfo); err != nil {
+			return "", err
+		}
+	}
 	var failedItems []string
 
 	hasFailed := false
@@ -3309,6 +3382,9 @@ func (a *App) GetFontsPath() (string, error) {
 // SaveSettings persists settings atomically and returns any failure, so the
 // UI keeps its unsaved changes and reports the error instead of success.
 func (a *App) SaveSettings(settings map[string]interface{}) error {
+	if c := a.home.Load(); c != nil {
+		return a.saveHomeSettings(c, settings)
+	}
 	return backend.SaveConfigSettings(settings)
 }
 
@@ -3338,6 +3414,9 @@ func (a *App) SaveFonts(fonts []map[string]interface{}) error {
 // fail to read a file the backend accepts and then fall back to — and save
 // over it with — its stale local cache. A missing file is (nil, nil).
 func (a *App) LoadSettings() (map[string]interface{}, error) {
+	if c := a.home.Load(); c != nil {
+		return a.homeSettings(c)
+	}
 	return backend.LoadConfigSettings()
 }
 

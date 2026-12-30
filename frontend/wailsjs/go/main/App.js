@@ -318,28 +318,28 @@ export function GetImageInfo(arg1) {
   return window['go']['main']['App']['GetImageInfo'](arg1);
 }
 
-export function GetLibraryAlbumArtists(arg1, arg2, arg3) {
-  return window['go']['main']['App']['GetLibraryAlbumArtists'](arg1, arg2, arg3);
+export function GetLibraryAlbumArtists(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['GetLibraryAlbumArtists'](arg1, arg2, arg3, arg4);
 }
 
-export function GetLibraryAlbums(arg1, arg2, arg3) {
-  return window['go']['main']['App']['GetLibraryAlbums'](arg1, arg2, arg3);
+export function GetLibraryAlbums(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['GetLibraryAlbums'](arg1, arg2, arg3, arg4);
 }
 
-export function GetLibraryArtistsList(arg1, arg2, arg3) {
-  return window['go']['main']['App']['GetLibraryArtistsList'](arg1, arg2, arg3);
+export function GetLibraryArtistsList(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['GetLibraryArtistsList'](arg1, arg2, arg3, arg4);
 }
 
-export function GetLibraryFacets(arg1) {
-  return window['go']['main']['App']['GetLibraryFacets'](arg1);
+export function GetLibraryFacets(arg1, arg2) {
+  return window['go']['main']['App']['GetLibraryFacets'](arg1, arg2);
 }
 
 export function GetLibraryFolders() {
   return window['go']['main']['App']['GetLibraryFolders']();
 }
 
-export function GetLibraryStats() {
-  return window['go']['main']['App']['GetLibraryStats']();
+export function GetLibraryStats(arg1) {
+  return window['go']['main']['App']['GetLibraryStats'](arg1);
 }
 
 export function GetLibraryTracks(arg1) {
@@ -378,6 +378,10 @@ export function GetRecentFetches() {
   return window['go']['main']['App']['GetRecentFetches']();
 }
 
+export function GetSavedTrackIDs() {
+  return window['go']['main']['App']['GetSavedTrackIDs']();
+}
+
 export function GetSpotifyMetadata(arg1) {
   return window['go']['main']['App']['GetSpotifyMetadata'](arg1);
 }
@@ -412,6 +416,26 @@ export function GetTrackWaveform(arg1) {
 
 export function GetUserPlaylists(arg1) {
   return window['go']['main']['App']['GetUserPlaylists'](arg1);
+}
+
+export function HomeCall(arg1, arg2) {
+  return window['go']['main']['App']['HomeCall'](arg1, arg2);
+}
+
+export function HomeConnect(arg1, arg2) {
+  return window['go']['main']['App']['HomeConnect'](arg1, arg2);
+}
+
+export function HomeDisconnect() {
+  return window['go']['main']['App']['HomeDisconnect']();
+}
+
+export function HomeDiscover() {
+  return window['go']['main']['App']['HomeDiscover']();
+}
+
+export function HomeStatus() {
+  return window['go']['main']['App']['HomeStatus']();
 }
 
 export function InstallFFmpegWithBrew() {
@@ -712,6 +736,10 @@ export function SetQueuePaused(arg1) {
 
 export function SetTrackMatch(arg1, arg2) {
   return window['go']['main']['App']['SetTrackMatch'](arg1, arg2);
+}
+
+export function SetTracksSaved(arg1, arg2) {
+  return window['go']['main']['App']['SetTracksSaved'](arg1, arg2);
 }
 
 export function SkipDownloadItem(arg1, arg2) {

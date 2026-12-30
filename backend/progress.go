@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,10 @@ type DownloadItem struct {
 	Source         string `json:"source,omitempty"`
 	FallbackFrom   string `json:"fallback_from,omitempty"`
 	FallbackReason string `json:"fallback_reason,omitempty"`
+
+	// People asked for this download on a home server; it goes into their
+	// "My library" when it is done.
+	People []PersonID `json:"people,omitempty"`
 }
 
 var (
@@ -517,7 +522,15 @@ func AddToQueueEx(item DownloadItem) string {
 			q := &downloadQueue[i]
 			if q.SpotifyID == item.SpotifyID && (q.Status == StatusQueued || q.Status == StatusDownloading) {
 				id := q.ID
+				for _, person := range item.People {
+					if !slices.Contains(q.People, person) {
+						// A new slice: copies of this row may still be in use.
+						q.People = append(slices.Clone(q.People), person)
+						markQueueChangedLocked()
+					}
+				}
 				downloadQueueLock.Unlock()
+				requestQueuePersist()
 				return id
 			}
 		}
@@ -577,6 +590,19 @@ func ClaimNextQueued() (item DownloadItem, ctx context.Context, end func(), ok b
 }
 
 // QueueItemExists reports whether a row with this id is in the queue.
+// QueueItemResult returns the file a finished item ended up as ("" if it has
+// none) and who asked for it.
+func QueueItemResult(id string) (path string, people []PersonID) {
+	downloadQueueLock.RLock()
+	defer downloadQueueLock.RUnlock()
+	for i := range downloadQueue {
+		if q := &downloadQueue[i]; q.ID == id && (q.Status == StatusCompleted || q.Status == StatusSkipped) {
+			return q.FilePath, q.People
+		}
+	}
+	return "", nil
+}
+
 func QueueItemExists(id string) bool {
 	return GetQueueItemStatus(id) != ""
 }

@@ -69,8 +69,8 @@ export function rememberSearch(query: string) {
 
 export async function searchLibrary(query: string): Promise<LibraryHits> {
     const [artists, albums, songs] = await Promise.all([
-        GetLibraryArtistsList(query, "count", true),
-        GetLibraryAlbums(query, "year", true),
+        GetLibraryArtistsList(query, "count", true, false),
+        GetLibraryAlbums(query, "year", true, false),
         GetLibraryTracks(backend.LibraryQuery.createFrom({ search: query, filters: {}, sort: "title", desc: false, limit: 200, offset: 0 })),
     ]);
     const hits: LibraryHits = {
@@ -140,7 +140,7 @@ export async function addOwnedMatches(library: LibraryHits, online: OnlineHits, 
     const names = best && !haveArtist.has(fold(best)) ? [best] : [];
     const artists = await Promise.all(names.map(async (n) => {
         const spelled = (await FindLibraryArtistName(n)) || n;
-        return ((await GetLibraryArtistsList(spelled, "count", true)) || []).find((a) => a.name === spelled);
+        return ((await GetLibraryArtistsList(spelled, "count", true, false)) || []).find((a) => a.name === spelled);
     }));
     const albums = new Map(Object.values(matches.albums).map((m) => [m.album.id, m.album]));
     const ids = [...new Set(Object.values(matches.tracks))].filter((id) => !haveSong.has(id));

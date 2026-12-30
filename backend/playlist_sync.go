@@ -90,14 +90,14 @@ func SpotifyTrackRefFromPlaylistTrack(t AlbumTrackMetadata) SpotifyTrackRef {
 }
 
 // SyncSpotifyPlaylist fetches a playlist and adds it to Playlist Sync.
-func SyncSpotifyPlaylist(url string) (SyncedPlaylist, error) {
-	return syncPlaylistSnapshot(url, true)
+func SyncSpotifyPlaylist(person PersonID, url string) (SyncedPlaylist, error) {
+	return syncPlaylistSnapshot(person, url, true)
 }
 
 // OpenSpotifyPlaylist retrieves a playlist for viewing, metadata-style:
 // served from cache when fresh, fetched and cached otherwise. Does NOT add
 // it to the Playlist Sync list.
-func OpenSpotifyPlaylist(url string) (SyncedPlaylist, error) {
+func OpenSpotifyPlaylist(person PersonID, url string) (SyncedPlaylist, error) {
 	var out SyncedPlaylist
 	if libDB == nil {
 		return out, fmt.Errorf("library not initialised")
@@ -106,21 +106,21 @@ func OpenSpotifyPlaylist(url string) (SyncedPlaylist, error) {
 	if spotifyID == "" {
 		return out, fmt.Errorf("not a Spotify playlist URL")
 	}
-	if cached, err := loadSyncedPlaylistBySpotifyID(spotifyID); err == nil {
+	if cached, err := loadSyncedPlaylistBySpotifyID(person, spotifyID); err == nil {
 		if time.Now().Unix()-cached.LastSynced < playlistCacheTTL {
 			return cached, nil
 		}
-		if fresh, ferr := syncPlaylistSnapshot(url, false); ferr == nil {
+		if fresh, ferr := syncPlaylistSnapshot(person, url, false); ferr == nil {
 			return fresh, nil
 		}
 		return cached, nil // a stale snapshot beats a fetch error
 	}
-	return syncPlaylistSnapshot(url, false)
+	return syncPlaylistSnapshot(person, url, false)
 }
 
 // SetPlaylistSynced adds a cached playlist to (or removes it from) the
 // Playlist Sync list without touching the snapshot.
-func SetPlaylistSynced(id int64, synced bool) error {
+func SetPlaylistSynced(person PersonID, id int64, synced bool) error {
 	if libDB == nil {
 		return fmt.Errorf("library not initialised")
 	}
@@ -128,14 +128,13 @@ func SetPlaylistSynced(id int64, synced bool) error {
 	if synced {
 		v = 1
 	}
-	_, err := libDB.Exec("UPDATE synced_playlists SET synced = ? WHERE id = ?", v, id)
-	return err
+	return execOwned("UPDATE synced_playlists SET synced = ? WHERE id = ? AND person_id = ?", v, id, person)
 }
 
 // syncPlaylistSnapshot fetches a playlist and persists (or refreshes) its
 // snapshot. markSynced=true pins it into the Playlist Sync list; false keeps
 // an existing row's synced flag untouched.
-func syncPlaylistSnapshot(url string, markSynced bool) (SyncedPlaylist, error) {
+func syncPlaylistSnapshot(person PersonID, url string, markSynced bool) (SyncedPlaylist, error) {
 	var out SyncedPlaylist
 	if libDB == nil {
 		return out, fmt.Errorf("library not initialised")
@@ -163,7 +162,7 @@ func syncPlaylistSnapshot(url string, markSynced bool) (SyncedPlaylist, error) {
 			have++
 		}
 	}
-	return persistPlaylistSnapshot(spotifyID, url, name, owner, cover, refs, have, markSynced)
+	return persistPlaylistSnapshot(person, spotifyID, url, name, owner, cover, refs, have, markSynced)
 }
 
 // persistPlaylistSnapshot stores a playlist's parent row (name, counts,
@@ -171,7 +170,7 @@ func syncPlaylistSnapshot(url string, markSynced bool) (SyncedPlaylist, error) {
 // statement is checked; the first failure rolls everything back, so the
 // previous snapshot stays intact and no partial snapshot or count is ever
 // reported as saved. The returned playlist reflects the committed state.
-func persistPlaylistSnapshot(spotifyID, url, name, owner, cover string, refs []SpotifyTrackRef, have int, markSynced bool) (out SyncedPlaylist, err error) {
+func persistPlaylistSnapshot(person PersonID, spotifyID, url, name, owner, cover string, refs []SpotifyTrackRef, have int, markSynced bool) (out SyncedPlaylist, err error) {
 	if libDB == nil {
 		return out, fmt.Errorf("library not initialised")
 	}
@@ -192,17 +191,17 @@ func persistPlaylistSnapshot(spotifyID, url, name, owner, cover string, refs []S
 	}()
 	// A browse-cache refresh (synced=0) must never unpin an explicitly
 	// synced playlist — keep the higher of the two flags.
-	if _, err = tx.Exec(`INSERT INTO synced_playlists(spotify_id, url, name, owner, cover, total, have_count, last_synced, synced)
-		VALUES(?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(spotify_id) DO UPDATE SET url=excluded.url, name=excluded.name, owner=excluded.owner,
+	if _, err = tx.Exec(`INSERT INTO synced_playlists(person_id, spotify_id, url, name, owner, cover, total, have_count, last_synced, synced)
+		VALUES(?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(person_id, spotify_id) DO UPDATE SET url=excluded.url, name=excluded.name, owner=excluded.owner,
 			cover=excluded.cover, total=excluded.total, have_count=excluded.have_count, last_synced=excluded.last_synced,
 			synced=MAX(synced_playlists.synced, excluded.synced)`,
-		spotifyID, url, name, owner, cover, len(refs), have, now, syncedVal); err != nil {
+		person, spotifyID, url, name, owner, cover, len(refs), have, now, syncedVal); err != nil {
 		return out, fmt.Errorf("saving playlist: %w", err)
 	}
 	var id int64
 	var syncedOut int
-	if err = tx.QueryRow("SELECT id, synced FROM synced_playlists WHERE spotify_id = ?", spotifyID).Scan(&id, &syncedOut); err != nil {
+	if err = tx.QueryRow("SELECT id, synced FROM synced_playlists WHERE person_id = ? AND spotify_id = ?", person, spotifyID).Scan(&id, &syncedOut); err != nil {
 		return out, fmt.Errorf("saving playlist: %w", err)
 	}
 	if _, err = tx.Exec("DELETE FROM synced_playlist_tracks WHERE playlist_id = ?", id); err != nil {
@@ -232,13 +231,13 @@ func persistPlaylistSnapshot(spotifyID, url, name, owner, cover string, refs []S
 
 // ListSyncedPlaylists returns explicitly synced playlists (browse-cache rows
 // are excluded), most recently synced first.
-func ListSyncedPlaylists() ([]SyncedPlaylist, error) {
+func ListSyncedPlaylists(person PersonID) ([]SyncedPlaylist, error) {
 	out := []SyncedPlaylist{}
 	if libDB == nil {
 		return out, nil
 	}
 	rows, err := libDB.Query(`SELECT id, spotify_id, url, name, owner, cover, total, have_count, last_synced, synced
-		FROM synced_playlists WHERE synced = 1 ORDER BY last_synced DESC`)
+		FROM synced_playlists WHERE person_id = ? AND synced = 1 ORDER BY last_synced DESC`, person)
 	if err != nil {
 		return out, err
 	}
@@ -254,21 +253,21 @@ func ListSyncedPlaylists() ([]SyncedPlaylist, error) {
 	return out, nil
 }
 
-func loadSyncedPlaylist(id int64) (SyncedPlaylist, error) {
+func loadSyncedPlaylist(person PersonID, id int64) (SyncedPlaylist, error) {
 	var p SyncedPlaylist
 	var s int
 	err := libDB.QueryRow(`SELECT id, spotify_id, url, name, owner, cover, total, have_count, last_synced, synced
-		FROM synced_playlists WHERE id = ?`, id).
+		FROM synced_playlists WHERE id = ? AND person_id = ?`, id, person).
 		Scan(&p.ID, &p.SpotifyID, &p.URL, &p.Name, &p.Owner, &p.Cover, &p.Total, &p.HaveCount, &p.LastSynced, &s)
 	p.Synced = s == 1
 	return p, err
 }
 
-func loadSyncedPlaylistBySpotifyID(spotifyID string) (SyncedPlaylist, error) {
+func loadSyncedPlaylistBySpotifyID(person PersonID, spotifyID string) (SyncedPlaylist, error) {
 	var p SyncedPlaylist
 	var s int
 	err := libDB.QueryRow(`SELECT id, spotify_id, url, name, owner, cover, total, have_count, last_synced, synced
-		FROM synced_playlists WHERE spotify_id = ?`, spotifyID).
+		FROM synced_playlists WHERE person_id = ? AND spotify_id = ?`, person, spotifyID).
 		Scan(&p.ID, &p.SpotifyID, &p.URL, &p.Name, &p.Owner, &p.Cover, &p.Total, &p.HaveCount, &p.LastSynced, &s)
 	p.Synced = s == 1
 	return p, err
@@ -276,12 +275,12 @@ func loadSyncedPlaylistBySpotifyID(spotifyID string) (SyncedPlaylist, error) {
 
 // GetSyncedPlaylistDetail returns a playlist with its tracks re-matched
 // against the current library (and refreshes the stored have count).
-func GetSyncedPlaylistDetail(id int64) (SyncedPlaylistDetail, error) {
+func GetSyncedPlaylistDetail(person PersonID, id int64) (SyncedPlaylistDetail, error) {
 	var out SyncedPlaylistDetail
 	if libDB == nil {
 		return out, fmt.Errorf("library not initialised")
 	}
-	p, err := loadSyncedPlaylist(id)
+	p, err := loadSyncedPlaylist(person, id)
 	if err != nil {
 		return out, fmt.Errorf("playlist not found")
 	}
@@ -326,26 +325,25 @@ func GetSyncedPlaylistDetail(id int64) (SyncedPlaylistDetail, error) {
 
 // ResyncSyncedPlaylist re-fetches a playlist from Spotify (new/removed tracks)
 // and rematches it.
-func ResyncSyncedPlaylist(id int64) (SyncedPlaylist, error) {
+func ResyncSyncedPlaylist(person PersonID, id int64) (SyncedPlaylist, error) {
 	var out SyncedPlaylist
 	if libDB == nil {
 		return out, fmt.Errorf("library not initialised")
 	}
-	p, err := loadSyncedPlaylist(id)
+	p, err := loadSyncedPlaylist(person, id)
 	if err != nil {
 		return out, fmt.Errorf("playlist not found")
 	}
 	// Refresh keeps the existing synced/cached status (MAX() in the upsert
 	// preserves an explicit pin).
-	return syncPlaylistSnapshot(p.URL, false)
+	return syncPlaylistSnapshot(person, p.URL, false)
 }
 
 // RemoveSyncedPlaylist deletes a synced playlist and its stored tracks. The
 // tracks go with the parent row (ON DELETE CASCADE), in one statement.
-func RemoveSyncedPlaylist(id int64) error {
+func RemoveSyncedPlaylist(person PersonID, id int64) error {
 	if libDB == nil {
 		return fmt.Errorf("library not initialised")
 	}
-	_, err := libDB.Exec("DELETE FROM synced_playlists WHERE id = ?", id)
-	return err
+	return execOwned("DELETE FROM synced_playlists WHERE id = ? AND person_id = ?", id, person)
 }
