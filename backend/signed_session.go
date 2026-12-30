@@ -40,8 +40,13 @@ const (
 	// How long a challenge waits for the user. The zarz challenge itself
 	// expires after 300 s (bootstrap "expires_in").
 	signedSessionVerifyTimeout = 5 * time.Minute
-	// Refresh once the session has this little left (protocol.rs refresh_due).
-	signedSessionRefreshWindow = time.Hour
+	// Renew well before the advertised expiry. Zarz can invalidate a session
+	// early, so waiting for the final hour lets unattended batches fall back
+	// into another Cloudflare challenge unnecessarily.
+	signedSessionRefreshWindow = 4 * time.Hour
+	// While a session still works, prepare its replacement, at most once per
+	// window. The gateway can revoke a session before its advertised expiry.
+	signedSessionPreverifyWindow = 30 * time.Minute
 	// A failed refresh is not retried on every request.
 	signedSessionRefreshBackoff = 5 * time.Minute
 	// A verification that was not completed is not reopened for this long;
@@ -103,9 +108,14 @@ type signedSession struct {
 	lastRefresh time.Time
 	// verifyFailedAt starts the cooldown after a verification that was not
 	// completed (timed out, refused, or the server failed); zero otherwise.
-	// verifyFailures counts those in a row.
+	// verifyFailures counts those in a row, verifyErr is why the last one
+	// failed, and verifyPrompted whether it got as far as showing the check.
 	verifyFailedAt time.Time
 	verifyFailures int
+	verifyErr      error
+	verifyPrompted bool
+	// lastPreverify is when the last early replacement check started.
+	lastPreverify time.Time
 }
 
 // verifyCooldownLocked is how long the current run of unfinished
@@ -151,6 +161,9 @@ func (c signedSessionCredentials) complete() bool {
 type signedSessionError struct {
 	name string
 	err  error
+	// unprompted is set when it failed before any check was shown: the
+	// server was down, so the user has not left a prompt unanswered.
+	unprompted bool
 }
 
 func (e *signedSessionError) Error() string { return e.err.Error() }
@@ -161,6 +174,13 @@ func (e *signedSessionError) Unwrap() error { return e.err }
 func IsSignedSessionError(err error) bool {
 	var target *signedSessionError
 	return errors.As(err, &target)
+}
+
+// leftPromptUnanswered reports whether err means a check was shown and not
+// completed, so opening another backend's check now would nag.
+func leftPromptUnanswered(err error) bool {
+	var target *signedSessionError
+	return errors.As(err, &target) && !target.unprompted
 }
 
 var (
@@ -297,6 +317,36 @@ func (s *signedSession) refreshDueLocked(record *signedSessionRecord, now time.T
 	return s.lastRefresh.IsZero() || now.Sub(s.lastRefresh) >= signedSessionRefreshBackoff
 }
 
+func (s *signedSession) preverifyDueLocked(record *signedSessionRecord, now time.Time) bool {
+	if now.Sub(s.lastPreverify) < signedSessionPreverifyWindow || !s.usable(record, now) {
+		return false
+	}
+	expiresAt, ok := parseSessionExpiry(record.ExpiresAt)
+	return ok && expiresAt.Sub(now) <= signedSessionPreverifyWindow
+}
+
+// preverifyNextLocked prepares the next session while the current one remains
+// usable. The caller keeps the current one; later callers wait for the check
+// and go on with the current session if it fails. A failed check is not
+// repeated for every track that follows.
+func (s *signedSession) preverifyNextLocked() {
+	s.lastPreverify = time.Now()
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		record, err := s.loadLocked()
+		if err != nil || !s.usable(record, time.Now()) {
+			return
+		}
+		if err := s.establishLocked(record); err != nil {
+			Dbgf("%s replacement verification not ready: %v\n", s.cfg.name, err)
+			return
+		}
+		s.lastRefresh = time.Time{}
+		Dbgf("%s replacement verification prepared before expiry\n", s.cfg.name)
+	}()
+}
+
 // current returns the stored record without verifying anything.
 func (s *signedSession) current() (*signedSessionRecord, error) {
 	s.mu.Lock()
@@ -325,6 +375,9 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 		s.refreshLocked(record)
 	}
 	if s.usable(record, time.Now()) {
+		if s.preverifyDueLocked(record, time.Now()) {
+			s.preverifyNextLocked()
+		}
 		return record, nil
 	}
 	// After a verification that was not completed, the callers queued
@@ -333,17 +386,22 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	if !s.verifyFailedAt.IsZero() {
 		if wait := s.verifyCooldownLocked() - time.Since(s.verifyFailedAt); wait > 0 {
 			// Callers wrap this as "<name> verification failed: …".
-			return nil, &signedSessionError{name: s.cfg.name, err: fmt.Errorf(
-				"browser check not completed; asking again in %d min", int(wait.Minutes())+1)}
+			reason := "browser check not completed"
+			if !s.verifyPrompted {
+				reason = s.verifyErr.Error()
+			}
+			return nil, &signedSessionError{name: s.cfg.name, unprompted: !s.verifyPrompted, err: fmt.Errorf(
+				"%s; asking again in %d min", reason, int(wait.Minutes())+1)}
 		}
 	}
+	s.verifyPrompted = false
 	if err := s.establishLocked(record); err != nil {
 		if !errors.Is(err, ErrDownloadCancelled) {
-			s.verifyFailedAt = time.Now()
+			s.verifyFailedAt, s.verifyErr = time.Now(), err
 			s.verifyFailures++
 			notifyVerificationFailed(s.cfg.name, err, s.verifyCooldownLocked())
 		}
-		return nil, &signedSessionError{name: s.cfg.name, err: err}
+		return nil, &signedSessionError{name: s.cfg.name, err: err, unprompted: !s.verifyPrompted}
 	}
 	s.verifySucceededLocked()
 	return record, nil
@@ -431,7 +489,7 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 	}
 
 	communityBrowserMu.RLock()
-	openBrowser := communityBrowserOpen
+	openBrowser := installVisibleVerificationHandler(communityBrowserOpen)
 	communityBrowserMu.RUnlock()
 	if openBrowser == nil {
 		return fmt.Errorf("browser integration is not ready")
@@ -440,9 +498,13 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 	// page stops at "copy this link" (SubmitVerificationGrant).
 	pending := beginPendingVerification(s, callbackState, challengeURL.String())
 	outcome := fmt.Errorf("verification did not finish")
-	defer func() { pending.finish(outcome) }()
+	defer func() {
+		pending.finish(outcome)
+		CloseVisibleVerificationBrowser(challengeURL.String())
+	}()
 
 	Dbgf("%s verification required — opening %s\n", s.cfg.name, challengeURL.Host)
+	s.verifyPrompted = true
 	openVerificationBrowser(challengeURL.String(), pending, openBrowser)
 	if s.cfg.grantFromPage {
 		stopPolling := s.pollChallengePage(challengeURL.String(), pending.grants)

@@ -380,6 +380,12 @@ func zarzProviderRequest(client *http.Client, service, provider, resource, path 
 		}
 		Dbgf("%s: %v; waiting %.0fs before retry (%d/%d)\n", service, lastErr, wait.Seconds(), attempt+1, communityRateLimitMaxRetries)
 		SetRateLimitCooldown(wait.Seconds())
+		// A daily gateway quota must not leave a large unattended batch
+		// sleeping on its first track. Preserve the cooldown, record this
+		// track as a retryable failure and let the next pass try it later.
+		if wait > 10*time.Minute {
+			return nil, &zarzRetryExhaustedError{err: lastErr}
+		}
 		if sleepErr := SleepWithDownloadContext(wait); sleepErr != nil {
 			ClearRateLimitCooldown()
 			return nil, sleepErr

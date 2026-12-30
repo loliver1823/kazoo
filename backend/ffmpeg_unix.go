@@ -10,3 +10,7 @@ import (
 func setHideWindow(cmd *exec.Cmd) {
 
 }
+
+func setNewProcessGroup(cmd *exec.Cmd) {
+
+}

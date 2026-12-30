@@ -7,12 +7,15 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -44,7 +47,8 @@ func connectVerificationBrowser(ctx context.Context, controlURL string) (*rod.Br
 	if err != nil {
 		return nil, err
 	}
-	client := cdp.New().Logger(log.New(os.Stderr, "devtools ", 0)).Start(&rodWebSocket{conn: conn})
+	// No protocol logger: its messages carry the callback URL and its grant.
+	client := cdp.New().Start(&rodWebSocket{conn: conn})
 	browser := rod.New().NoDefaultDevice().Client(client).Context(ctx)
 	if err := browser.Connect(); err != nil {
 		_ = conn.Close()
@@ -152,11 +156,151 @@ func (p *managedVerificationPage) Close() error {
 	return err
 }
 
+// openVisibleVerificationBrowser uses a disposable Edge profile on Windows,
+// so its fallback window never disturbs the user's everyday Chrome session.
+// Only the process Kazoo starts is closed; unrelated Edge windows survive.
+func openVisibleVerificationBrowser(target string) (func(), error) {
+	if runtime.GOOS != "windows" {
+		return nil, errors.New("isolated visible browser requires Windows")
+	}
+	profile, err := os.MkdirTemp("", "kazoo-visible-verification-*")
+	if err != nil {
+		return nil, err
+	}
+	browserPath, err := verificationBrowserPath()
+	if err != nil {
+		_ = os.RemoveAll(profile)
+		return nil, err
+	}
+	port, err := freeVerificationPort()
+	if err != nil {
+		_ = os.RemoveAll(profile)
+		return nil, err
+	}
+	process := exec.Command(browserPath,
+		"--new-window",
+		"--remote-debugging-address=127.0.0.1",
+		fmt.Sprintf("--remote-debugging-port=%d", port),
+		"--user-data-dir="+profile,
+		"--no-first-run", "--no-default-browser-check", "--disable-sync",
+		target,
+	)
+	if err := process.Start(); err != nil {
+		_ = os.RemoveAll(profile)
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// Browser.Close gracefully closes its owned window; killing the
+			// root process is the timeout/error fallback.
+			client := &http.Client{Timeout: 3 * time.Second}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if controlURL, err := verificationControlURL(ctx, client, port); err == nil {
+				if browser, err := connectVerificationBrowser(ctx, controlURL); err == nil {
+					_ = browser.Close()
+				}
+			}
+			_ = process.Process.Kill()
+			_, _ = process.Process.Wait()
+			_ = os.RemoveAll(profile)
+		})
+	}, nil
+}
+
+// OpenVisibleVerificationBrowser exposes the disposable fallback to the app.
+// The returned closer is safe to call more than once.
+func OpenVisibleVerificationBrowser(target string) (func(), error) {
+	return openVisibleVerificationBrowser(target)
+}
+
+// activeVisibleVerification is process-wide because all signed-session
+// backends share the same browser handlers.
+var (
+	activeVisibleVerification   sync.Map
+	visibleVerificationLauncher = openVisibleVerificationBrowser
+)
+
+func installVisibleVerificationHandler(fallback func(string)) func(string) {
+	if runtime.GOOS != "windows" {
+		return fallback
+	}
+	return func(target string) {
+		if old, ok := activeVisibleVerification.Swap(target, func() {}); ok {
+			old.(func())()
+		}
+		closeBrowser, err := visibleVerificationLauncher(target)
+		if err != nil {
+			fallback(target)
+			return
+		}
+		activeVisibleVerification.Store(target, closeBrowser)
+		// Keep the application's logging/frontend notification and any
+		// test fallback informed even though Edge opened successfully.
+		fallback(target)
+	}
+}
+
+// CloseVisibleVerificationBrowser closes the window associated with target.
+// It is called after both successful and failed verification attempts.
+func CloseVisibleVerificationBrowser(target string) {
+	if value, ok := activeVisibleVerification.LoadAndDelete(target); ok {
+		value.(func())()
+	}
+}
+
+// BrowserVerificationTarget returns the URL that opened a visible fallback.
+// The callback path includes it in the frontend verification event.
+func BrowserVerificationTarget() string {
+	target := ""
+	activeVisibleVerification.Range(func(key, _ any) bool {
+		target, _ = key.(string)
+		return false
+	})
+	return target
+}
+
+// VerificationProcessID is included in diagnostics without exposing secrets.
+func VerificationProcessID(process *exec.Cmd) string {
+	if process == nil || process.Process == nil {
+		return ""
+	}
+	return strconv.Itoa(process.Process.Pid)
+}
+
+// activeHiddenVerification holds the closers of running hidden browsers.
+var activeHiddenVerification sync.Map
+
+// CloseVerificationBrowsers closes every browser Kazoo started for a check.
+// The app calls it on exit: Edge would otherwise outlive the process.
+func CloseVerificationBrowsers() {
+	for _, active := range []*sync.Map{&activeHiddenVerification, &activeVisibleVerification} {
+		active.Range(func(key, _ any) bool {
+			if value, ok := active.LoadAndDelete(key); ok {
+				value.(func())()
+			}
+			return true
+		})
+	}
+}
+
 // openVerificationBrowser starts the automatic check immediately and opens
 // the visible fallback once, only if the hidden check has not completed.
 func openVerificationBrowser(target string, pending *pendingVerification, visible func(string)) {
 	if visible == nil {
 		return
+	}
+	// A check that ends while the window is still launching has already run
+	// its close, so the window that appears afterwards is closed here.
+	open := visible
+	visible = func(target string) {
+		open(target)
+		select {
+		case <-pending.done:
+			CloseVisibleVerificationBrowser(target)
+		default:
+		}
 	}
 	profile, err := os.MkdirTemp("", "kazoo-verification-*")
 	if err != nil {
@@ -165,21 +309,30 @@ func openVerificationBrowser(target string, pending *pendingVerification, visibl
 		return
 	}
 	ctx, cancel := context.WithCancel(ActiveDownloadContext())
+	newPage, fallbackDelay := verificationBrowserNewPage, automaticVerificationFallbackDelay
 	go func() {
 		defer cancel()
 		defer func() { _ = os.RemoveAll(profile) }()
-		page, err := verificationBrowserNewPage(ctx, target, profile)
+		page, err := newPage(ctx, target, profile)
 		if err != nil {
 			Dbgf("automatic verification browser: %v; using visible browser\n", err)
 			visible(target)
 			return
 		}
-		defer page.Close()
+		closePage := sync.OnceFunc(func() {
+			_ = page.Close()
+			_ = os.RemoveAll(profile)
+		})
+		activeHiddenVerification.Store(profile, closePage)
+		defer func() {
+			activeHiddenVerification.Delete(profile)
+			closePage()
+		}()
 		Dbgf("verification running in a hidden browser; no action needed unless a visible check opens\n")
 		select {
 		case <-pending.done:
 			return
-		case <-time.After(automaticVerificationFallbackDelay):
+		case <-time.After(fallbackDelay):
 			Dbgf("hidden verification is taking longer; opening a visible browser for manual completion\n")
 			visible(target)
 		case <-ctx.Done():

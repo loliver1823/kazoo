@@ -253,6 +253,11 @@ func TestUnfinishedVerificationIsNotReopenedPerTrack(t *testing.T) {
 	if err == nil || !IsSignedSessionError(err) || !strings.Contains(err.Error(), "asking again") {
 		t.Fatalf("second track: err = %v, want the cooldown", err)
 	}
+	// No check was ever shown, so the message names the outage and other
+	// backends may still ask.
+	if leftPromptUnanswered(err) || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("second track: err = %v, want the server failure", err)
+	}
 	if len(f.bootstrapQueries) != 1 {
 		t.Fatalf("bootstraps = %d, want 1 during the cooldown", len(f.bootstrapQueries))
 	}

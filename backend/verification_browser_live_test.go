@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -22,11 +21,7 @@ func TestLiveZarzHeadlessVerification(t *testing.T) {
 		t.Skip("opt in with KAZOO_LIVE_BROWSER_TEST=1 and KAZOO_LIVE_ZARZ_TEST=1")
 	}
 	home := t.TempDir()
-	if os.Getenv("KAZOO_LIVE_REAL_WINDOWS_HOME") == "1" {
-		t.Setenv("USERPROFILE", `C:\Users\lachl`)
-	} else {
-		t.Setenv("USERPROFILE", home)
-	}
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOME", home)
 	if source := os.Getenv("KAZOO_ZARZ_SESSION_COPY"); source != "" {
 		dir := filepath.Join(home, ".spindle")
@@ -66,13 +61,9 @@ func TestLiveZarzHeadlessVerification(t *testing.T) {
 	}
 	zarzSession.cfg.dir = func() (string, error) { return sessionDir, nil }
 	zarzBaseURL = zarzDefaultBaseURL
-	SetCommunityVerificationHandlers(func(target string) {
-		// Do not make the test dependent on a desktop session. The production
-		// app uses its real visible-browser handler here.
-		if os.Getenv("KAZOO_LIVE_VISIBLE_FALLBACK") == "1" {
-			_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start()
-		}
-	}, nil)
+	// Never open the default browser here: it would start the user's own
+	// browser under this test's temporary home.
+	SetCommunityVerificationHandlers(func(string) {}, nil)
 
 	oldNewPage := verificationBrowserNewPage
 	t.Cleanup(func() { verificationBrowserNewPage = oldNewPage })

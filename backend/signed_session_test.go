@@ -99,6 +99,7 @@ func TestSpotbyeSessionKeepsItsProtocol(t *testing.T) {
 		AppVersion = oldVersion
 		SetCommunityVerificationHandlers(oldOpen, oldForeground)
 	})
+	stubVerificationBrowsers(t)
 	browser := &fakeBrowser{}
 	SetCommunityVerificationHandlers(browser.open, nil)
 
@@ -244,5 +245,64 @@ func TestSessionUsability(t *testing.T) {
 	}
 	if s.usable(&signedSessionRecord{SessionID: "s"}, now) {
 		t.Error("a session without a secret is usable")
+	}
+}
+
+func TestSessionRefreshesBeforeExpiry(t *testing.T) {
+	s := &signedSession{cfg: signedSessionConfig{refreshPath: "/session/refresh"}}
+	now := time.Now()
+	record := &signedSessionRecord{SessionID: "s", SessionSecret: "k"}
+	for _, test := range []struct {
+		name    string
+		expires time.Duration
+		want    bool
+	}{
+		{"renew early", 3 * time.Hour, true},
+		{"not yet due", 5 * time.Hour, false},
+		{"inside refresh window", 4 * time.Hour, true},
+		{"expired", -time.Minute, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record.ExpiresAt = now.Add(test.expires).Format(time.RFC3339)
+			s.lastRefresh = time.Time{}
+			if got := s.refreshDueLocked(record, now); got != test.want {
+				t.Errorf("refreshDueLocked() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestSessionPreparesReplacementNearExpiry(t *testing.T) {
+	s := &signedSession{}
+	now := time.Now()
+	record := &signedSessionRecord{SessionID: "s", SessionSecret: "k"}
+	for _, test := range []struct {
+		name    string
+		expires time.Duration
+		want    bool
+	}{
+		{"prepare replacement", 20 * time.Minute, true},
+		{"keep current session", time.Hour, false},
+		{"already expired", -time.Minute, false},
+		{"unknown expiry is gateway controlled", 0, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record.ExpiresAt = now.Add(test.expires).Format(time.RFC3339)
+			if test.name == "unknown expiry is gateway controlled" {
+				record.ExpiresAt = "unknown"
+			}
+			if got := s.preverifyDueLocked(record, now); got != test.want {
+				t.Errorf("preverifyDueLocked() = %v, want %v", got, test.want)
+			}
+		})
+	}
+	s.lastPreverify = now.Add(-time.Minute)
+	record.ExpiresAt = now.Add(20 * time.Minute).Format(time.RFC3339)
+	if s.preverifyDueLocked(record, now) {
+		t.Error("a second replacement check would open for the next track")
+	}
+	s.lastPreverify = now.Add(-signedSessionPreverifyWindow)
+	if !s.preverifyDueLocked(record, now) {
+		t.Error("a later session gets no replacement check")
 	}
 }

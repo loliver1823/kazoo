@@ -1,11 +1,13 @@
 package backend
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -197,17 +199,30 @@ func (f *fakeZarz) handleDownload(w http.ResponseWriter, r *http.Request) {
 	dl(w, n)
 }
 
+// stubVerificationBrowsers keeps a fake-server test off the installed
+// browser: the hidden check reports no browser, so the fake visible one is
+// opened at once instead of after the 90-second fallback delay.
+func stubVerificationBrowsers(t *testing.T) {
+	t.Helper()
+	oldNewPage, oldLauncher := verificationBrowserNewPage, visibleVerificationLauncher
+	t.Cleanup(func() { verificationBrowserNewPage, visibleVerificationLauncher = oldNewPage, oldLauncher })
+	verificationBrowserNewPage = func(context.Context, string, string) (headlessVerificationPage, error) {
+		return nil, errors.New("no browser in this test")
+	}
+	visibleVerificationLauncher = func(string) (func(), error) { return func() {}, nil }
+}
+
 // useFakeZarz points the zarz backend at f with a throwaway session dir and
 // app version 1.3.0, and restores everything afterwards.
 func useFakeZarz(t *testing.T, f *fakeZarz) (*fakeBrowser, string) {
 	t.Helper()
 	dir := t.TempDir()
-	oldSession, oldBase, oldArcodBase, oldVersion := zarzSession, zarzBaseURL, arcodBaseURL, AppVersion
+	oldSession, oldBase, oldArcodBase, oldDABBase, oldVersion := zarzSession, zarzBaseURL, arcodBaseURL, dabBaseURL, AppVersion
 	communityBrowserMu.RLock()
 	oldOpen, oldForeground := communityBrowserOpen, communityWindowForeground
 	communityBrowserMu.RUnlock()
 	t.Cleanup(func() {
-		zarzSession, zarzBaseURL, arcodBaseURL, AppVersion = oldSession, oldBase, oldArcodBase, oldVersion
+		zarzSession, zarzBaseURL, arcodBaseURL, dabBaseURL, AppVersion = oldSession, oldBase, oldArcodBase, oldDABBase, oldVersion
 		SetCommunityVerificationHandlers(oldOpen, oldForeground)
 		resetCommunityPace()
 	})
@@ -218,8 +233,11 @@ func useFakeZarz(t *testing.T, f *fakeZarz) (*fakeBrowser, string) {
 	// The old Zarz-only tests exercise their own fake server, not the live
 	// browserless Arcod route that GetDownloadURL now prefers.
 	arcodBaseURL = f.srv.URL + "/arcod-offline"
+	dabBaseURL = f.srv.URL + "/dab-offline"
+	resetDABCircuit()
 	AppVersion = "1.3.0"
 	resetCommunityPace()
+	stubVerificationBrowsers(t)
 	browser := &fakeBrowser{}
 	SetCommunityVerificationHandlers(browser.open, nil)
 	return browser, dir
@@ -686,6 +704,10 @@ func TestTidalCommunityFallback(t *testing.T) {
 	}
 	if _, err := tidalCommunityWithFallback(fail(sessionErr), ok("zarz"), notReady); err == nil {
 		t.Fatal("an unanswered spotbye verification must not open a second (zarz) one")
+	}
+	outage := fmt.Errorf("community verification failed: %w", &signedSessionError{name: "community", unprompted: true, err: fmt.Errorf("verification bootstrap returned HTTP 502")})
+	if got, err := tidalCommunityWithFallback(fail(outage), ok("zarz"), notReady); err != nil || got != "zarz" {
+		t.Fatalf("a spotbye outage showed no check, so zarz may ask: %q %v", got, err)
 	}
 	if got, err := tidalCommunityWithFallback(fail(sessionErr), ok("zarz"), ready); err != nil || got != "zarz" {
 		t.Fatalf("a verified zarz session costs no prompt, so use it: %q %v", got, err)

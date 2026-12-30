@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"syscall"
 	"time"
 )
 
@@ -42,7 +41,7 @@ func launchVerificationProcess(ctx context.Context, browserPath, profile string)
 	// severing DevTools while Cloudflare was still working. The startup loop
 	// below owns failure cleanup; managedVerificationPage owns normal cleanup.
 	process = exec.Command(browserPath, args...)
-	process.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+	setNewProcessGroup(process)
 	process.Env = os.Environ()
 	if stdin, err := os.Open(os.DevNull); err == nil {
 		process.Stdin = stdin

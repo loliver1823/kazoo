@@ -110,6 +110,42 @@ func TestVerificationBrowserFallsBackOnlyWhenNeeded(t *testing.T) {
 	}
 }
 
+// A check that ends while its window is still launching must not leave the
+// window behind, and exiting the app closes a hidden browser still at work.
+func TestVerificationBrowsersNeverOutliveTheCheck(t *testing.T) {
+	oldNewPage := verificationBrowserNewPage
+	t.Cleanup(func() { verificationBrowserNewPage = oldNewPage })
+	const target = "https://verify.example.test/late"
+
+	verificationBrowserNewPage = func(context.Context, string, string) (headlessVerificationPage, error) {
+		return nil, fmt.Errorf("no browser")
+	}
+	pending := &pendingVerification{done: make(chan struct{})}
+	closed := make(chan struct{})
+	openVerificationBrowser(target, pending, func(target string) {
+		close(pending.done)
+		CloseVisibleVerificationBrowser(target) // the check's own cleanup, too early
+		activeVisibleVerification.Store(target, func() { close(closed) })
+	})
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the late window was left open")
+	}
+
+	page := &fakeHeadlessVerificationPage{}
+	verificationBrowserNewPage = func(context.Context, string, string) (headlessVerificationPage, error) {
+		return page, nil
+	}
+	hidden := &pendingVerification{done: make(chan struct{})}
+	defer close(hidden.done)
+	openVerificationBrowser(target, hidden, func(string) {})
+	waitUntil(t, "the hidden browser to close on exit", func() bool {
+		CloseVerificationBrowsers()
+		return page.isClosed()
+	})
+}
+
 func TestVerificationBrowserUsesTemporaryProfile(t *testing.T) {
 	if os.Getenv("KAZOO_LIVE_BROWSER_TEST") != "1" {
 		t.Skip("set KAZOO_LIVE_BROWSER_TEST=1 for the installed-browser smoke test")
