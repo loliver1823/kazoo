@@ -2,8 +2,11 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -45,6 +48,9 @@ var measureEdgeSilence = ffmpegEdgeSilence
 // when the file is a preview or a different recording. The caller removes the
 // file on error.
 func ValidateDownloadedTrackDuration(filePath string, expectedSeconds int) (bool, error) {
+	if flacAudioUnreadable(filePath) {
+		return true, errors.New("downloaded audio is still encrypted and cannot play. file was removed")
+	}
 	if filePath == "" || expectedSeconds <= 0 {
 		return false, nil
 	}
@@ -55,6 +61,39 @@ func ValidateDownloadedTrackDuration(filePath string, expectedSeconds int) (bool
 	}
 	silence := func() (float64, bool) { return measureEdgeSilence(filePath, actualDuration) }
 	return true, checkDownloadedDuration(actualDuration, expectedSeconds, silence)
+}
+
+// flacAudioUnreadable reports whether a FLAC file has a good header but no
+// audio behind it. Some sources deliver encrypted streams; one that was never
+// decrypted shows the right length and tags, and plays nothing.
+func flacAudioUnreadable(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	magic := make([]byte, 4)
+	if _, err := io.ReadFull(f, magic); err != nil || string(magic) != "fLaC" {
+		return false
+	}
+	for {
+		block := make([]byte, 4)
+		if _, err := io.ReadFull(f, block); err != nil {
+			return false
+		}
+		size := int64(block[1])<<16 | int64(block[2])<<8 | int64(block[3])
+		if _, err := f.Seek(size, io.SeekCurrent); err != nil {
+			return false
+		}
+		if block[0]&0x80 != 0 { // the last metadata block
+			break
+		}
+	}
+	frame := make([]byte, 2)
+	if _, err := io.ReadFull(f, frame); err != nil {
+		return false
+	}
+	return frame[0] != 0xFF || frame[1]&0xFE != 0xF8 // every frame starts so
 }
 
 func checkDownloadedDuration(actualSeconds float64, expectedSeconds int, edgeSilence func() (float64, bool)) error {

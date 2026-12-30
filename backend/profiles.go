@@ -144,46 +144,58 @@ func GetUserPlaylists(userID string) ([]ProfilePlaylist, error) {
 
 const artistPlaylistsCacheTTL = 7 * 24 * 3600
 
-// GetArtistSpotifyPlaylists finds Spotify-editorial playlists for a library
-// artist — most notably "This Is <artist>". Cached in the library DB like
-// other metadata, so artist pages render instantly; refreshed weekly.
+// GetArtistSpotifyPlaylists finds Spotify's own playlists for a library
+// artist: "This Is <artist>" and "<artist> Radio". Cached in the library DB
+// like other metadata, so artist pages render instantly; refreshed weekly.
 func GetArtistSpotifyPlaylists(name string) ([]ProfilePlaylist, error) {
 	out := []ProfilePlaylist{}
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return out, nil
 	}
+	artistID := artistSpotifyMatch(trimmed)
+	if artistID == "" {
+		artistID = autoMatchSpotifyArtist(trimmed)
+	}
+	if artistID == "" || strings.Contains(artistID, ":") { // matched on another service
+		return out, nil
+	}
+	// Saved per Spotify artist, not per name: names are shared, and fixing an
+	// artist's match has to bring their own playlists.
+	key := "spotify:artist:" + artistID
 
 	if libDB != nil {
 		var checked int64
-		libDB.QueryRow("SELECT checked_at FROM artist_sp_playlists_meta WHERE artist = ?", trimmed).Scan(&checked)
+		libDB.QueryRow("SELECT checked_at FROM artist_sp_playlists_meta WHERE artist = ?", key).Scan(&checked)
 		if checked > 0 && time.Now().Unix()-checked < artistPlaylistsCacheTTL {
-			return loadCachedArtistPlaylists(trimmed), nil
+			return loadCachedArtistPlaylists(key), nil
 		}
 	}
 
-	fetched, err := fetchArtistSpotifyPlaylists(trimmed)
+	fetched, err := fetchArtistSpotifyPlaylists(trimmed, artistID)
 	if err != nil {
 		// Network hiccup — serve whatever we had rather than nothing.
-		return loadCachedArtistPlaylists(trimmed), nil
+		return loadCachedArtistPlaylists(key), nil
 	}
 	if libDB != nil {
-		libDB.Exec("DELETE FROM artist_sp_playlists WHERE artist = ?", trimmed)
+		for _, table := range []string{"artist_sp_playlists", "artist_sp_playlists_meta"} {
+			libDB.Exec("DELETE FROM "+table+" WHERE artist IN (?, ?)", key, trimmed)
+		}
 		for i, p := range fetched {
 			libDB.Exec("INSERT INTO artist_sp_playlists(artist, pos, spid, url, name, image) VALUES(?,?,?,?,?,?)",
-				trimmed, i, p.ID, p.URL, p.Name, p.Image)
+				key, i, p.ID, p.URL, p.Name, p.Image)
 		}
-		libDB.Exec("INSERT OR REPLACE INTO artist_sp_playlists_meta(artist, checked_at) VALUES(?, ?)", trimmed, time.Now().Unix())
+		libDB.Exec("INSERT OR REPLACE INTO artist_sp_playlists_meta(artist, checked_at) VALUES(?, ?)", key, time.Now().Unix())
 	}
 	return fetched, nil
 }
 
-func loadCachedArtistPlaylists(artist string) []ProfilePlaylist {
+func loadCachedArtistPlaylists(key string) []ProfilePlaylist {
 	out := []ProfilePlaylist{}
 	if libDB == nil {
 		return out
 	}
-	rows, err := libDB.Query("SELECT spid, url, name, image FROM artist_sp_playlists WHERE artist = ? ORDER BY pos", artist)
+	rows, err := libDB.Query("SELECT spid, url, name, image FROM artist_sp_playlists WHERE artist = ? ORDER BY pos", key)
 	if err != nil {
 		return out
 	}
@@ -198,36 +210,58 @@ func loadCachedArtistPlaylists(artist string) []ProfilePlaylist {
 	return out
 }
 
-func fetchArtistSpotifyPlaylists(trimmed string) ([]ProfilePlaylist, error) {
+// Replaced in tests.
+var (
+	searchPlaylists = func(q string) ([]SearchResult, error) {
+		return SearchSpotifyByType(context.Background(), q, "playlist", 10, 0)
+	}
+	playlistTrackRefs = func(url string) ([]SpotifyTrackRef, error) {
+		_, _, _, refs, err := fetchPlaylistRefs(url)
+		return refs, err
+	}
+)
+
+func fetchArtistSpotifyPlaylists(name, artistID string) ([]ProfilePlaylist, error) {
 	out := []ProfilePlaylist{}
-	seen := map[string]bool{}
-	var lastErr error
-	for _, q := range []string{"This Is " + trimmed, trimmed + " Radio"} {
-		results, err := SearchSpotifyByType(context.Background(), q, "playlist", 10, 0)
+	for _, q := range []string{"This Is " + name, name + " Radio"} {
+		results, err := searchPlaylists(q)
 		if err != nil {
-			lastErr = err
-			continue
+			return out, err
 		}
 		for _, r := range results {
-			// Editorial playlists only, exactly matching the expected title —
-			// anything else is fan-made noise.
-			if !strings.EqualFold(strings.TrimSpace(r.Owner), "spotify") {
+			if !strings.EqualFold(strings.TrimSpace(r.Owner), "spotify") || normArtistName(r.Name) != normArtistName(q) {
 				continue
 			}
-			if normArtistName(r.Name) != normArtistName(q) {
+			// Spotify makes these for every artist of the name. The songs
+			// tell whose it is.
+			refs, err := playlistTrackRefs(r.ExternalURL)
+			if err != nil {
+				return out, err
+			}
+			if mostlyBy(refs) != artistID {
 				continue
 			}
-			if seen[r.ID] {
-				continue
-			}
-			seen[r.ID] = true
-			out = append(out, ProfilePlaylist{
-				ID: r.ID, URL: r.ExternalURL, Name: r.Name, Image: r.Images, Owner: "Spotify",
-			})
+			out = append(out, ProfilePlaylist{ID: r.ID, URL: r.ExternalURL, Name: r.Name, Image: r.Images, Owner: "Spotify"})
+			break
 		}
 	}
-	if len(out) == 0 && lastErr != nil {
-		return out, lastErr
-	}
 	return out, nil
+}
+
+// mostlyBy returns the Spotify ID of the artist with the most songs in a
+// playlist, the first of them on a tie.
+func mostlyBy(refs []SpotifyTrackRef) string {
+	count := map[string]int{}
+	best := ""
+	for _, t := range refs {
+		if t.ArtistID != "" {
+			count[t.ArtistID]++
+		}
+	}
+	for _, t := range refs {
+		if count[t.ArtistID] > count[best] {
+			best = t.ArtistID
+		}
+	}
+	return best
 }

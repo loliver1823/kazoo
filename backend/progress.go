@@ -589,7 +589,24 @@ func ClaimNextQueued() (item DownloadItem, ctx context.Context, end func(), ok b
 	return DownloadItem{}, nil, nil, false
 }
 
-// QueueItemExists reports whether a row with this id is in the queue.
+// PeekQueued returns copies of the next n waiting items, without claiming them.
+func PeekQueued(n int) []DownloadItem {
+	nowMs := getCurrentTimeMillis()
+	downloadQueueLock.RLock()
+	defer downloadQueueLock.RUnlock()
+	var next []DownloadItem
+	for i := range downloadQueue {
+		if len(next) == n {
+			break
+		}
+		if downloadQueue[i].Status != StatusQueued || isItemDownloadActive(downloadQueue[i].ID) || parkedUntil(downloadQueue[i].ID, nowMs) > 0 {
+			continue
+		}
+		next = append(next, downloadQueue[i])
+	}
+	return next
+}
+
 // QueueItemResult returns the file a finished item ended up as ("" if it has
 // none) and who asked for it.
 func QueueItemResult(id string) (path string, people []PersonID) {
@@ -603,6 +620,7 @@ func QueueItemResult(id string) (path string, people []PersonID) {
 	return "", nil
 }
 
+// QueueItemExists reports whether a row with this id is in the queue.
 func QueueItemExists(id string) bool {
 	return GetQueueItemStatus(id) != ""
 }

@@ -55,6 +55,19 @@ export function namesMatch(name: string, query: string): boolean {
     return n.trim() !== "" && (n.includes(q) || `${q} `.includes(n));
 }
 
+// Spotify pads its results with music by similar artists. Kept are the ones
+// by the best matching artist or named after them; when the query isn't just
+// an artist's name, also the top few and any that share a word with it.
+export function relevantTo<T extends { name: string; artists?: string }>(query: string, artist: string | undefined, items: T[]): T[] {
+    const q = fold(query), best = fold(artist || "");
+    if (!q || !best) return items;
+    const words = new Set(q.split(" ").filter((w) => w.length > 2));
+    return items.filter((item, i) => {
+        const text = ` ${fold(item.name)} ${fold(item.artists || "")} `;
+        return text.includes(` ${best} `) || (q !== best && (i < 5 || text.split(" ").some((w) => words.has(w))));
+    });
+}
+
 const RECENT_KEY = "kazoo_recent_searches";
 export function recentSearches(): string[] {
     try {
@@ -104,8 +117,8 @@ export async function searchOnline(query: string): Promise<OnlineHits> {
     const hits: OnlineHits = {
         ...EMPTY_ONLINE,
         artists: r?.artists || [],
-        albums: excludeCleanVariants(r?.albums || []),
-        songs: excludeCleanVariants(r?.tracks || []),
+        albums: relevantTo(query, r?.artists?.[0]?.name, excludeCleanVariants(r?.albums || [])),
+        songs: relevantTo(query, r?.artists?.[0]?.name, excludeCleanVariants(r?.tracks || [])),
         playlists: r?.playlists || [],
     };
     if (hits.artists.length + hits.albums.length + hits.songs.length > 0) return hits;

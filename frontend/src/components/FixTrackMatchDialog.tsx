@@ -65,7 +65,7 @@ export function FixTrackMatchDialog({ open, spotifyId, initialQuery, currentTrac
             <DialogContent className="max-w-lg">
                 <DialogHeader>
                     <DialogTitle>Fix match</DialogTitle>
-                    <DialogDescription>Pick the library track this song should match. The fix applies everywhere it appears — Popular lists and synced playlists.</DialogDescription>
+                    <DialogDescription>Pick the library track this song should match. The fix applies everywhere it appears: artist pages, Popular lists and synced playlists.</DialogDescription>
                 </DialogHeader>
                 <div className="relative">
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />

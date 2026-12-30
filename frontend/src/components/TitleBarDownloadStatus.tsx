@@ -31,9 +31,7 @@ export function TitleBarDownloadStatus() {
         ? "Paused"
         : waiting
             ? `Waiting for a source · ${formatWait(info.cooldown_secs || 0)}`
-            : active
-                ? `Downloading…${speed > 0.05 ? ` ${speed.toFixed(1)} MB/s` : ""}`
-                : "Starting…";
+            : `Downloading…${speed > 0.05 ? ` ${speed.toFixed(1)} MB/s` : ""}`;
     const tip = waiting && !paused
         ? "Open download queue. No source can deliver the queued tracks right now; Kazoo tries again by itself."
         : "Open download queue";

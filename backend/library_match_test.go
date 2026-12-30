@@ -88,7 +88,7 @@ func TestCatalogMarksWhatIsMissing(t *testing.T) {
 	mustExec(t, libDB, "INSERT INTO artist_art(name, path, spotify_id) VALUES('Bleachers', '', 'sp-b')")
 
 	track := func(name string, seconds int) catalogTrack {
-		return catalogTrack{Name: name, Artists: "Bleachers", Seconds: seconds}
+		return catalogTrack{ID: "id-" + name, Name: name, Artists: "Bleachers", Seconds: seconds}
 	}
 	saveCatalog("sp-b", []catalogRelease{
 		{ID: "own", Name: "Strange Desire", Type: "album", Date: "2014", Total: 2, Tracks: []catalogTrack{track("Rollercoaster", 187), track("Wild Heart", 240)}},
@@ -99,7 +99,7 @@ func TestCatalogMarksWhatIsMissing(t *testing.T) {
 		{ID: "clean", Name: "Bleachers", Type: "album", Date: "2024", Total: 14},
 		{ID: "explicit", Name: "Bleachers", Type: "album", Date: "2024", Total: 14, Explicit: true},
 		{ID: "clean-label", Name: "Tiny Moves (Clean)", Type: "single", Date: "2024", Total: 1},
-		{ID: "guest", Name: "Some Soundtrack", Type: "appears_on", Date: "2016"},
+		{ID: "guest", Name: "Some Soundtrack", Type: "appears_on", Date: "2016", Tracks: []catalogTrack{track("Soundtrack Song", 200)}},
 	}, time.Now().Unix())
 
 	cat, err := GetArtistCatalog("Bleachers", false, nil)
@@ -128,6 +128,9 @@ func TestCatalogMarksWhatIsMissing(t *testing.T) {
 		if r, ok := got[id]; !ok || r.HaveTracks != want.have || r.InLibrary != want.owned {
 			t.Errorf("%s = have %d owned %v (listed %v), want %d %v", id, r.HaveTracks, r.InLibrary, ok, want.have, want.owned)
 		}
+	}
+	if m := got["partly"].Missing; len(m) != 2 || m[0] != (MissingSong{ID: "id-Hate That You Know Me", Name: "Hate That You Know Me", Artists: "Bleachers", Seconds: 200}) {
+		t.Errorf("partly owned album is missing %+v, want its two other songs", m)
 	}
 	if got["own"].AlbumID == "" || got["single"].AlbumID != "" {
 		t.Errorf("only the owned album links to the library: own=%q single=%q", got["own"].AlbumID, got["single"].AlbumID)
@@ -197,6 +200,31 @@ func TestLinkOnlineArtist(t *testing.T) {
 	} {
 		if got, err := LinkOnlineArtist(step.name, step.id); err != nil || got != step.want {
 			t.Errorf("LinkOnlineArtist(%q, %q) = %q, %v; want %q", step.name, step.id, got, err, step.want)
+		}
+	}
+}
+
+// A song the library has under a name nothing matches by itself.
+func TestFixedMatchCountsAsOwned(t *testing.T) {
+	openTestLibrary(t)
+	file := addSong(t, "Track 07", "Various", "Mixtape", 200)
+	mustExec(t, libDB, "INSERT INTO artist_art(name, path, spotify_id) VALUES('Bleachers', '', 'sp-b')")
+	mustExec(t, libDB, "INSERT INTO track_match_overrides(spotify_id, track_id) VALUES('on-album', ?)", file)
+	song := func(id string, seconds int) []catalogTrack {
+		return []catalogTrack{{ID: id, Name: "Foreign Girls", Artists: "Bleachers", Seconds: seconds}}
+	}
+	saveCatalog("sp-b", []catalogRelease{
+		{ID: "album", Name: "Gone Now", Type: "album", Total: 1, Tracks: song("on-album", 190)},
+		{ID: "single", Name: "Foreign Girls", Type: "single", Total: 1, Tracks: song("on-single", 191)},
+		{ID: "extended", Name: "Foreign Girls 12", Type: "single", Total: 1, Tracks: song("other-take", 400)},
+	}, time.Now().Unix())
+	cat, err := GetArtistCatalog("Bleachers", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range cat.Releases {
+		if want := r.ID != "extended"; r.InLibrary != want || (len(r.Missing) == 0) != want {
+			t.Errorf("%s: in library %v, missing %v; want owned %v", r.ID, r.InLibrary, r.Missing, want)
 		}
 	}
 }

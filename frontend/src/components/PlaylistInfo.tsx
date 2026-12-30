@@ -1,6 +1,7 @@
+import { BackBar } from "@/components/BackBar";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Download, FolderOpen, ImageDown, FileText, ArrowLeft, ListMusic } from "lucide-react";
+import { Download, FolderOpen, ImageDown, FileText, ListMusic } from "lucide-react";
 import { SyncSpotifyPlaylist } from "../../wailsjs/go/main/App";
 import { openSpotifyPlaylistView } from "@/lib/page-links";
 import { Spinner } from "@/components/ui/spinner";
@@ -174,11 +175,7 @@ export function PlaylistInfo({ playlistInfo, trackList, playlistUrl, searchQuery
         }
     };
     return (<div className="space-y-6">
-      {onBack && (<div>
-        <Button variant="ghost" size="sm" className="-ml-2 text-muted-foreground hover:text-foreground" onClick={onBack}>
-            <ArrowLeft className="h-4 w-4 mr-1"/> Back
-        </Button>
-    </div>)}
+      {onBack && <BackBar onBack={onBack}/>}
       <Card className="relative">
         <CardContent className="px-6">
           <div className="flex gap-6 items-start">

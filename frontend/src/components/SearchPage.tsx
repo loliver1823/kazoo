@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Pause, Play, Search, X } from "lucide-react";
+import { Pause, Play, Search, X } from "lucide-react";
+import { BackBar } from "@/components/BackBar";
 import { Button } from "@/components/ui/button";
 import { InputWithContext } from "@/components/ui/input-with-context";
 import { Spinner } from "@/components/ui/spinner";
@@ -11,13 +12,14 @@ import { useGetMusic } from "@/hooks/useGetMusic";
 import { GetUserPlaylists, SearchSpotifyByType } from "../../wailsjs/go/main/App";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import { backend, main } from "../../wailsjs/go/models";
-import { openLibraryAlbum, openLibraryArtist, openOnlineArtist, openOnlineItem, openSpotifyPlaylistView } from "@/lib/page-links";
+import { openLibraryAlbum, openLibraryArtist, openOnlineArtist, openOnlineItem, openSpotifyPlaylistView, takePlaylistSearch } from "@/lib/page-links";
 import { playQueue, toggle, toPlayerTrack, usePlayer } from "@/lib/player";
 import { excludeCleanVariants } from "@/lib/clean";
 import { plural } from "@/lib/utils";
-import { addOwnedMatches, EMPTY_LIBRARY, EMPTY_MATCHES, EMPTY_ONLINE, isLink, isSpotifyLink, matchLibrary, namesMatch, recentSearches, rememberSearch, searchLibrary, searchOnline, searchProfiles, searchQobuz, type LibraryHits, type OnlineHits, type SearchKind } from "@/lib/search";
+import { addOwnedMatches, EMPTY_LIBRARY, EMPTY_MATCHES, EMPTY_ONLINE, isLink, isSpotifyLink, matchLibrary, namesMatch, recentSearches, relevantTo, rememberSearch, searchLibrary, searchOnline, searchProfiles, searchQobuz, type LibraryHits, type OnlineHits, type SearchKind } from "@/lib/search";
 
 const GRID = "repeat(auto-fill,minmax(min(150px,45%),1fr))";
+const PLACEHOLDER: Partial<Record<SearchKind, string>> = { playlists: "Search Spotify playlists by name, or paste a playlist link", profiles: "Search Spotify profiles by name" };
 const KINDS: { key: SearchKind; label: string }[] = [
     { key: "all", label: "Everything" },
     { key: "songs", label: "Songs" },
@@ -42,6 +44,12 @@ const NO_RESULTS: Results = { query: "", library: EMPTY_LIBRARY, online: EMPTY_O
 // The page unmounts while an album or artist is open; coming back shows the
 // same search.
 let saved: { query: string; kind: SearchKind; results: Results } = { query: "", kind: "all", results: NO_RESULTS };
+
+// Sent here to find a playlist, the page starts clean, on that kind.
+function startingSearch() {
+    if (takePlaylistSearch()) saved = { query: "", kind: "playlists", results: NO_RESULTS };
+    return saved;
+}
 
 function fmtDuration(ms: number): string {
     const s = Math.floor(ms / 1000);
@@ -77,7 +85,7 @@ function SongRow({ cover, title, sub, badge, right, onOpen }: { cover: ReactNode
 }
 
 export function SearchPage({ onOpenLink, onBrowseQobuzArtist }: { onOpenLink: (url: string) => void; onBrowseQobuzArtist: (name: string) => void }) {
-    const [query, setQuery] = useState(saved.query);
+    const [query, setQuery] = useState(() => startingSearch().query);
     const [kind, setKind] = useState<SearchKind>(saved.kind);
     const [results, setResults] = useState<Results>(saved.results);
     const [onlineFor, setOnlineFor] = useState(saved.results.query); // query whose online search has finished
@@ -172,7 +180,7 @@ export function SearchPage({ onOpenLink, onBrowseQobuzArtist }: { onOpenLink: (u
             const more = (await SearchSpotifyByType(main.SpotifySearchByTypeRequest.createFrom({ query: q, search_type: type, limit: 50, offset: Math.max(50, results.online[kind].length) }))) || [];
             const known = new Set(results.online[kind].map((r) => r.id));
             const list = [...results.online[kind], ...more.filter((r) => !known.has(r.id))];
-            const online = { ...results.online, [kind]: kind === "songs" || kind === "albums" ? excludeCleanVariants(list) : list };
+            const online = { ...results.online, [kind]: kind === "songs" || kind === "albums" ? relevantTo(q, results.online.artists[0]?.name, excludeCleanVariants(list)) : list };
             const matches = await matchLibrary(online).catch(() => results.matches);
             const exhausted = more.length < 50 || list.length === known.size ? [...results.exhausted, kind] : results.exhausted;
             if (latest.current === q) setResults((r) => ({ ...r, online, matches, exhausted }));
@@ -222,7 +230,7 @@ export function SearchPage({ onOpenLink, onBrowseQobuzArtist }: { onOpenLink: (u
             <div>
                 <div className="relative max-w-2xl">
                     <Search className="pointer-events-none absolute left-4 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                    <InputWithContext id="search" autoFocus aria-label="Search your library and online" placeholder="Search your library and online, or paste a Spotify link"
+                    <InputWithContext id="search" autoFocus aria-label="Search your library and online" placeholder={PLACEHOLDER[kind] || "Search your library and online, or paste a Spotify link"}
                         value={query} onChange={(e) => change(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
                         className="h-12 rounded-xl bg-card pl-11 pr-11 text-base" />
                     {query && (
@@ -235,16 +243,7 @@ export function SearchPage({ onOpenLink, onBrowseQobuzArtist }: { onOpenLink: (u
                 {badLink && <p className="mt-2 text-sm text-muted-foreground">Only Spotify links open here. Search for the name instead.</p>}
             </div>
 
-            {!text && recent.length > 0 && (
-                <div>
-                    <h2 className="mb-3 text-sm font-medium text-muted-foreground">Recent searches</h2>
-                    <div className="flex flex-wrap gap-2">
-                        {recent.map((q) => <Button key={q} variant="secondary" className="rounded-full" onClick={() => change(q)}>{q}</Button>)}
-                    </div>
-                </div>
-            )}
-
-            {text && !isLink(text) && (
+            {!isLink(text) && (
                 <div className="flex flex-wrap gap-2" role="group" aria-label="Show">
                     {KINDS.map((k) => (
                         <Button key={k.key} size="sm" className="rounded-full" variant={kind === k.key ? "default" : "secondary"} aria-pressed={kind === k.key}
@@ -252,6 +251,15 @@ export function SearchPage({ onOpenLink, onBrowseQobuzArtist }: { onOpenLink: (u
                             {k.label}
                         </Button>
                     ))}
+                </div>
+            )}
+
+            {!text && recent.length > 0 && (
+                <div>
+                    <h2 className="mb-3 text-sm font-medium text-muted-foreground">Recent searches</h2>
+                    <div className="flex flex-wrap gap-2">
+                        {recent.map((q) => <Button key={q} variant="secondary" className="rounded-full" onClick={() => change(q)}>{q}</Button>)}
+                    </div>
                 </div>
             )}
 
@@ -371,7 +379,7 @@ export function SearchPage({ onOpenLink, onBrowseQobuzArtist }: { onOpenLink: (u
             )}
             {profile && (
                 <div className="space-y-4">
-                    <Button variant="ghost" size="sm" className="-ml-2 text-muted-foreground" onClick={() => setProfile(null)}><ArrowLeft className="h-4 w-4" /> Back to results</Button>
+                    <BackBar label="Back to results" onBack={() => setProfile(null)} />
                     <Section title={profile.of.name} note={profile.playlists ? plural(profile.playlists.length, "public playlist") : undefined}>
                         {!profile.playlists && <Spinner />}
                         <div className="grid gap-4" style={{ gridTemplateColumns: GRID }}>

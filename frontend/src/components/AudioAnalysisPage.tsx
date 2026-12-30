@@ -1,10 +1,11 @@
 import { useState, useCallback, useRef, useEffect, type ChangeEvent, type CSSProperties, type DragEvent } from "react";
+import { BackBar } from "@/components/BackBar";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
-import { Upload, ArrowLeft, Trash2, Download, FolderOpen, X, AlertCircle, CheckCircle2, FileMusic, ChevronDown, Play, StopCircle } from "lucide-react";
+import { Upload, Trash2, Download, FolderOpen, X, AlertCircle, CheckCircle2, FileMusic, ChevronDown, Play, StopCircle } from "lucide-react";
 import { AudioAnalysis } from "@/components/AudioAnalysis";
 import { SpectrumVisualization, type SpectrumVisualizationHandle } from "@/components/SpectrumVisualization";
 import { createSpectrogramDataURL } from "@/lib/spectrogram-render";
@@ -688,11 +689,9 @@ export function AudioAnalysisPage({ onBack }: AudioAnalysisPageProps) {
     return (<div className="space-y-6">
             <input ref={fileInputRef} type="file" multiple accept={SUPPORTED_AUDIO_ACCEPT} className="hidden" onChange={handleInputChange}/>
 
+            {onBack && <BackBar onBack={onBack}/>}
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-4">
-                    {onBack && (<Button variant="ghost" size="icon" onClick={onBack}>
-                            <ArrowLeft className="h-5 w-5"/>
-                        </Button>)}
                     <h1 className="text-2xl font-bold">Audio Quality Analyzer</h1>
                 </div>
 

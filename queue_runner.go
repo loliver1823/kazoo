@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"kazoo/backend"
@@ -402,6 +403,7 @@ var (
 
 // runDownloadQueue is the worker loop. Started once at app startup.
 func (a *App) runDownloadQueue() {
+	ahead := newDownloadPreparer()
 	for {
 		// A home library has its own queue; this PC's waits until disconnect.
 		if backend.IsQueuePaused() || a.home.Load() != nil {
@@ -413,6 +415,7 @@ func (a *App) runDownloadQueue() {
 			time.Sleep(1200 * time.Millisecond)
 			continue
 		}
+		ahead.prepare(append([]backend.DownloadItem{item}, backend.PeekQueued(lookAhead)...), a.prepareDownload)
 		a.processQueueItem(ctx, item)
 		if path, people := backend.QueueItemResult(item.ID); path != "" && len(people) > 0 {
 			a.libraryJob(func() {
@@ -427,6 +430,115 @@ func (a *App) runDownloadQueue() {
 		// drop the row.
 		end()
 	}
+}
+
+// lookAhead is how many waiting songs have their lookups done while the current
+// one downloads. Songs still download one at a time; most of a song's time
+// used to be lookups that every other song sat waiting for.
+const lookAhead = 3
+
+// downloadPreparer runs the lookups of upcoming songs, two at a time and once
+// per song. Only the queue runner uses it.
+type downloadPreparer struct {
+	started map[string]bool
+	slots   chan struct{}
+	last    chan struct{} // closed once the genre of the song started last is in
+}
+
+func newDownloadPreparer() *downloadPreparer {
+	return &downloadPreparer{started: map[string]bool{}, slots: make(chan struct{}, 2)}
+}
+
+// prepare starts run for each item not started yet. The first item is the one
+// about to download, so it does not wait for a slot. The genre lookups run
+// returns go one after the other in queue order, or later songs would hold up
+// the current one.
+func (p *downloadPreparer) prepare(items []backend.DownloadItem, run func(backend.DownloadItem) (genre func())) {
+	started := map[string]bool{}
+	for i, item := range items {
+		started[item.ID] = true
+		if p.started[item.ID] {
+			continue
+		}
+		before, done := p.last, make(chan struct{})
+		p.last = done
+		go func() {
+			defer close(done)
+			if i > 0 {
+				p.slots <- struct{}{}
+			}
+			genre := run(item)
+			if i > 0 {
+				<-p.slots
+			}
+			if before != nil {
+				<-before
+			}
+			if genre != nil {
+				genre()
+			}
+		}()
+	}
+	p.started = started // songs that left the window are forgotten
+}
+
+// prepareDownload does the lookups processQueueItem and the downloaders will
+// need for item. It changes nothing: the answers are remembered in the backend
+// (recentLookups), and anything that fails here is simply asked again. It
+// returns the genre lookup, if there is one to make.
+func (a *App) prepareDownload(item backend.DownloadItem) (genre func()) {
+	rs := a.loadRunnerSettings()
+	qobuzOnly := strings.HasPrefix(strings.ToLower(item.ISRC), "qobuz_")
+	if item.SpotifyID == "" && !qobuzOnly {
+		return nil
+	}
+	isrc := strings.TrimSpace(item.ISRC)
+	if isrc == "" {
+		isrc = backend.ResolveTrackISRC(item.SpotifyID)
+	}
+	if !qobuzOnly && item.AlbumID != "" && backend.FindTrackByISRC(isrc) != nil {
+		return nil // copied from the library instead
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { backend.PrepareCover(item.CoverURL, rs.embedMaxQualityCover) })
+	wg.Go(func() {
+		if !qobuzOnly {
+			if rs.downloader != "auto" && rs.downloader != "qobuz" {
+				return
+			}
+			if q, err := probeTrackQuality(item.SpotifyID); err != nil || !strings.EqualFold(q.Source, "qobuz") {
+				return
+			}
+		}
+		artist, _, _ := itemArtists(rs, item)
+		genre = backend.PrepareQobuzDownload(isrc, item.TrackName, artist, item.AlbumName, item.DurationMs/1000, rs.useSingleGenre, rs.embedGenre)
+	})
+	if item.SpotifyID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = backend.GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+item.SpotifyID, false, 0, backend.ArtistFieldSeparator, nil)
+	}
+	wg.Wait()
+	return genre
+}
+
+// itemArtists returns the artist a song files under, all its artists and its
+// album artist, as the settings want them written.
+func itemArtists(rs runnerSettings, item backend.DownloadItem) (artist, all, albumArtist string) {
+	artist, all, albumArtist = item.ArtistName, item.Artists, item.AlbumArtist
+	if artist == "" {
+		artist = item.Artists
+	}
+	if all == "" {
+		all = item.ArtistName
+	}
+	if rs.useFirstArtistOnly {
+		artist = firstArtist(artist)
+		if albumArtist != "" {
+			albumArtist = firstArtist(albumArtist)
+		}
+	}
+	return artist, all, albumArtist
 }
 
 // firstLine keeps a failure reason to one readable line in the phase log.
@@ -475,6 +587,8 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	if ctx.Err() != nil {
 		return // removed before it started
 	}
+	// Shown as the current song from here on, lookups included.
+	backend.StartDownloadItem(item.ID)
 
 	// Cross-album recording dedup: if this exact recording (same ISRC) is
 	// already in the library, copy that file into this album and retag the
@@ -520,21 +634,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		return // removed while preparing; nothing was produced
 	}
 
-	displayArtist := item.ArtistName
-	if displayArtist == "" {
-		displayArtist = item.Artists
-	}
-	fullArtists := item.Artists
-	if fullArtists == "" {
-		fullArtists = item.ArtistName
-	}
-	if rs.useFirstArtistOnly {
-		displayArtist = firstArtist(displayArtist)
-	}
-	displayAlbumArtist := item.AlbumArtist
-	if rs.useFirstArtistOnly && displayAlbumArtist != "" {
-		displayAlbumArtist = firstArtist(displayAlbumArtist)
-	}
+	displayArtist, fullArtists, displayAlbumArtist := itemArtists(rs, item)
 
 	outputDir, trackForTemplate := resolveItemOutputDir(rs, &item, displayArtist, displayAlbumArtist)
 	playlistName := playlistFolderName(item.PlaylistName, item.PlaylistOwner, rs.playlistOwnerFolderName)

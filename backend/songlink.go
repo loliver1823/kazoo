@@ -298,36 +298,6 @@ func getDeezerISRC(client *http.Client, deezerURL string) (string, error) {
 	return strings.ToUpper(strings.TrimSpace(deezerTrack.ISRC)), nil
 }
 
-func (s *SongLinkClient) GetISRC(spotifyID string) (string, error) {
-	links, err := s.resolveSpotifyTrackLinks(spotifyID, "")
-	if links != nil && links.ISRC != "" {
-		return links.ISRC, nil
-	}
-
-	if links != nil && links.DeezerURL != "" {
-		if isrc, deezerErr := getDeezerISRC(s.httpClient(10*time.Second), links.DeezerURL); deezerErr == nil {
-			return isrc, nil
-		}
-	}
-
-	isrc, lookupErr := s.lookupSpotifyISRC(spotifyID)
-	if lookupErr == nil && isrc != "" {
-		return isrc, nil
-	}
-
-	if err != nil && lookupErr != nil {
-		return "", fmt.Errorf("%v | %v", err, lookupErr)
-	}
-	if err != nil {
-		return "", err
-	}
-	if lookupErr != nil {
-		return "", lookupErr
-	}
-
-	return "", fmt.Errorf("ISRC not found")
-}
-
 func (s *SongLinkClient) GetISRCDirect(spotifyID string) (string, error) {
 	return s.lookupSpotifyISRC(spotifyID)
 }

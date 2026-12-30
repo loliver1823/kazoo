@@ -1727,7 +1727,11 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 
 	// Fresh downloads land in the library immediately — no manual rescan.
 	importDir, importPath := req.OutputDir, filename
-	a.libraryJob(func() { backend.ImportDownloadedFile(importDir, importPath) })
+	a.libraryJob(func() {
+		backend.ImportDownloadedFile(importDir, importPath)
+		// Can take minutes, so it is not a library job to wait for.
+		go backend.FinishDownloadGenre(importPath)
+	})
 
 	return DownloadResponse{
 		Success:       true,

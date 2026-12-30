@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -383,7 +385,17 @@ func searchQobuzTracks(query string) ([]QobuzTrack, error) {
 	return searchQobuzTracksLimit(query, 10)
 }
 
+var qobuzSearches = newRecentLookups[[]QobuzTrack](30*time.Minute, 300)
+
 func searchQobuzTracksLimit(query string, limit int) ([]QobuzTrack, error) {
+	items, err := qobuzSearches.get(context.Background(), strconv.Itoa(limit)+" "+query, func() ([]QobuzTrack, bool, error) {
+		items, err := askQobuzTracks(query, limit)
+		return items, len(items) > 0, err
+	})
+	return slices.Clone(items), err
+}
+
+func askQobuzTracks(query string, limit int) ([]QobuzTrack, error) {
 	var searchResp qobuzPublicSearchResponse
 	if err := doQobuzSignedJSONRequest("track/search", url.Values{
 		"query": {query},
@@ -623,6 +635,29 @@ func qobuzRealISRC(isrc string, track QobuzTrack) string {
 	return isrc
 }
 
+// PrepareQobuzDownload looks up ahead of time what DownloadTrackWithISRC asks
+// for: the Qobuz track and its uncensored copy. The answers are remembered, so
+// the download finds them ready. It returns the genre lookup, to be run in
+// queue order because MusicBrainz takes one request a second, or nil.
+func PrepareQobuzDownload(isrc, title, artist, album string, durationSec int, useSingleGenre, embedGenre bool) (genre func()) {
+	q := NewQobuzDownloader()
+	q.ExpectedDurationSec = durationSec
+	track, err := q.searchByISRC(isrc, title, artist, album)
+	if err != nil {
+		return nil
+	}
+	isrc = qobuzRealISRC(isrc, *track)
+	if uncensored := findUncensoredTwin(*track); uncensored != nil {
+		isrc = qobuzRealISRC("qobuz_", *uncensored)
+	}
+	if !embedGenre || isrc == "" || ShouldSkipMusicBrainzMetadataFetch() {
+		return nil
+	}
+	return func() {
+		_, _ = FetchMusicBrainzMetadata(isrc, title, artist, album, useSingleGenre, embedGenre)
+	}
+}
+
 func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filenameFormat string, includeTrackNumber bool, position int, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate string, useAlbumTrackNumber bool, spotifyCoverURL string, embedMaxQualityCover bool, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalTracks int, spotifyTotalDiscs int, spotifyCopyright, spotifyPublisher, spotifyComposer, metadataSeparator, spotifyURL string, allowFallback bool, useFirstArtistOnly bool, useSingleGenre bool, embedGenre bool) (string, error) {
 	Dbgf("Fetching track info for ISRC: %s\n", isrc)
 
@@ -643,26 +678,7 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 		isrc = qobuzRealISRC("qobuz_", *track)
 	}
 
-	metaChan := make(chan Metadata, 1)
-	if embedGenre && isrc != "" {
-		go func() {
-			if ShouldSkipMusicBrainzMetadataFetch() {
-				Dbgln("Skipping MusicBrainz metadata fetch because status check is offline.")
-				metaChan <- Metadata{}
-			} else {
-				Dbgln("Fetching MusicBrainz metadata...")
-				if fetchedMeta, err := FetchMusicBrainzMetadata(isrc, spotifyTrackName, spotifyArtistName, spotifyAlbumName, useSingleGenre, embedGenre); err == nil {
-					Dbgln("MusicBrainz metadata fetched")
-					metaChan <- fetchedMeta
-				} else {
-					Dbgf("Warning: Failed to fetch MusicBrainz metadata: %v\n", err)
-					metaChan <- Metadata{}
-				}
-			}
-		}()
-	} else {
-		close(metaChan)
-	}
+	genre := startGenreLookup(isrc, spotifyTrackName, spotifyArtistName, spotifyAlbumName, useSingleGenre, embedGenre)
 
 	matchedTitle := qobuzFullTitle(*track)
 	q.SourceURL = fmt.Sprintf("https://open.qobuz.com/track/%d", track.ID)
@@ -750,11 +766,6 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 		}
 	}
 
-	var mbMeta Metadata
-	if isrc != "" {
-		mbMeta = <-metaChan
-	}
-
 	Dbgln("Embedding metadata and cover art...")
 
 	trackNumberToEmbed := spotifyTrackNumber
@@ -789,7 +800,7 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 		Description: "Kazoo Music Manager",
 		ISRC:        isrc,
 		UPC:         upc,
-		Genre:       mbMeta.Genre,
+		Genre:       genre.forFile(filepath),
 	}
 
 	if err := EmbedMetadata(filepath, metadata, coverPath); err != nil {

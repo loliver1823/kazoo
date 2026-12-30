@@ -21,6 +21,13 @@ describe('useGetMusic', () => {
         expect(result.current.stateOf('r')).toBe('queued')
         expect(m.handleDownloadAll).toHaveBeenCalledTimes(1)
     })
+    it.each([['only', { only: ['b'] }], ['all but', { skip: ['a'] }]])('gets %s the songs named', async (_, choice) => {
+        m.handleDownloadAll.mockResolvedValue(true)
+        m.fetchSpotifyMetadata.mockResolvedValue({ track_list: [{ spotify_id: 'a' }, { spotify_id: 'b' }] })
+        const { result } = renderHook(() => useGetMusic())
+        await act(async () => { await result.current.getRelease({ ...release, ...choice }) })
+        expect(m.handleDownloadAll).toHaveBeenCalledWith([{ spotify_id: 'b' }])
+    })
     it.each([
         ['nothing could be queued', () => m.handleDownloadAll.mockResolvedValue(false)],
         ['the release has no songs', () => m.fetchSpotifyMetadata.mockResolvedValue({ track_list: [] })],

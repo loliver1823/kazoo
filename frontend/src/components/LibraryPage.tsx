@@ -21,14 +21,16 @@ import {
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
     AuditLibraryGenres, RepairLibraryGenres,
 } from "../../wailsjs/go/main/App";
-import { goToPage, openSpotifyPlaylistView, takePendingLibraryRoute } from "@/lib/page-links";
+import { goToPage, openSpotifyPlaylistView, PLAYLISTS_CHANGED, takePendingLibraryRoute } from "@/lib/page-links";
 import { AlbumGrid, SelectBox } from "@/components/AlbumGrid";
 import { ArtistPage } from "@/components/ArtistPage";
 import { ArtistCover, Cover, QualityStamp } from "@/components/LibraryArt";
 import type { PageType } from "@/components/Sidebar";
 import { bustArt, enrichAttempted } from "@/lib/art";
 import { backend } from "../../wailsjs/go/models";
-import { EventsOn } from "../../wailsjs/runtime/runtime";
+import { NameDialog } from "@/components/NameDialog";
+import { PLAYLIST_LINK, type NamePrompt } from "@/lib/name-prompt";
+import { ClipboardGetText, EventsOn } from "../../wailsjs/runtime/runtime";
 import { playQueue, addToQueue, toPlayerTrack } from "@/lib/player";
 import { useServeCapabilities } from "@/lib/serve-mode";
 import { getHome } from "@/lib/home";
@@ -238,7 +240,7 @@ export function LibraryPage() {
     const [editArtist, setEditArtist] = useState<string | null>(null);
     const [matchArtist, setMatchArtist] = useState<string | null>(null);
     const [artBust, setArtBust] = useState(0);
-    const [nameDialog, setNameDialog] = useState<{ title: string; value: string; submit: (v: string) => void } | null>(null);
+    const [nameDialog, setNameDialog] = useState<NamePrompt | null>(null);
 
     // What's typed in the filter box, and what the list is filtered by a moment later.
     const [searchText, setSearchText] = useState(savedNav?.search ?? "");
@@ -292,7 +294,9 @@ export function LibraryPage() {
             const r: Route | null = takePendingLibraryRoute();
             if (r) {
                 // Opened from another page, it replaces whatever was drilled into.
-                setStack((s) => [...("from" in r && r.from ? s.slice(0, 1) : s), r]);
+                // Asked for again while it is open, it stays as it is.
+                const id = (x: Route) => (x.kind === "artist" ? `artist ${x.name}` : x.kind === "album" ? `album ${x.album.id}` : "");
+                setStack((s) => (id(s[s.length - 1]) === id(r) ? s : [...("from" in r && r.from ? s.slice(0, 1) : s), r]));
             }
         };
         consume();
@@ -517,7 +521,13 @@ export function LibraryPage() {
     }, [stack, search, mine]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const loadPlaylists = useCallback(async () => { try { setPlaylists(await GetPlaylists()); } catch { /* */ } }, []);
-    useEffect(() => { loadPlaylists(); }, [loadPlaylists]);
+    useEffect(() => {
+        void loadPlaylists();
+        // The player adds songs to playlists too.
+        const changed = () => { void loadPlaylists(); if (route.kind === "playlist" || route.kind === "playlists") void load(); };
+        window.addEventListener(PLAYLISTS_CHANGED, changed);
+        return () => window.removeEventListener(PLAYLISTS_CHANGED, changed);
+    }, [loadPlaylists, load, route.kind]);
 
     const addToPlaylist = async (playlistID: number, trackIDs: number[]) => {
         try {
@@ -537,10 +547,14 @@ export function LibraryPage() {
             } catch (e) { toast.error(`${e}`); }
         },
     });
-    const syncPlaylistPrompt = () => setNameDialog({
-        title: "Sync Spotify playlist", value: "",
+    const syncPlaylistPrompt = async () => setNameDialog({
+        title: "Sync a Spotify playlist",
+        // A link that was just copied is filled in already.
+        value: await ClipboardGetText().then((t) => (PLAYLIST_LINK.test(t || "") ? t.trim() : "")).catch(() => ""),
+        link: true,
         submit: async (url) => {
             try {
+                toast.info("Fetching the playlist from Spotify…");
                 const p = await SyncSpotifyPlaylist(url);
                 toast.success(`"${p.name}" synced`);
                 try { setSyncedPls(await ListSyncedPlaylists() || []); } catch { /* */ }
@@ -845,7 +859,7 @@ export function LibraryPage() {
 
             {stack.length > 1 && (
                 <div className="px-6 pb-2 flex items-center gap-1 text-sm">
-                    <button onClick={back} className="mr-1 text-muted-foreground hover:text-foreground"><ArrowLeft className="h-4 w-4" /></button>
+                    <Button variant="secondary" size="sm" className="mr-2 rounded-full" onClick={back}><ArrowLeft className="h-4 w-4" /> Back</Button>
                     {stack.map((r, i) => (
                         <Fragment key={i}>
                             {i > 0 && <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}
@@ -1679,30 +1693,6 @@ function MatchDialog({ name, onClose, onMatched }: { name: string | null; onClos
                         <div className="py-6 text-center text-sm text-muted-foreground">No results</div>
                     )}
                 </div>
-            </DialogContent>
-        </Dialog>
-    );
-}
-
-function NameDialog({ data, onClose }: { data: { title: string; value: string; submit: (v: string) => void } | null; onClose: () => void }) {
-    const [value, setValue] = useState(data?.value || "");
-    // New dialog data resets the field (during render).
-    const [shownData, setShownData] = useState(data);
-    if (shownData !== data) { setShownData(data); setValue(data?.value || ""); }
-    if (!data) return null;
-    const submit = () => { const v = value.trim(); if (v) data.submit(v); onClose(); };
-    return (
-        <Dialog open={!!data} onOpenChange={(o) => !o && onClose()}>
-            <DialogContent className="max-w-sm">
-                <DialogHeader><DialogTitle>{data.title}</DialogTitle></DialogHeader>
-                <input autoFocus value={value} onChange={(e) => setValue(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
-                    placeholder="Playlist name"
-                    className="h-9 w-full rounded-md bg-muted border border-border px-3 text-sm outline-none focus:border-primary" />
-                <DialogFooter>
-                    <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-                    <Button size="sm" onClick={submit}>Save</Button>
-                </DialogFooter>
             </DialogContent>
         </Dialog>
     );

@@ -396,37 +396,55 @@ func LimitedCopy(dst io.Writer, src io.Reader, maxBytes int64) (int64, error) {
 // installed are the bytes that were validated. On any failure no file is
 // left behind and any existing file is preserved.
 func DownloadAndValidateImage(httpClient *http.Client, url, finalPath string) (string, error) {
-	resp, err := httpClient.Get(url)
+	img, err := fetchValidImage(httpClient, url)
 	if err != nil {
-		return "", fmt.Errorf("download failed: %w", err)
+		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
-	}
-	declared, err := checkImageContentType(resp.Header.Get("Content-Type"))
-	if err != nil {
-		return "", fmt.Errorf("download failed: %w", err)
-	}
-	if resp.ContentLength > MaxImageDownloadBytes {
-		return "", fmt.Errorf("download failed: declared length %d exceeds %d byte limit", resp.ContentLength, MaxImageDownloadBytes)
-	}
-	data, err := readAllLimited(resp.Body, MaxImageDownloadBytes, resp.ContentLength)
-	if err != nil {
-		return "", fmt.Errorf("download failed: %w", err)
-	}
-	_, format, err := ValidateImageBytes(data)
-	if err != nil {
-		return "", fmt.Errorf("downloaded image is invalid: %w", err)
-	}
-	if err := checkDeclaredFormat(declared, format); err != nil {
-		return "", fmt.Errorf("downloaded image is invalid: %w", err)
-	}
-	dest := pathForFormat(finalPath, format)
-	if err := installFileAtomic(dest, data); err != nil {
+	return img.save(finalPath)
+}
+
+type validImage struct {
+	data   []byte
+	format string
+}
+
+// save writes the image at path, with the extension its format calls for.
+func (img validImage) save(path string) (string, error) {
+	dest := pathForFormat(path, img.format)
+	if err := installFileAtomic(dest, img.data); err != nil {
 		return "", err
 	}
 	return dest, nil
+}
+
+func fetchValidImage(httpClient *http.Client, url string) (validImage, error) {
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		return validImage{}, fmt.Errorf("download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return validImage{}, fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
+	}
+	declared, err := checkImageContentType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		return validImage{}, fmt.Errorf("download failed: %w", err)
+	}
+	if resp.ContentLength > MaxImageDownloadBytes {
+		return validImage{}, fmt.Errorf("download failed: declared length %d exceeds %d byte limit", resp.ContentLength, MaxImageDownloadBytes)
+	}
+	data, err := readAllLimited(resp.Body, MaxImageDownloadBytes, resp.ContentLength)
+	if err != nil {
+		return validImage{}, fmt.Errorf("download failed: %w", err)
+	}
+	_, format, err := ValidateImageBytes(data)
+	if err != nil {
+		return validImage{}, fmt.Errorf("downloaded image is invalid: %w", err)
+	}
+	if err := checkDeclaredFormat(declared, format); err != nil {
+		return validImage{}, fmt.Errorf("downloaded image is invalid: %w", err)
+	}
+	return validImage{data: data, format: format}, nil
 }
 
 // installFileAtomic writes data to a staging file beside finalPath and

@@ -295,18 +295,11 @@
   0% { transform: translateX(-100%); }
   100% { transform: translateX(100%); }
 }
-@keyframes queue-indeterminate {
-  0% { margin-left: -35%; }
-  100% { margin-left: 100%; }
-}
 .queue-bar-fill {
   transition: width 300ms ease;
 }
 .queue-bar-shimmer {
   animation: queue-shimmer 1.4s ease-in-out infinite;
-}
-.queue-bar-indeterminate {
-  animation: queue-indeterminate 1.2s ease-in-out infinite;
 }
 
 /* The sidebar shows names beside its icons when there's room for them. */

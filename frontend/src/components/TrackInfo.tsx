@@ -1,6 +1,7 @@
+import { BackBar } from "@/components/BackBar";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { ArrowLeft, Download, FolderOpen, CheckCircle, XCircle, FileText, FileCheck, Globe, ImageDown, Play, Pause } from "lucide-react";
+import { Download, FolderOpen, CheckCircle, XCircle, FileText, FileCheck, Globe, ImageDown, Play, Pause } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger, } from "@/components/ui/tooltip";
 import type { TrackMetadata, TrackAvailability } from "@/types/api";
@@ -64,11 +65,7 @@ export function TrackInfo({ track, downloadingTrack, isDownloaded, isFailed, isS
         return num.toLocaleString();
     };
     return (<div className="space-y-6">
-    {onBack && (<div>
-        <Button variant="ghost" size="sm" className="-ml-2 text-muted-foreground hover:text-foreground" onClick={onBack}>
-            <ArrowLeft className="h-4 w-4 mr-1"/> Back
-        </Button>
-    </div>)}
+    {onBack && <BackBar onBack={onBack}/>}
       <Card className="relative">
     <CardContent className="px-6">
       <div className="flex gap-6 items-start">

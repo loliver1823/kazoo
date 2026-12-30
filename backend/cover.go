@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/png"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -110,15 +112,38 @@ func (c *CoverClient) DownloadCoverToPath(coverURL, outputPath string, embedMaxQ
 		return "", fmt.Errorf("cover URL is required")
 	}
 
+	img, err := c.recentCover(coverURL, embedMaxQualityCover)
+	if err != nil {
+		return "", err
+	}
+	return img.save(outputPath)
+}
+
+// recentCovers keeps the last few covers: every song of an album has the same.
+var recentCovers = newRecentLookups[validImage](30*time.Minute, 12)
+
+func (c *CoverClient) recentCover(coverURL string, embedMaxQualityCover bool) (validImage, error) {
 	downloadURL := convertSmallToMedium(coverURL)
 	if embedMaxQualityCover {
 		downloadURL = c.getMaxResolutionURL(downloadURL)
 	}
+	return recentCovers.get(context.Background(), downloadURL, func() (validImage, bool, error) {
+		img, err := fetchValidImage(c.httpClient, downloadURL)
+		return img, true, err
+	})
+}
 
-	return DownloadAndValidateImage(c.httpClient, downloadURL, outputPath)
+// PrepareCover fetches a cover ahead of the download that embeds it.
+func PrepareCover(coverURL string, embedMaxQualityCover bool) {
+	if coverURL != "" {
+		_, _ = NewCoverClient().recentCover(coverURL, embedMaxQualityCover)
+	}
 }
 
 func (c *CoverClient) ApplyMacOSFLACFileIcon(filePath, coverURL string, iconSize int, embedMaxQualityCover bool) error {
+	if runtime.GOOS != "darwin" {
+		return nil // file icons are a macOS feature
+	}
 	if filePath == "" {
 		return fmt.Errorf("file path is required")
 	}
