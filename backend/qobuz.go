@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,6 +43,7 @@ type QobuzTrack struct {
 	MaximumSamplingRate float64 `json:"maximum_sampling_rate"`
 	Hires               bool    `json:"hires"`
 	HiresStreamable     bool    `json:"hires_streamable"`
+	ParentalWarning     bool    `json:"parental_warning"`
 	ReleaseDateOriginal string  `json:"release_date_original"`
 	Performer           struct {
 		Name string `json:"name"`
@@ -378,10 +380,14 @@ func (q *QobuzDownloader) searchByISRC(isrc string, spotifyTrackName string, spo
 }
 
 func searchQobuzTracks(query string) ([]QobuzTrack, error) {
+	return searchQobuzTracksLimit(query, 10)
+}
+
+func searchQobuzTracksLimit(query string, limit int) ([]QobuzTrack, error) {
 	var searchResp qobuzPublicSearchResponse
 	if err := doQobuzSignedJSONRequest("track/search", url.Values{
 		"query": {query},
-		"limit": {"10"},
+		"limit": {strconv.Itoa(limit)},
 	}, &searchResp); err != nil {
 		return nil, fmt.Errorf("failed to search Qobuz public API: %w", err)
 	}
@@ -631,6 +637,11 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 		return "", err
 	}
 	isrc = qobuzRealISRC(isrc, *track)
+	if uncensored := findUncensoredTwin(*track); uncensored != nil {
+		Dbgf("Track %d has no explicit label; using the explicit copy %d (%s)\n", track.ID, uncensored.ID, uncensored.ISRC)
+		track = uncensored
+		isrc = qobuzRealISRC("qobuz_", *track)
+	}
 
 	metaChan := make(chan Metadata, 1)
 	if embedGenre && isrc != "" {

@@ -206,3 +206,46 @@ func pickQobuzTextMatch(items []QobuzTrack, title, artist, album string, expecte
 	}
 	return best
 }
+
+// Labels sell a clean edit beside the original, with the same title, length
+// and often the same album name, so nothing above tells them apart. Only the
+// explicit label does.
+
+// pickUncensoredTwin returns the explicit copy of a track that isn't labelled
+// explicit itself: the same recording on the same album (any edition). Another
+// album isn't enough, because short generic titles ("Intro") repeat.
+func pickUncensoredTwin(track QobuzTrack, items []QobuzTrack) *QobuzTrack {
+	album := matchWords(stripVersionTail(track.Album.Title))
+	if track.ParentalWarning || track.Duration <= 0 || album == "" {
+		return nil
+	}
+	var twins []QobuzTrack
+	for _, c := range items {
+		if c.ParentalWarning && c.Duration > 0 && matchWords(stripVersionTail(c.Album.Title)) == album {
+			twins = append(twins, c)
+		}
+	}
+	return pickQobuzTextMatch(twins, qobuzFullTitle(track), qobuzPrimaryArtist(track), track.Album.Title, track.Duration)
+}
+
+func qobuzPrimaryArtist(t QobuzTrack) string {
+	if a := strings.TrimSpace(t.Performer.Name); a != "" {
+		return a
+	}
+	return strings.TrimSpace(t.Album.Artist.Name)
+}
+
+// findUncensoredTwin looks the track up by name. A failed search keeps the
+// track that was found.
+func findUncensoredTwin(track QobuzTrack) *QobuzTrack {
+	artist := qobuzPrimaryArtist(track)
+	if track.ParentalWarning || track.Title == "" || artist == "" {
+		return nil
+	}
+	items, err := searchQobuzTracksLimit(track.Title+" "+artist, 50)
+	if err != nil {
+		Dbgf("Explicit copy lookup failed: %v\n", err)
+		return nil
+	}
+	return pickUncensoredTwin(track, items)
+}
