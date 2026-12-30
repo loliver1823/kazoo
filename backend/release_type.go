@@ -42,7 +42,9 @@ var (
 	liveSongRe         = regexp.MustCompile(`(?i)\blive in the moment\b|\blive (at|from|in|on) (my|your)\b`)
 	endsLiveRe         = regexp.MustCompile(`(?i)(\S+)\s+live$`)
 	compilationTitleRe = regexp.MustCompile(`(?i)\b(greatest|gold|super) ?hits\b|^hits$|\b(the|very) best of\b|\banthology\b|\brarities\b|\ba collection of\b|^the essential\b`)
-	epTitleRe          = regexp.MustCompile(`(?i)\be\.?p\b\.?`)
+	// Spotify files many a composer's own soundtrack under compilations.
+	soundtrackTitleRe = regexp.MustCompile(`(?i)\bsoundtrack\b|\boriginal (motion picture |television |game |series )?score\b`)
+	epTitleRe         = regexp.MustCompile(`(?i)\be\.?p\b\.?`)
 )
 
 // Before a final "live" these make it a verb: "The Way We Live".
@@ -100,6 +102,9 @@ func releaseSection(title, spotifyType string, songs, seconds int) string {
 	}
 	switch strings.ToLower(spotifyType) {
 	case "compilation":
+		if soundtrackTitleRe.MatchString(title) {
+			return sectionAlbums
+		}
 		return sectionCompilations
 	case "ep":
 		return sectionEPs

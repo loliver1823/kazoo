@@ -3150,7 +3150,7 @@ type CheckFileExistenceResult struct {
 }
 
 type existingFileLookupIndex struct {
-	byFilename map[string]string
+	byFilename map[string][]backend.ExistingFileRow
 	byISRC     map[string]string
 }
 
@@ -3173,7 +3173,7 @@ func normalizeExistingFileIdentifier(value string) string {
 // queued item — ~900ms each here, and 12s when the folder is cloud-synced.
 func buildExistingFileLookupIndex(scanRoot string, mode string) existingFileLookupIndex {
 	index := existingFileLookupIndex{
-		byFilename: make(map[string]string),
+		byFilename: make(map[string][]backend.ExistingFileRow),
 		byISRC:     make(map[string]string),
 	}
 
@@ -3191,9 +3191,7 @@ func buildExistingFileLookupIndex(scanRoot string, mode string) existingFileLook
 			continue
 		}
 		if base := filepath.Base(row.Path); base != "" {
-			if _, exists := index.byFilename[base]; !exists {
-				index.byFilename[base] = row.Path
-			}
+			index.byFilename[base] = append(index.byFilename[base], row)
 		}
 		if mode == "filename" {
 			continue
@@ -3333,9 +3331,13 @@ func (a *App) CheckFilesExistence(outputDir string, rootDir string, tracks []Che
 				if fileInfo, err := os.Stat(expectedPath); err == nil && fileInfo.Size() > 100*1024 {
 					res.Exists = true
 					res.FilePath = expectedPath
-				} else if path, ok := getLookupIndex().byFilename[filepath.Base(expectedPath)]; ok {
-					res.Exists = true
-					res.FilePath = path
+				} else {
+					for _, row := range getLookupIndex().byFilename[filepath.Base(expectedPath)] {
+						if row.SameRelease(t.AlbumName, t.ArtistName, t.Artists, t.AlbumArtist) {
+							res.Exists, res.FilePath = true, row.Path
+							break
+						}
+					}
 				}
 			}
 

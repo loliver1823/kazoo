@@ -115,6 +115,9 @@ type signedSession struct {
 	verifyFailures int
 	verifyErr      error
 	verifyPrompted bool
+	// refusedUntil: the server said there were too many checks. Asking again
+	// before then, even when the user wants to, only makes it longer.
+	refusedUntil time.Time
 	// lastPreverify is when the last early replacement check started.
 	lastPreverify time.Time
 }
@@ -319,6 +322,9 @@ func (s *signedSession) refreshDueLocked(record *signedSessionRecord, now time.T
 }
 
 func (s *signedSession) preverifyDueLocked(record *signedSessionRecord, now time.Time) bool {
+	if ChecksNeedAPerson.Load() {
+		return false // an early check there would only hold up the queue
+	}
 	if now.Sub(s.lastPreverify) < signedSessionPreverifyWindow || !s.usable(record, now) {
 		return false
 	}
@@ -384,6 +390,10 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	if err := checkPostponed(); err != nil {
 		return nil, &signedSessionError{name: s.cfg.name, err: err, unprompted: true}
 	}
+	if wait := time.Until(s.refusedUntil); wait > 0 {
+		return nil, &signedSessionError{name: s.cfg.name, unprompted: true, err: fmt.Errorf(
+			"%s; asking again in %d min", checkRefusedText, int(wait.Minutes())+1)}
+	}
 	// After a verification that was not completed, the callers queued
 	// behind it (and the rest of the queue) fall back to other sources for
 	// a while instead of each opening another browser tab.
@@ -403,7 +413,14 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 		if !errors.Is(err, ErrDownloadCancelled) {
 			s.verifyFailedAt, s.verifyErr = time.Now(), err
 			s.verifyFailures++
-			notifyVerificationFailed(s.cfg.name, err, s.verifyCooldownLocked())
+			cooldown := s.verifyCooldownLocked()
+			var refused *checkRefusedError
+			if errors.As(err, &refused) {
+				cooldown = max(cooldown, refused.wait)
+				s.refusedUntil = time.Now().Add(cooldown)
+				err = fmt.Errorf("%w; asking again in %d min", err, int(cooldown.Minutes()))
+			}
+			notifyVerificationFailed(s.cfg.name, s.verifyErr, cooldown)
 		}
 		return nil, &signedSessionError{name: s.cfg.name, err: err, unprompted: !s.verifyPrompted}
 	}
@@ -417,13 +434,40 @@ var ChecksNeedAPerson atomic.Bool
 
 // checkPostponed is the reason not to ask for a check yet, or nil. While the
 // source without a check only has its hourly limit reached, waiting for it
-// beats calling someone to the screen.
+// beats calling someone to the screen. And a check nobody may answer holds up
+// the queue, so the songs that need none go first.
 func checkPostponed() error {
-	left := time.Until(time.UnixMilli(arcodLimitUntil.Load()))
-	if !ChecksNeedAPerson.Load() || checkWanted.Load() || left <= 0 {
+	if !ChecksNeedAPerson.Load() || checkWanted.Load() {
 		return nil
 	}
-	return fmt.Errorf("%s, trying again in about %d minutes", hourlyLimitText, int(left.Minutes())+1)
+	if left := time.Until(time.UnixMilli(arcodLimitUntil.Load())); left > 0 {
+		return fmt.Errorf("%s, trying again in about %d minutes", hourlyLimitText, int(left.Minutes())+1)
+	}
+	if otherTracksCanGo() {
+		return errors.New("browser check not completed, other songs go first; asking again in 1 min")
+	}
+	return nil
+}
+
+// checkRefusedError: the server wants no more checks for a while.
+type checkRefusedError struct{ wait time.Duration }
+
+func (e *checkRefusedError) Error() string { return checkRefusedText }
+
+const (
+	checkRefusedText = "too many check attempts"
+	// How long to leave the server alone when it doesn't say.
+	checkRefusedWait = 30 * time.Minute
+	// A longer Retry-After than this is not waited out with the queue on hold.
+	checkRetryInline = 20 * time.Second
+)
+
+// newCheckRefused reads how long from Retry-After, if the server gave one.
+func newCheckRefused(header http.Header) *checkRefusedError {
+	if secs := retryAfterSeconds(header); secs > 0 {
+		return &checkRefusedError{wait: min(time.Duration(secs)*time.Second+time.Minute, 6*time.Hour)}
+	}
+	return &checkRefusedError{wait: checkRefusedWait}
 }
 
 const hourlyLimitText = "hourly limit cooldown"
@@ -442,6 +486,7 @@ func StartVerification() {
 		s.verifyFailedAt = time.Time{}
 		s.mu.Unlock()
 	}
+	// A refusal (refusedUntil) stands: asking sooner would only be refused.
 	checkWanted.Store(true)
 	ResumeAfterCheck()
 }
@@ -547,11 +592,11 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 	SetCurrentItemNote("Waiting for a quick check that a person is asking")
 	openVerificationBrowser(challengeURL.String(), pending, openBrowser)
 	if s.cfg.grantFromPage {
-		stopPolling := s.pollChallengePage(challengeURL.String(), pending.grants)
+		stopPolling := s.pollChallengePage(challengeURL.String(), pending)
 		defer stopPolling()
 	}
 
-	grant, err := waitForSessionGrant(grants, pending.grants, signedSessionVerifyTimeout)
+	grant, err := waitForSessionGrant(grants, pending, signedSessionVerifyTimeout)
 	if err != nil {
 		outcome = err
 		return err
@@ -603,6 +648,9 @@ func (s *signedSession) bootstrap(record *signedSessionRecord) (*signedSessionBo
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, signedSessionMaxBody))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, newCheckRefused(resp.Header)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("verification bootstrap returned HTTP %d%s", resp.StatusCode, signedSessionErrorDetail(resp, body))
 	}
@@ -666,8 +714,8 @@ func (s *signedSession) exchange(record *signedSessionRecord, grant string) (*si
 		"grant": grant, "install_id": record.InstallID,
 		"app_version": s.cfg.appVersion(), "platform": s.cfg.platform,
 	})
-	// A 429 here is retried twice, waiting Retry-After clamped to 1–300 s
-	// (exchange.rs exchange_owned).
+	// A 429 here is retried twice after a short Retry-After (exchange.rs
+	// exchange_owned); a long one would hold up the whole queue.
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ActiveDownloadContext(), http.MethodPost, s.endpoint("/session/exchange"), bytes.NewReader(payload))
 		if err != nil {
@@ -682,8 +730,11 @@ func (s *signedSession) exchange(record *signedSessionRecord, grant string) (*si
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, signedSessionMaxBody))
 		resp.Body.Close()
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < 2 {
-			wait := time.Duration(clampInt(retryAfterSeconds(resp.Header), 1, 300)) * time.Second
+		if resp.StatusCode == http.StatusTooManyRequests {
+			wait := time.Duration(max(retryAfterSeconds(resp.Header), 1)) * time.Second
+			if attempt >= 2 || wait > checkRetryInline {
+				return nil, newCheckRefused(resp.Header)
+			}
 			if err := SleepWithDownloadContext(wait); err != nil {
 				return nil, err
 			}
@@ -861,15 +912,17 @@ func serveSessionGrantCallback(listener net.Listener, state string) (<-chan stri
 }
 
 // waitForSessionGrant waits for the user to finish the challenge. Stopping
-// the downloads stops the wait.
-func waitForSessionGrant(grants, pasted <-chan string, timeout time.Duration) (string, error) {
+// the downloads stops the wait, and so does a refusal: no use waiting for it.
+func waitForSessionGrant(grants <-chan string, pending *pendingVerification, timeout time.Duration) (string, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case grant := <-grants:
 		return grant, nil
-	case grant := <-pasted:
+	case grant := <-pending.grants:
 		return grant, nil
+	case refused := <-pending.refused:
+		return "", refused
 	case <-timer.C:
 		return "", fmt.Errorf("verification timed out")
 	case <-ActiveDownloadContext().Done():
@@ -922,8 +975,4 @@ func retryAfterSeconds(header http.Header) int {
 		return max(int(time.Until(at).Seconds()), 0)
 	}
 	return 0
-}
-
-func clampInt(value, low, high int) int {
-	return min(max(value, low), high)
 }

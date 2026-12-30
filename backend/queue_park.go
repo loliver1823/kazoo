@@ -28,14 +28,16 @@ const (
 	parkWaitingMessage = "Every source for the queued tracks is on a break."
 	parkCheckMessage   = "The queued tracks need a quick check first."
 	parkLimitMessage   = "The fast source has reached its hourly limit."
+	parkRefusedMessage = "The check service wants no more tries for now."
 )
 
 type parkedItem struct {
 	untilMs int64
 	rounds  int
 	// check: a browser check lets it go on; limit: it waits for the hourly
-	// limit of the source without one.
-	check, limit bool
+	// limit of the source without one; refused: the server wants no more
+	// checks for a while.
+	check, limit, refused bool
 }
 
 var (
@@ -54,6 +56,10 @@ var (
 func isCheckMessage(msg string) bool {
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "browser check not completed") || strings.Contains(lower, "verification timed out")
+}
+
+func isRefusedMessage(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), checkRefusedText)
 }
 
 // IsBreakMessage reports whether an error text describes a source's break.
@@ -89,10 +95,14 @@ func SourceBreakWait(service, msg string) (wait time.Duration, ok bool) {
 	if IsBreakMessage(msg) {
 		return breakWait(msg), true
 	}
-	if isCheckMessage(msg) {
+	// Whatever went wrong with a check, it says nothing about the song.
+	if isCheckMessage(msg) || isRefusedMessage(msg) || strings.Contains(msg, "verification failed: ") {
 		if m := reCheckMinutes.FindStringSubmatch(msg); m != nil {
 			n, _ := strconv.Atoi(m[1])
 			return time.Duration(n) * time.Minute, true
+		}
+		if isRefusedMessage(msg) {
+			return checkRefusedWait, true
 		}
 		return signedSessionVerifyCooldown, true
 	}
@@ -100,19 +110,26 @@ func SourceBreakWait(service, msg string) (wait time.Duration, ok bool) {
 }
 
 // parkItem schedules the next try. It reports false once the track has waited
-// often enough.
-func parkItem(id string, wait time.Duration, errorMsg string) bool {
+// often enough. Waits for the hourly limit or after a refusal have an end and
+// ask nobody for anything, so they don't count.
+func parkItem(id string, wait time.Duration, reason string) bool {
 	parkedMu.Lock()
 	defer parkedMu.Unlock()
 	p := parkedItems[id]
-	if p.rounds >= parkMaxRounds {
+	p.limit = strings.Contains(reason, hourlyLimitText)
+	p.refused = isRefusedMessage(reason)
+	p.check = p.limit || p.refused || isCheckMessage(reason)
+	counts := !p.limit && !p.refused
+	if counts && p.rounds >= parkMaxRounds {
 		delete(parkedItems, id)
 		return false
 	}
-	wait = min(max(wait, parkFirstWait<<p.rounds), parkMaxWait)
-	p.rounds++
-	p.limit = strings.Contains(errorMsg, hourlyLimitText)
-	p.check = p.limit || isCheckMessage(errorMsg)
+	if counts {
+		wait = min(max(wait, parkFirstWait<<p.rounds), parkMaxWait)
+		p.rounds++
+	} else {
+		wait = max(wait, parkFirstWait)
+	}
 	p.untilMs = getCurrentTimeMillis() + wait.Milliseconds()
 	parkedItems[id] = p
 	return true
@@ -171,16 +188,34 @@ func parkRestLocked(id string) {
 	}
 }
 
-func parkedForCheck(id string) (check, limit bool) {
+func parkedReason(id string) parkedItem {
 	parkedMu.Lock()
 	defer parkedMu.Unlock()
-	return parkedItems[id].check, parkedItems[id].limit
+	return parkedItems[id]
 }
 
-// ParkDownloadItem puts an item back in the queue until a break ends. After
-// too many waits it fails with errorMsg instead.
-func ParkDownloadItem(id string, wait time.Duration, errorMsg string) {
-	parked := parkItem(id, wait, errorMsg)
+// otherTracksCanGo reports whether a queued track may still download without
+// the check that others wait for.
+func otherTracksCanGo() bool {
+	now := getCurrentTimeMillis()
+	downloadQueueLock.RLock()
+	defer downloadQueueLock.RUnlock()
+	for i := range downloadQueue {
+		if downloadQueue[i].Status != StatusQueued {
+			continue
+		}
+		if p := parkedReason(downloadQueue[i].ID); !p.check && p.untilMs <= now {
+			return true
+		}
+	}
+	return false
+}
+
+// ParkDownloadItem puts an item back in the queue until a break ends. reason
+// is the source's message about the break. After too many waits the item fails
+// with errorMsg instead.
+func ParkDownloadItem(id string, wait time.Duration, reason, errorMsg string) {
+	parked := parkItem(id, wait, reason)
 	downloadQueueLock.Lock()
 	for i := range downloadQueue {
 		if downloadQueue[i].ID != id {
@@ -220,9 +255,13 @@ func queueWaitLocked(nowMs int64) (untilMs int64, message string) {
 			if untilMs == 0 || until < untilMs {
 				untilMs = until
 			}
-			if check, limit := parkedForCheck(downloadQueue[i].ID); limit {
+			switch p := parkedReason(downloadQueue[i].ID); {
+			case p.limit:
 				message = parkLimitMessage
-			} else if check && message == "" {
+			case message == parkLimitMessage:
+			case p.refused:
+				message = parkRefusedMessage
+			case p.check && message == "":
 				message = parkCheckMessage
 			}
 		}

@@ -1728,6 +1728,35 @@ type ExistingFileRow struct {
 	Path string
 	ISRC string
 	Size int64
+
+	Artist, AlbumArtist, Album string
+}
+
+// SameRelease reports whether the file's tags name one of artists and the
+// album. File names alone say little: "10. Radio Silence.flac" is a song of
+// more than one band. A tag that is missing says nothing against it.
+func (r ExistingFileRow) SameRelease(album string, artists ...string) bool {
+	if a, b := normalizeMatch(r.Album), normalizeMatch(album); a != "" && b != "" && a != b {
+		return false
+	}
+	names := func(fields ...string) map[string]bool {
+		out := map[string]bool{}
+		// Tags join artists with either sign. A name with a comma of its own
+		// is cut the same way on both sides.
+		for _, name := range strings.FieldsFunc(strings.Join(fields, ";"), func(r rune) bool { return r == ';' || r == ',' }) {
+			if key := normalizeMatch(name); key != "" {
+				out[key] = true
+			}
+		}
+		return out
+	}
+	have, want := names(r.Artist, r.AlbumArtist), names(artists...)
+	for name := range want {
+		if have[name] {
+			return true
+		}
+	}
+	return len(have) == 0 || len(want) == 0
 }
 
 // TracksForExistenceCheck lists indexed tracks under root (all of them when
@@ -1740,7 +1769,7 @@ func TracksForExistenceCheck(root string) []ExistingFileRow {
 	if libDB == nil {
 		return out
 	}
-	rows, err := libDB.Query("SELECT path, isrc, size FROM tracks")
+	rows, err := libDB.Query(`SELECT path, isrc, size, COALESCE(artist, ''), COALESCE(album_artist, ''), COALESCE(album, '') FROM tracks`)
 	if err != nil {
 		return out
 	}
@@ -1749,7 +1778,7 @@ func TracksForExistenceCheck(root string) []ExistingFileRow {
 	rootKey := pathKey(root)
 	for rows.Next() {
 		var r ExistingFileRow
-		if rows.Scan(&r.Path, &r.ISRC, &r.Size) != nil {
+		if rows.Scan(&r.Path, &r.ISRC, &r.Size, &r.Artist, &r.AlbumArtist, &r.Album) != nil {
 			continue
 		}
 		if scoped && (strings.TrimSpace(r.Path) == "" || !keyWithin(rootKey, pathKey(r.Path))) {

@@ -115,12 +115,12 @@ func TestTrackStopsWaitingEventually(t *testing.T) {
 	downloadHarness(t, map[string]any{})
 	backend.AddToQueueEx(backend.DownloadItem{ID: "x", TrackName: "Song", ArtistName: "Artist"})
 	for i := 0; i < 8; i++ {
-		backend.ParkDownloadItem("x", time.Minute, tidalBreak)
+		backend.ParkDownloadItem("x", time.Minute, tidalBreak, tidalBreak)
 		if got := queueRow(t, "x"); got.Status != backend.StatusQueued {
 			t.Fatalf("wait %d: row is %s, want queued", i+1, got.Status)
 		}
 	}
-	backend.ParkDownloadItem("x", time.Minute, tidalBreak)
+	backend.ParkDownloadItem("x", time.Minute, tidalBreak, tidalBreak)
 	if got := queueRow(t, "x"); got.Status != backend.StatusFailed || got.ErrorMessage != tidalBreak {
 		t.Fatalf("row is %s (%q), want failed with the reason", got.Status, got.ErrorMessage)
 	}
@@ -165,5 +165,36 @@ func TestTheHourlyLimitHoldsTheWholeQueue(t *testing.T) {
 		t.Fatal("the queue did not go on")
 	} else {
 		end()
+	}
+}
+
+// "Too many attempts" is about the check, not the song: nothing fails, however
+// long it lasts, and nobody is offered a check that would only be refused.
+func TestARefusedCheckNeverFailsTheQueue(t *testing.T) {
+	refused := "zarz verification failed: too many check attempts; asking again in 30 min"
+	answers := map[string]string{"qobuz": refused}
+	a, _ := breakHarness(t, answers)
+	for _, id := range []string{"one", "two"} {
+		backend.AddToQueueEx(backend.DownloadItem{ID: id, TrackName: id, ArtistName: "Artist", Service: "qobuz", ISRC: "qobuz_" + id})
+	}
+	runClaimed(t, a)
+	runClaimed(t, a)
+	if info := backend.GetDownloadQueue(); !info.Cooldown || info.NeedsCheck || info.QueuedCount != 2 || info.CooldownSecs < 29*60 {
+		t.Fatalf("the queue does not wait: %+v", info)
+	}
+	for range 20 {
+		backend.ParkDownloadItem("one", time.Minute, refused, refused)
+	}
+	if got := queueRow(t, "one"); got.Status != backend.StatusQueued {
+		t.Fatalf("after many waits the row is %s, want queued", got.Status)
+	}
+	answers["qobuz"] = ""
+	backend.ResumeAfterCheck()
+	runClaimed(t, a)
+	runClaimed(t, a)
+	for _, id := range []string{"one", "two"} {
+		if got := queueRow(t, id); got.Status != backend.StatusCompleted {
+			t.Fatalf("%s is %s (%s), want completed", id, got.Status, got.ErrorMessage)
+		}
 	}
 }

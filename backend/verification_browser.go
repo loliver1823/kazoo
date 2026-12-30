@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"sync"
@@ -69,6 +70,16 @@ var (
 type headlessVerificationPage interface {
 	Close() error
 }
+
+// checkStatusPage is a page that can say what the check shows under it.
+type checkStatusPage interface {
+	CheckStatus() string
+}
+
+// The page alone knows when the server refused a finished check.
+var checkStatusPollInterval = 3 * time.Second
+
+var checkRefusedPattern = regexp.MustCompile(`(?i)too many`)
 
 // verificationBrowserPath prefers an installed Chrome or Edge. Rod's pinned
 // Chromium is a fallback for machines with neither, not a required install.
@@ -144,6 +155,14 @@ type managedVerificationPage struct {
 	page    *rod.Page
 	process *exec.Cmd
 	cancel  context.CancelFunc
+}
+
+func (p *managedVerificationPage) CheckStatus() string {
+	result, err := p.page.Timeout(2 * time.Second).Eval(`() => (document.getElementById("status") || {}).textContent || ""`)
+	if err != nil {
+		return ""
+	}
+	return result.Value.Str()
 }
 
 func (p *managedVerificationPage) Close() error {
@@ -347,9 +366,21 @@ func openVerificationBrowser(target string, pending *pendingVerification, visibl
 		}
 		// Keep the page alive while the challenge finishes. Done wins if the
 		// visible fallback and hidden page complete at the same time.
-		select {
-		case <-pending.done:
-		case <-ctx.Done():
+		status, readable := page.(checkStatusPage)
+		ticker := time.NewTicker(checkStatusPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pending.done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if readable && checkRefusedPattern.MatchString(status.CheckStatus()) {
+					pending.refuse(&checkRefusedError{wait: checkRefusedWait})
+					readable = false
+				}
+			}
 		}
 	}()
 }

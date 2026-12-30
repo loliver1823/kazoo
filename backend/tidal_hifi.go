@@ -13,18 +13,13 @@ import (
 	"time"
 )
 
-// hifiDefaultBaseURLs are public community Tidal gateways. They are tried in
-// order; no login, browser challenge or local API credentials are required.
+// hifiBaseURLs are public community Tidal gateways, tried in order; no login,
+// browser challenge or local API credentials are required.
 //
-// The qqdl.site and kinoplus.online instances were dropped on 2026-12-30:
-// both domains now sit on parking nameservers, so whoever buys them next
-// would decide which file Kazoo downloads.
-var hifiDefaultBaseURLs = []string{
-	"https://tidal-api.binimum.org",
-	"https://triton.squid.wtf",
-}
-
-var hifiBaseURLs = append([]string(nil), hifiDefaultBaseURLs...)
+// None is left: on 2026-12-31 no public instance played anything, and the
+// addresses Kazoo knew no longer exist. A dead address must not stay here:
+// whoever registers it next would decide which file Kazoo downloads.
+var hifiBaseURLs []string
 
 const (
 	hifiLookupTimeout  = 10 * time.Second

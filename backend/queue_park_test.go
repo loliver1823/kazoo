@@ -19,6 +19,8 @@ func TestSourceBreakWait(t *testing.T) {
 		{"track not found on Qobuz", 0, false},
 		{"zarz verification failed: browser check not completed; asking again in 9 min", 9 * time.Minute, true},
 		{"zarz verification failed: verification timed out", signedSessionVerifyCooldown, true},
+		{"zarz verification failed: too many check attempts; asking again in 42 min", 42 * time.Minute, true},
+		{"community verification failed: verification bootstrap returned HTTP 500", signedSessionVerifyCooldown, true},
 		{"zarz verification failed: hourly limit cooldown, trying again in about 7 minutes", 7*time.Minute + 15*time.Second, true},
 	}
 	for _, c := range cases {

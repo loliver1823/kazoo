@@ -738,7 +738,7 @@ func FailDownloadItem(id, errorMsg string) {
 	// queue so it resumes when the break ends, instead of painting it red.
 	if IsBreakMessage(lower) {
 		downloadQueueLock.Unlock()
-		ParkDownloadItem(id, breakWait(lower), errorMsg)
+		ParkDownloadItem(id, breakWait(lower), errorMsg, errorMsg)
 		return
 	}
 

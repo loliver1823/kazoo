@@ -750,10 +750,11 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	// sources are still tried; the track only waits if none delivers.
 	onBreak := false
 	var breakWait time.Duration // until the first of those sources is back
+	var breakReason string      // what that source said
 	noteBreak := func(svc, msg string) {
 		wait, ok := backend.SourceBreakWait(svc, msg)
 		if ok && (!onBreak || wait < breakWait) {
-			onBreak, breakWait = true, wait
+			onBreak, breakWait, breakReason = true, wait, msg
 		}
 	}
 
@@ -779,7 +780,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		}
 		if onBreak {
 			// Another try is worth it once the source is back.
-			backend.ParkDownloadItem(item.ID, breakWait, msg)
+			backend.ParkDownloadItem(item.ID, breakWait, breakReason, msg)
 			return
 		}
 		backend.FailDownloadItem(item.ID, msg)

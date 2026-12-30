@@ -36,6 +36,8 @@ func TestReleaseSectionUsesTypeThenSize(t *testing.T) {
 		{"Life Is A Nightmare", "ep", 6, 0, sectionEPs},
 		{"Short Songs", "ALBUM", 6, 0, sectionAlbums},
 		{"Early Work", "COMPILATION", 20, 0, sectionCompilations},
+		{"The Last of Us: Season 1 (Soundtrack from the HBO Original Series)", "COMPILATION", 66, 0, sectionAlbums},
+		{"Interstellar (Original Motion Picture Score)", "compilation", 16, 0, sectionAlbums},
 		{"Blush EP", "", 0, 0, sectionEPs},
 		{"E.P.", "", 3, 540, sectionEPs},
 		{"Oblivion", "", 1, 200, sectionSingles},

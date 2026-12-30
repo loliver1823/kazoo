@@ -301,6 +301,8 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
             <span>
               {queueInfo.cooldown_message.includes("hourly limit")
                 ? `The fast source has reached its hourly limit. Kazoo goes on by itself in ${formatWait(queueInfo.cooldown_secs || 0)}.`
+                : queueInfo.cooldown_message.includes("no more tries")
+                ? `The check service says there were too many tries. Kazoo goes on by itself in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : queueInfo.needs_check
                 ? `These tracks need a quick check in the browser. Kazoo asks again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : `No source can deliver these tracks right now. Kazoo tries again in ${formatWait(queueInfo.cooldown_secs || 0)}.`}
