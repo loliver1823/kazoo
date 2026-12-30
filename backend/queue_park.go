@@ -27,6 +27,7 @@ const (
 
 	parkWaitingMessage = "Every source for the queued tracks is on a break."
 	parkCheckMessage   = "The queued tracks need a quick check first."
+	parkPersonMessage  = "The queued tracks wait for someone to do a quick check."
 	parkLimitMessage   = "The fast source has reached its hourly limit."
 	parkRefusedMessage = "The check service wants no more tries for now."
 )
@@ -36,8 +37,8 @@ type parkedItem struct {
 	rounds  int
 	// check: a browser check lets it go on; limit: it waits for the hourly
 	// limit of the source without one; refused: the server wants no more
-	// checks for a while.
-	check, limit, refused bool
+	// checks for a while; person: the check is only opened when someone asks.
+	check, limit, refused, person bool
 }
 
 var (
@@ -111,7 +112,8 @@ func SourceBreakWait(service, msg string) (wait time.Duration, ok bool) {
 
 // parkItem schedules the next try. It reports false once the track has waited
 // often enough. Waits for the hourly limit or after a refusal have an end and
-// ask nobody for anything, so they don't count.
+// ask nobody for anything, so they don't count. Neither does waiting for a
+// person: they may be asleep or on holiday.
 func parkItem(id string, wait time.Duration, reason string) bool {
 	parkedMu.Lock()
 	defer parkedMu.Unlock()
@@ -119,7 +121,8 @@ func parkItem(id string, wait time.Duration, reason string) bool {
 	p.limit = strings.Contains(reason, hourlyLimitText)
 	p.refused = isRefusedMessage(reason)
 	p.check = p.limit || p.refused || isCheckMessage(reason)
-	counts := !p.limit && !p.refused
+	p.person = strings.Contains(reason, waitForPersonText)
+	counts := !p.limit && !p.refused && !p.person
 	if counts && p.rounds >= parkMaxRounds {
 		delete(parkedItems, id)
 		return false
@@ -194,23 +197,6 @@ func parkedReason(id string) parkedItem {
 	return parkedItems[id]
 }
 
-// otherTracksCanGo reports whether a queued track may still download without
-// the check that others wait for.
-func otherTracksCanGo() bool {
-	now := getCurrentTimeMillis()
-	downloadQueueLock.RLock()
-	defer downloadQueueLock.RUnlock()
-	for i := range downloadQueue {
-		if downloadQueue[i].Status != StatusQueued {
-			continue
-		}
-		if p := parkedReason(downloadQueue[i].ID); !p.check && p.untilMs <= now {
-			return true
-		}
-	}
-	return false
-}
-
 // ParkDownloadItem puts an item back in the queue until a break ends. reason
 // is the source's message about the break. After too many waits the item fails
 // with errorMsg instead.
@@ -259,6 +245,9 @@ func queueWaitLocked(nowMs int64) (untilMs int64, message string) {
 			case message == parkLimitMessage:
 			case p.refused:
 				message = parkRefusedMessage
+			case message == parkRefusedMessage:
+			case p.person:
+				message = parkPersonMessage
 			case p.check && message == "":
 				message = parkCheckMessage
 			}

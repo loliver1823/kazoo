@@ -83,29 +83,45 @@ func TestARefusalEndsTheWaitForTheCheck(t *testing.T) {
 	}
 }
 
-// Nobody may be in front of a home server, so a check waits until every song
-// that needs none is done.
-func TestAHomeServerAsksForTheCheckLast(t *testing.T) {
+// Nobody may be in front of a home server, and a check lapses in minutes: it is
+// only opened when someone asks for it, however long that takes.
+func TestAHomeServerOpensACheckOnlyWhenSomeoneAsks(t *testing.T) {
 	resetVerificationState(t)
-	resetQueue(t, DownloadItem{ID: "blocked", Status: StatusDownloading}, DownloadItem{ID: "easy", Status: StatusQueued})
+	resetQueue(t, DownloadItem{ID: "x", SpotifyID: "sp", Status: StatusQueued})
 	f := newFakeZarz(t)
 	browser, _ := useFakeZarz(t, f)
 	ChecksNeedAPerson.Store(true)
 	t.Cleanup(func() { ChecksNeedAPerson.Store(false); checkWanted.Store(false) })
 
-	_, err := zarzSession.ensure()
-	if err == nil || browser.count() != 0 {
-		t.Fatalf("err %v, %d checks opened while another song could go", err, browser.count())
+	for range parkMaxRounds + 2 {
+		_, err := zarzSession.ensure()
+		if err == nil || browser.count() != 0 || len(f.bootstrapQueries) != 0 {
+			t.Fatalf("err %v, %d checks opened with nobody there", err, browser.count())
+		}
+		msg := "zarz verification failed: " + err.Error()
+		wait, ok := SourceBreakWait("tidal", msg)
+		if !ok {
+			t.Fatalf("%q does not wait", msg)
+		}
+		ParkDownloadItem("x", wait, msg, "failed")
 	}
-	ParkDownloadItem("blocked", time.Minute, "zarz verification failed: "+err.Error(), "failed")
-	downloadQueueLock.Lock()
-	downloadQueue[1].Status = StatusCompleted
-	downloadQueueLock.Unlock()
-	if otherTracksCanGo() {
-		t.Fatal("a song waiting for the check holds the check back")
+	if q := GetDownloadQueue(); q.Queue[0].Status != StatusQueued || !q.NeedsCheck || q.CooldownMessage != parkPersonMessage {
+		t.Fatalf("%s, needs check %v, %q", q.Queue[0].Status, q.NeedsCheck, q.CooldownMessage)
+	}
+
+	// A request nobody needed any more has lapsed.
+	StartVerification()
+	checkWanted.atMs.Store(getCurrentTimeMillis() - checkRequestLasts.Milliseconds())
+	if _, err := zarzSession.ensure(); err == nil || browser.count() != 0 {
+		t.Fatalf("an old request opened a check: %v", err)
+	}
+
+	StartVerification()
+	if parkedUntil("x", getCurrentTimeMillis()) != 0 {
+		t.Fatal("the song still waits")
 	}
 	if _, err := zarzSession.ensure(); err != nil || browser.count() != 1 {
-		t.Fatalf("with nothing else left: %v, %d checks", err, browser.count())
+		t.Fatalf("after asking: %v, %d checks", err, browser.count())
 	}
 }
 

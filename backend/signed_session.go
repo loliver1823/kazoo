@@ -458,8 +458,9 @@ var ChecksNeedAPerson atomic.Bool
 
 // checkPostponed is the reason not to ask for a check yet, or nil. While the
 // source without a check only has its hourly limit reached, waiting for it
-// beats calling someone to the screen. And a check nobody may answer holds up
-// the queue, so the songs that need none go first.
+// beats calling someone to the screen. A check is only good for a few minutes
+// and each one counts as a try, so a home server opens none until somebody
+// says they are there (StartVerification).
 func checkPostponed() error {
 	if !ChecksNeedAPerson.Load() || checkWanted.Load() {
 		return nil
@@ -467,11 +468,10 @@ func checkPostponed() error {
 	if left := time.Until(time.UnixMilli(arcodLimitUntil.Load())); left > 0 {
 		return fmt.Errorf("%s, trying again in about %d minutes", hourlyLimitText, int(left.Minutes())+1)
 	}
-	if otherTracksCanGo() {
-		return errors.New("browser check not completed, other songs go first; asking again in 1 min")
-	}
-	return nil
+	return errors.New("browser check not completed, " + waitForPersonText + "; asking again in 60 min")
 }
+
+const waitForPersonText = "waiting for someone to start it"
 
 // checkRefusedError: the server wants no more checks for a while.
 type checkRefusedError struct{ wait time.Duration }
@@ -497,8 +497,30 @@ func newCheckRefused(header http.Header) *checkRefusedError {
 const hourlyLimitText = "hourly limit cooldown"
 
 // checkWanted is set when the user asked for the check: it is shown at once
-// instead of after the hidden browser had its try.
-var checkWanted atomic.Bool
+// instead of after the hidden browser had its try. It lapses, so that a check
+// no song needed just then does not open later with nobody there.
+var checkWanted checkRequest
+
+const checkRequestLasts = 3 * time.Minute
+
+type checkRequest struct{ atMs atomic.Int64 }
+
+func (r *checkRequest) Load() bool {
+	at := r.atMs.Load()
+	return at != 0 && getCurrentTimeMillis()-at < checkRequestLasts.Milliseconds()
+}
+
+func (r *checkRequest) Store(wanted bool) { r.Swap(wanted) }
+
+func (r *checkRequest) Swap(wanted bool) (was bool) {
+	was = r.Load()
+	if wanted {
+		r.atMs.Store(getCurrentTimeMillis())
+	} else {
+		r.atMs.Store(0)
+	}
+	return was
+}
 
 // StartVerification opens the browser check again, now, for the tracks that
 // wait for it.
