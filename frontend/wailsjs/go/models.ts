@@ -583,6 +583,34 @@ export namespace backend {
 	        this.people = source["people"];
 	    }
 	}
+	export class ServiceLimits {
+	    hour_used: number;
+	    hour_limit: number;
+	    day_used: number;
+	    day_limit: number;
+	    frees_at: number;
+	    blocked_to: number;
+	    pass_until: number;
+	    refused_until: number;
+	    pass_refused: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new ServiceLimits(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hour_used = source["hour_used"];
+	        this.hour_limit = source["hour_limit"];
+	        this.day_used = source["day_used"];
+	        this.day_limit = source["day_limit"];
+	        this.frees_at = source["frees_at"];
+	        this.blocked_to = source["blocked_to"];
+	        this.pass_until = source["pass_until"];
+	        this.refused_until = source["refused_until"];
+	        this.pass_refused = source["pass_refused"];
+	    }
+	}
 	export class DownloadQueueInfo {
 	    is_downloading: boolean;
 	    queue: DownloadItem[];
@@ -597,6 +625,7 @@ export namespace backend {
 	    cooldown_secs: number;
 	    cooldown_message: string;
 	    needs_check: boolean;
+	    limits: ServiceLimits;
 	    paused: boolean;
 	    persist_error?: string;
 	
@@ -619,6 +648,7 @@ export namespace backend {
 	        this.cooldown_secs = source["cooldown_secs"];
 	        this.cooldown_message = source["cooldown_message"];
 	        this.needs_check = source["needs_check"];
+	        this.limits = this.convertValues(source["limits"], ServiceLimits);
 	        this.paused = source["paused"];
 	        this.persist_error = source["persist_error"];
 	    }

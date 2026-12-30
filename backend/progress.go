@@ -148,6 +148,8 @@ type DownloadQueueInfo struct {
 	CooldownMessage string `json:"cooldown_message"`
 	// NeedsCheck: the queue waits for a browser check, not for a break.
 	NeedsCheck bool `json:"needs_check"`
+	// Limits: what the services still allow (service_limits.go).
+	Limits ServiceLimits `json:"limits"`
 	// Paused: downloads hold between tracks until resumed.
 	Paused bool `json:"paused"`
 	// PersistError: why queue.json may not match this view ("" when it
@@ -863,6 +865,7 @@ func GetDownloadQueue() DownloadQueueInfo {
 		CooldownSecs:     cdSecs,
 		CooldownMessage:  cdMessage,
 		NeedsCheck:       cdMessage == parkCheckMessage || cdMessage == parkPersonMessage,
+		Limits:           GetServiceLimits(time.Now()),
 		Paused:           IsQueuePaused(),
 		PersistError:     QueuePersistError(),
 	}

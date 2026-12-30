@@ -389,6 +389,7 @@ func (a *App) startup(ctx context.Context) {
 	// The download queue survives restarts; mid-download items come back as
 	// queued. The backend runner then picks them up automatically — downloads
 	// no longer depend on the frontend staying open on any particular page.
+	backend.LoadServiceLimits()
 	if err := backend.LoadDownloadQueue(); err != nil {
 		backend.Dbgf("Failed to restore download queue: %v\n", err)
 	}

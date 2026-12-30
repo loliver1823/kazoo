@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -168,6 +167,7 @@ func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string
 	req = req.WithContext(ActiveDownloadContext())
 	req.Header.Set("Accept", "application/json")
 
+	noteArcodUse(time.Now())
 	resp, err := q.client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("arcod stream lookup failed: %w", err)
@@ -179,11 +179,7 @@ func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string
 		return "", fmt.Errorf("failed to read arcod stream response: %w", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		pause := arcodLimitPause
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
-			pause = min(time.Duration(s)*time.Second, time.Hour)
-		}
-		arcodLimitUntil.Store(time.Now().Add(pause).UnixMilli())
+		noteArcodLimit(resp.Header, body, time.Now())
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return "", fmt.Errorf("arcod stream lookup: %w: %s", errQobuzEditionBlocked, previewQobuzResponseBody(body, 200))

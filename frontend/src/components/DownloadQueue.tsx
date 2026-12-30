@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { requestCheck } from "@/lib/verification";
+import { ServiceLimitsLine } from "@/components/ServiceLimitsLine";
 import { GetDownloadQueue, ClearCompletedDownloads, ClearAllDownloads, ExportFailedDownloads, SetQueuePaused, StartVerification, RemoveDownloadItems, RequeueDownloadItems, ForceStopDownloads } from "../../wailsjs/go/main/App";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { backend } from "../../wailsjs/go/models";
@@ -316,6 +317,8 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
             )}
           </div>
         )}
+
+        {queueInfo.limits && <ServiceLimitsLine limits={queueInfo.limits} nowSecs={nowSecs}/>}
 
         <div className="flex items-center gap-4 text-sm pt-3 mt-3 border-t">
           <div className="flex items-center gap-1.5">

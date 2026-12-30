@@ -271,6 +271,7 @@ func (s *signedSession) loadLocked() (*signedSessionRecord, error) {
 			return nil, err
 		}
 	}
+	s.notePass(record)
 	return record, nil
 }
 
@@ -291,6 +292,7 @@ func (s *signedSession) saveLocked(record *signedSessionRecord) error {
 		_ = os.Remove(tempPath)
 		return err
 	}
+	s.notePass(record)
 	return os.Chmod(path, 0600)
 }
 
@@ -440,7 +442,8 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 			var refused *checkRefusedError
 			if errors.As(err, &refused) {
 				cooldown = max(cooldown, refused.wait)
-				s.refusedUntil = time.Now().Add(cooldown)
+				s.refusedUntil, s.passRefused = time.Now().Add(cooldown), false
+				s.noteRefusal()
 				err = fmt.Errorf("%w; asking again in %d min", err, int(cooldown.Minutes()))
 			}
 			notifyVerificationFailed(s.cfg.name, s.verifyErr, cooldown)
@@ -557,6 +560,7 @@ func (s *signedSession) invalidate(used *signedSessionRecord) {
 			s.passRefusals = 0
 		} else if s.passRefusals++; s.passRefusals >= 2 {
 			s.refusedUntil, s.passRefused, s.passRefusals = time.Now().Add(passRefusedPause), true, 0
+			s.noteRefusal()
 		}
 	}
 	s.mu.Unlock()
