@@ -31,6 +31,14 @@ Linux.
 - Search artists, albums, tracks and playlists, or paste a Spotify URL.
 - Downloads come from the source shown on the quality badge. If you want a
   specific source, pin it with the dropdown.
+- If that source can't deliver a track, Kazoo tries the others and the queue row
+  says where the file came from and why. A pinned source never falls back.
+- No accounts needed. Downloads go through independent community gateways, so
+  availability changes from day to day. Some of them ask for a browser check
+  now and then. Kazoo runs it in a hidden browser (Edge, Chrome or Chromium) with
+  a temporary profile of its own. If that doesn't finish, it opens the check for
+  you to complete, and there's a paste box as a last resort.
+- You can point Tidal or Qobuz at your own gateway in Settings.
 - Artists whose music isn't on Spotify (or is only partially there) can be
   browsed and downloaded through the Qobuz catalog view.
 - The queue survives restarts, skips files you already have, and when a source

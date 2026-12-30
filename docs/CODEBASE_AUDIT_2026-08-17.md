@@ -2,7 +2,8 @@
 
 Date: 2026-08-17  
 Role: independent director and reviewer  
-Status: remediation required before release
+Status: remediated for v1.3.0 (see "Resolution in v1.3.0"); the findings below
+are kept as written on the audit date
 
 ## Executive summary
 
@@ -22,6 +23,18 @@ debug signing with a non-incrementing version code, and reachable dependency
 vulnerabilities. Important data-integrity problems also exist in SQLite cleanup,
 queue persistence, active-download removal, playlist folder propagation, and
 settings persistence.
+
+## Resolution in v1.3.0
+
+| Findings | Outcome |
+|---|---|
+| AUD-001, 002 | Fixed: authenticated explicit-allowlist bridge; Ed25519-signed `SHA256SUMS` for updates, pinned hashes for FFmpeg. |
+| AUD-003, 022, 023 | Out of scope: Android was discontinued and removed. |
+| AUD-004, 019 | Fixed. Accepted exceptions and residual memory bounds are in `KNOWN_EXCEPTIONS.md`. |
+| AUD-005, 007 to 018, 020, 021, 024 to 030, 034 | Fixed. |
+| AUD-006 | Resolved by owner decision: automatic fallback stays, and the queue row shows the delivering source and the reason. |
+| AUD-031, 033 | Fixed: vet, tests (with `-race`), lint, type-check and vulnerability scans gate every pull request to `main` and every release. |
+| AUD-032 | Mostly fixed: actions, Go, Node, pnpm, the Wails CLI and govulncheck are pinned. UPX, appimagetool and the apt packages are not. |
 
 ## Scope and method
 

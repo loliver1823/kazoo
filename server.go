@@ -543,7 +543,7 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 	// legitimately calls is here with its exact argument types.
 	//
 	// EXCLUDED (security):
-	//   ApplyUpdate, CheckForUpdate — self-update disabled until signed manifests exist
+	//   ApplyUpdate, CheckForUpdate — replacing the running binary stays with the desktop app
 	//   Quit, StartServe — process control
 	//   ReadTextFile, ReadFileAsBase64, ReadImageAsBase64 — arbitrary file read
 	//   OpenFolder, OpenConfigFolder — process launch
@@ -1805,19 +1805,19 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			return nil, fmt.Errorf("self-update is disabled in serve mode until signed manifests are implemented (AUD-002)")
+			return nil, fmt.Errorf("updates are disabled in browser mode; install them from the desktop app")
 		}),
 		"ApplyUpdate": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			return nil, fmt.Errorf("self-update is disabled in serve mode until signed manifests are implemented (AUD-002)")
+			return nil, fmt.Errorf("updates are disabled in browser mode; install them from the desktop app")
 		}),
 		"DownloadFFmpeg": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			return nil, fmt.Errorf("FFmpeg installation is disabled in serve mode until artifact verification is implemented (AUD-002)")
+			return nil, fmt.Errorf("FFmpeg installation is disabled in browser mode; install it from the desktop app")
 		}),
 		"OrganizeLibraryFolders": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
