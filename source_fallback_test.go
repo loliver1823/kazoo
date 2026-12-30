@@ -33,6 +33,17 @@ func TestDeliveryNote(t *testing.T) {
 	}
 }
 
+// The normal app path asks the independent Tidal gateways first; a custom
+// Tidal instance is used on its own.
+func TestTidalDownloaderPrefersIndependentGateways(t *testing.T) {
+	if !newTidalDownloader("").HifiFirst() || !newTidalDownloader("  ").HifiFirst() {
+		t.Error("the default Tidal path skips the independent gateways")
+	}
+	if newTidalDownloader("https://tidal.example.test").HifiFirst() {
+		t.Error("a custom Tidal instance must not be bypassed")
+	}
+}
+
 // Queue notes lead with the actual reason, and a long one is cut on a
 // character boundary.
 func TestFirstLineKeepsTheReason(t *testing.T) {

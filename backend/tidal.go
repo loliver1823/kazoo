@@ -19,6 +19,7 @@ type TidalDownloader struct {
 	timeout    time.Duration
 	maxRetries int
 	apiURL     string
+	hifiFirst  bool
 	SourceURL  string
 }
 
@@ -239,6 +240,17 @@ func (t *TidalDownloader) GetTrackIDFromURL(tidalURL string) (int64, error) {
 func (t *TidalDownloader) GetDownloadURL(trackID int64, quality string) (string, error) {
 	Dbgln("Fetching URL...")
 	if strings.TrimSpace(t.apiURL) == "" {
+		if t.hifiFirst {
+			url, err := getHifiDownloadURL(hifiClient, trackID, quality)
+			if err == nil {
+				Dbgln("Success (independent Tidal gateway)")
+				return url, nil
+			}
+			if IsDownloadCancelledError(err) {
+				return "", err
+			}
+			Dbgf("Independent Tidal gateways failed: %v; trying existing community sources\n", err)
+		}
 		Dbgln("No custom Tidal instance configured, using community tdl-a endpoint")
 		return tidalCommunityWithFallback(
 			func() (string, error) { return t.getTidalCommunityDownloadURL(trackID, quality) },

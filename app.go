@@ -366,10 +366,14 @@ func (a *App) startup(ctx context.Context) {
 	// additionally gets an event so the frontend can open it.
 	backend.SetCommunityVerificationHandlers(
 		func(target string) {
-			if !a.serveMode && a.ctx != nil {
-				runtime.BrowserOpenURL(a.ctx, target)
-			} else {
-				openSystemBrowser(target)
+			// On Windows the backend owns an isolated Edge fallback, so this
+			// callback notifies the UI without opening a second browser.
+			if goruntime.GOOS != "windows" {
+				if !a.serveMode && a.ctx != nil {
+					runtime.BrowserOpenURL(a.ctx, target)
+				} else {
+					openSystemBrowser(target)
+				}
 			}
 			a.emit("community:verify", target)
 		},
@@ -416,6 +420,7 @@ func (a *App) startup(ctx context.Context) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	backend.CloseVerificationBrowsers()
 	// Persist the final queue state; background saves are asynchronous.
 	if err := backend.FlushDownloadQueue(); err != nil {
 		backend.Dbgf("Failed to save download queue on exit: %v\n", err)
@@ -1713,6 +1718,14 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 // it already present).
 type sourceDownloadFunc func(ctx context.Context, req *DownloadRequest, metadataSeparator, spotifyURL string, isrcChan <-chan string) (filename, sourceURL, sourceLabel string, err error)
 
+// newTidalDownloader asks the independent Tidal gateways before the shared
+// community sources, unless the user configured their own Tidal instance.
+func newTidalDownloader(customAPIURL string) *backend.TidalDownloader {
+	downloader := backend.NewTidalDownloader(customAPIURL)
+	downloader.SetHifiFirst(strings.TrimSpace(customAPIURL) == "")
+	return downloader
+}
+
 // downloadFromSource is the production sourceDownloadFunc. Its network
 // transfers and FFmpeg runs are bound to the executing item's context
 // (see backend/download_cancel.go); ctx covers the waits made here.
@@ -1740,7 +1753,7 @@ func (a *App) downloadFromSource(ctx context.Context, req *DownloadRequest, meta
 		sourceURL = downloader.SourceURL
 
 	case "tidal":
-		downloader := backend.NewTidalDownloader(req.TidalAPIURL)
+		downloader := newTidalDownloader(req.TidalAPIURL)
 		if req.ServiceURL != "" {
 			filename, err = downloader.DownloadByURL(req.ServiceURL, req.OutputDir, req.AudioFormat, req.FilenameFormat, req.TrackNumber, req.Position, req.TrackName, req.ArtistName, req.AlbumName, req.AlbumArtist, req.ReleaseDate, req.UseAlbumTrackNumber, req.CoverURL, req.EmbedMaxQualityCover, req.SpotifyTrackNumber, req.SpotifyDiscNumber, req.SpotifyTotalTracks, req.SpotifyTotalDiscs, req.Copyright, req.Publisher, req.Composer, metadataSeparator, req.ISRC, spotifyURL, req.AllowFallback, req.UseFirstArtistOnly, req.UseSingleGenre, req.EmbedGenre)
 		} else {

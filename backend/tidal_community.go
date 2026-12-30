@@ -131,15 +131,16 @@ func (t *TidalDownloader) getTidalZarzDownloadURL(trackID int64, quality string)
 }
 
 // tidalCommunityWithFallback asks the spotbye Tidal host first and the zarz
-// Tidal route only when that fails. A spotbye failure to verify at all only
-// falls through when zarz already holds a session, so one unanswered
-// verification prompt is not followed by a second one.
+// Tidal route only when that fails. An unfinished spotbye check only falls
+// through when zarz already holds a session, so one unanswered verification
+// prompt is not followed by a second one. A spotbye server that could not
+// start a check at all falls through like any other outage.
 func tidalCommunityWithFallback(primary, fallback func() (string, error), fallbackReady func() bool) (string, error) {
 	url, err := primary()
 	if err == nil || IsDownloadCancelledError(err) {
 		return url, err
 	}
-	if IsSignedSessionError(err) && !fallbackReady() {
+	if leftPromptUnanswered(err) && !fallbackReady() {
 		return "", err
 	}
 	Dbgf("Tidal community host failed (%v); trying the zarz Tidal route\n", err)
