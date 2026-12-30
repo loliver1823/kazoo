@@ -214,6 +214,10 @@ export function GetArtistBanner(arg1) {
   return window['go']['main']['App']['GetArtistBanner'](arg1);
 }
 
+export function GetArtistCatalog(arg1, arg2) {
+  return window['go']['main']['App']['GetArtistCatalog'](arg1, arg2);
+}
+
 export function GetArtistImage(arg1) {
   return window['go']['main']['App']['GetArtistImage'](arg1);
 }
@@ -224,10 +228,6 @@ export function GetArtistLocks(arg1) {
 
 export function GetArtistMeta(arg1) {
   return window['go']['main']['App']['GetArtistMeta'](arg1);
-}
-
-export function GetArtistNewReleases(arg1) {
-  return window['go']['main']['App']['GetArtistNewReleases'](arg1);
 }
 
 export function GetArtistReleases(arg1, arg2, arg3) {
@@ -464,6 +464,10 @@ export function LogStatusConsole(arg1, arg2) {
 
 export function MarkDownloadItemFailed(arg1, arg2) {
   return window['go']['main']['App']['MarkDownloadItemFailed'](arg1, arg2);
+}
+
+export function MatchOnline(arg1) {
+  return window['go']['main']['App']['MatchOnline'](arg1);
 }
 
 export function MatchSpotifyPlaylist(arg1) {
