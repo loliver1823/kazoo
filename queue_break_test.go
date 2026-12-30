@@ -35,7 +35,6 @@ func breakHarness(t *testing.T, answers map[string]string) (*App, *[]string) {
 	lookUpSourceURLs = func(context.Context, string) *backend.SongLinkURLs { return nil }
 	t.Cleanup(func() {
 		probeTrackQuality, lookUpSourceURLs = probe, urls
-		backend.CloseHistoryDB()
 	})
 	var asked []string
 	a.sourceDownloader = func(_ context.Context, req *DownloadRequest, _, _ string, _ <-chan string) (string, string, string, error) {

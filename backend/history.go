@@ -62,6 +62,7 @@ func InitHistoryDB(appName string) error {
 func CloseHistoryDB() {
 	if historyDB != nil {
 		historyDB.Close()
+		historyDB = nil
 	}
 }
 

@@ -36,8 +36,8 @@ type App struct {
 	stageHook        func(itemID, stage string)
 
 	// libraryWork tracks the library jobs started in the background (scans,
-	// watcher refreshes, imports of fresh downloads), so a test can let them
-	// finish before it closes the library database under them.
+	// watcher refreshes, imports and history entries of fresh downloads), so a
+	// test can let them finish before it closes the databases under them.
 	libraryWork sync.WaitGroup
 }
 
@@ -1595,9 +1595,8 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 			backend.CompleteDownloadItem(itemID, filename, 0)
 		}
 
-		historySource := req.Service
-
-		go func(fPath, track, artist, album, sID, cover, format, source string) {
+		fPath, track, artist, album, sID, cover, format, source := filename, req.TrackName, req.ArtistName, req.AlbumName, req.SpotifyID, req.CoverURL, req.AudioFormat, req.Service
+		a.libraryJob(func() {
 			time.Sleep(2 * time.Second)
 
 			quality := "Unknown"
@@ -1642,7 +1641,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 			}
 
 			backend.AddHistoryItem(item, "Kazoo")
-		}(filename, req.TrackName, req.ArtistName, req.AlbumName, req.SpotifyID, req.CoverURL, req.AudioFormat, historySource)
+		})
 	}
 
 	// Fresh downloads land in the library immediately — no manual rescan.
