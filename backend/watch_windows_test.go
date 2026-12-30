@@ -206,7 +206,19 @@ func TestRecursiveWatchOverflowIsReported(t *testing.T) {
 			t.Fatal("no overflow reported for a burst far larger than the buffer")
 		}
 	}
-	collectEvents(t, w, 500*time.Millisecond) // drain the rest
+	// Drain the rest. One burst can overflow the buffer more than once.
+	for drained := false; !drained; {
+		select {
+		case <-w.eventStream():
+		case err := <-w.errorStream():
+			var ov *watchOverflowError
+			if !errors.As(err, &ov) {
+				t.Fatalf("unexpected watch error: %v", err)
+			}
+		case <-time.After(time.Second):
+			drained = true
+		}
+	}
 
 	after := filepath.Join(root, "after.flac")
 	writeFakeTrack(t, after)

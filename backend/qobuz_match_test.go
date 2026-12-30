@@ -143,3 +143,32 @@ func TestQobuzTextMatchPicksBestOfSeveralValid(t *testing.T) {
 		t.Fatalf("want the matching album's live track, got %+v", got)
 	}
 }
+
+// Qobuz search results for "Given Up" and its neighbours, 2026-12-30.
+func TestUncensoredTwin(t *testing.T) {
+	expl := func(q QobuzTrack) QobuzTrack { q.ParentalWarning = true; return q }
+	lp := "Linkin Park"
+	clean := qt("Given Up", "", lp, "Minutes to Midnight ", 189, "USWB11201149")
+	hires := expl(qt("Given Up", "", lp, "Minutes to Midnight", 189, "USWB11201137"))
+	hires.MaximumBitDepth, hires.Hires = 24, true
+	cd := expl(qt("Given Up", "Album Version", lp, "Minutes to Midnight", 189, "USWB10701211"))
+	live := expl(qt("Given Up ", "Live from Taipei, 2009", lp, "Minutes to Midnight Live Around the World", 189, "USWB11201352"))
+	liveSameAlbum := expl(qt("Given Up", "Live", lp, "Minutes to Midnight", 189, "X1"))
+	compilation := expl(qt("Given Up", "", lp, "Studio Collection 2000-2012", 189, "USWB11201137"))
+	longer := expl(qt("Given Up", "", lp, "Minutes to Midnight", 195, "X2"))
+	otherArtist := expl(qt("Given Up", "", "Tribute Band", "Minutes to Midnight", 189, "X3"))
+	otherSong := expl(qt("Bleed It Out", "", lp, "Minutes to Midnight", 189, "X4"))
+
+	got := pickUncensoredTwin(clean, []QobuzTrack{clean, live, liveSameAlbum, compilation, longer, otherArtist, otherSong, cd, hires})
+	if got == nil || got.ISRC != "USWB11201137" || got.Album.Title != "Minutes to Midnight" {
+		t.Fatalf("want the hi-res explicit album track, got %+v", got)
+	}
+	for name, c := range map[string]QobuzTrack{"live album": live, "live take": liveSameAlbum, "compilation": compilation, "other length": longer, "other artist": otherArtist, "other song": otherSong, "unlabelled": clean} {
+		if got := pickUncensoredTwin(clean, []QobuzTrack{c}); got != nil {
+			t.Errorf("%s accepted as the explicit copy: %+v", name, got)
+		}
+	}
+	if got := pickUncensoredTwin(cd, []QobuzTrack{hires}); got != nil {
+		t.Errorf("an explicit track was swapped for %+v", got)
+	}
+}

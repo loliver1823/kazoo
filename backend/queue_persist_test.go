@@ -46,10 +46,12 @@ func isolateQueue(t *testing.T) string {
 }
 
 // setQueueRetryDelay changes the retry spacing under the lock the persister
-// goroutine reads it under.
+// goroutine reads it under. It also forgets a retry an earlier test left armed:
+// that one runs on the old delay, and no new one starts while it is pending.
 func setQueueRetryDelay(d time.Duration) {
 	queueStatusMu.Lock()
 	queueRetryDelay = d
+	queueRetryArmed = false
 	queueStatusMu.Unlock()
 }
 

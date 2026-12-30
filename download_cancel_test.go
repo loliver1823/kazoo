@@ -37,13 +37,16 @@ func downloadHarness(t *testing.T, extraSettings map[string]any) (*App, string) 
 	if err := backend.ClearAllDownloads(); err != nil {
 		t.Fatal(err)
 	}
+	a := &App{}
 	t.Cleanup(func() {
 		// Leave nothing queued or pending a write once the redirected home
-		// is restored.
+		// is restored. A download's history entry is written 2 s later.
+		a.libraryWork.Wait()
+		backend.CloseHistoryDB()
 		_ = backend.ClearAllDownloads()
 		_ = backend.FlushDownloadQueue()
 	})
-	return &App{}, music
+	return a, music
 }
 
 func filesUnder(t *testing.T, dir string) []string {

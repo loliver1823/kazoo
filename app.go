@@ -36,8 +36,8 @@ type App struct {
 	stageHook        func(itemID, stage string)
 
 	// libraryWork tracks the library jobs started in the background (scans,
-	// watcher refreshes, imports of fresh downloads), so a test can let them
-	// finish before it closes the library database under them.
+	// watcher refreshes, imports and history entries of fresh downloads), so a
+	// test can let them finish before it closes the databases under them.
 	libraryWork sync.WaitGroup
 }
 
@@ -86,59 +86,6 @@ type APIStatusReport struct {
 	Online     bool                    `json:"online"`
 	RequireAll bool                    `json:"require_all"`
 	Details    []APIStatusTargetResult `json:"details"`
-}
-
-// CommunityBreakStatus mirrors the community API's /api/break response: the
-// server takes scheduled breaks, and knowing one is on (and for how long)
-// beats watching downloads sit in the queue wondering why.
-type CommunityBreakStatus struct {
-	Enabled          bool   `json:"enabled"`
-	IsBreak          bool   `json:"is_break"`
-	RemainingMinutes int    `json:"remaining_minutes"`
-	Available        bool   `json:"available"`
-	Error            string `json:"error,omitempty"`
-}
-
-func fetchCommunityBreakStatus(downloadURL string) CommunityBreakStatus {
-	breakURL := strings.TrimSuffix(downloadURL, "/api/dl") + "/api/break"
-	resp, err := (&http.Client{Timeout: checkOperationTimeout}).Get(breakURL)
-	if err != nil {
-		return CommunityBreakStatus{Error: err.Error()}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return CommunityBreakStatus{Error: fmt.Sprintf("HTTP %d", resp.StatusCode)}
-	}
-	var result CommunityBreakStatus
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&result); err != nil {
-		return CommunityBreakStatus{Error: err.Error()}
-	}
-	result.Available = true
-	return result
-}
-
-// GetCommunityBreakStatuses reports each source's scheduled-break state.
-// Only the spotbye Tidal host has a break schedule now: Qobuz and Amazon moved
-// to the zarz backend, which publishes none.
-func (a *App) GetCommunityBreakStatuses() map[string]CommunityBreakStatus {
-	targets := map[string]string{
-		"tidal": backend.GetTidalCommunityDownloadURL(),
-	}
-	results := make(map[string]CommunityBreakStatus, len(targets))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for name, url := range targets {
-		wg.Add(1)
-		go func(name, url string) {
-			defer wg.Done()
-			status := fetchCommunityBreakStatus(url)
-			mu.Lock()
-			results[name] = status
-			mu.Unlock()
-		}(name, url)
-	}
-	wg.Wait()
-	return results
 }
 
 // checkOperationTimeout bounds the status and availability checks. A
@@ -1648,9 +1595,8 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 			backend.CompleteDownloadItem(itemID, filename, 0)
 		}
 
-		historySource := req.Service
-
-		go func(fPath, track, artist, album, sID, cover, format, source string) {
+		fPath, track, artist, album, sID, cover, format, source := filename, req.TrackName, req.ArtistName, req.AlbumName, req.SpotifyID, req.CoverURL, req.AudioFormat, req.Service
+		a.libraryJob(func() {
 			time.Sleep(2 * time.Second)
 
 			quality := "Unknown"
@@ -1695,7 +1641,7 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 			}
 
 			backend.AddHistoryItem(item, "Kazoo")
-		}(filename, req.TrackName, req.ArtistName, req.AlbumName, req.SpotifyID, req.CoverURL, req.AudioFormat, historySource)
+		})
 	}
 
 	// Fresh downloads land in the library immediately — no manual rescan.

@@ -288,8 +288,10 @@ func GetDownloadProgress() ProgressInfo {
 	}
 
 	now := getCurrentTimeMillis()
+	downloadQueueLock.RLock()
+	cdUntilMs, cdMessage := queueWaitLocked(now)
+	downloadQueueLock.RUnlock()
 	cooldownLock.RLock()
-	cdUntilMs, cdMessage := soonestCooldownLocked(now)
 	cdEventID := cooldownEventID
 	cooldownLock.RUnlock()
 
@@ -334,26 +336,24 @@ type serviceCooldown struct {
 	message string
 }
 
-// soonestCooldownLocked returns the active entry that ends first (0 if none).
-// Expired entries are skipped, not deleted — callers may hold only RLock and
-// the map never outgrows the handful of sources.
-func soonestCooldownLocked(nowMs int64) (int64, string) {
-	var bestUntil int64
-	var bestMsg string
-	for _, c := range cooldownByService {
-		if c.untilMs <= nowMs {
-			continue
-		}
-		if bestUntil == 0 || c.untilMs < bestUntil {
-			bestUntil, bestMsg = c.untilMs, c.message
-		}
-	}
-	return bestUntil, bestMsg
+// ServiceCooldownRemaining reports how long a source's recorded break has left.
+func ServiceCooldownRemaining(service string) time.Duration {
+	cooldownLock.RLock()
+	defer cooldownLock.RUnlock()
+	left := cooldownByService[strings.ToLower(service)].untilMs - getCurrentTimeMillis()
+	return time.Duration(max(0, left)) * time.Millisecond
+}
+
+func serviceCooldownMessage(service string) string {
+	cooldownLock.RLock()
+	defer cooldownLock.RUnlock()
+	return cooldownByService[strings.ToLower(service)].message
 }
 
 // SetServiceCooldown records a scheduled break for one source service.
 // seconds <= 0 clears that service's entry.
 func SetServiceCooldown(service string, seconds float64, message string) {
+	service = strings.ToLower(service)
 	cooldownLock.Lock()
 	if seconds <= 0 {
 		delete(cooldownByService, service)
@@ -367,16 +367,8 @@ func SetServiceCooldown(service string, seconds float64, message string) {
 	cooldownLock.Unlock()
 }
 
-// SetCommunityCooldown keeps the old service-less entry point (parsed error
-// text with no service attribution).
-func SetCommunityCooldown(seconds float64, message string) {
-	SetServiceCooldown("", seconds, message)
-}
-
-func ClearCommunityCooldown() {
-	cooldownLock.Lock()
-	cooldownByService = map[string]serviceCooldown{}
-	cooldownLock.Unlock()
+func ClearServiceCooldown(service string) {
+	SetServiceCooldown(service, 0, "")
 }
 
 func SetDownloadSpeed(mbps float64) {
@@ -547,6 +539,7 @@ func AddToQueueEx(item DownloadItem) string {
 	item.ErrorMessage = ""
 	item.FilePath = ""
 
+	unparkItem(item.ID)
 	downloadQueueLock.Lock()
 	downloadQueue = append(downloadQueue, item)
 	markQueueChangedLocked()
@@ -562,17 +555,19 @@ func AddToQueueEx(item DownloadItem) string {
 	return item.ID
 }
 
-// ClaimNextQueued returns a copy of the oldest queued item without changing
+// ClaimNextQueued returns a copy of the oldest queued item that isn't waiting
+// out a break (queue_park.go), without changing
 // its status (the download flow flips it to downloading itself) and
 // registers its download flow: ctx is cancelled if the row is removed, and
 // end must be called once the flow has stopped. The registration happens
 // under the queue lock, so a row removed before the claim is never
 // returned and a row removed after it is cancelled and waited for.
 func ClaimNextQueued() (item DownloadItem, ctx context.Context, end func(), ok bool) {
+	nowMs := getCurrentTimeMillis()
 	downloadQueueLock.RLock()
 	defer downloadQueueLock.RUnlock()
 	for i := range downloadQueue {
-		if downloadQueue[i].Status != StatusQueued || isItemDownloadActive(downloadQueue[i].ID) {
+		if downloadQueue[i].Status != StatusQueued || isItemDownloadActive(downloadQueue[i].ID) || parkedUntil(downloadQueue[i].ID, nowMs) > 0 {
 			continue
 		}
 		ctx, end = BeginItemDownload(downloadQueue[i].ID)
@@ -584,18 +579,6 @@ func ClaimNextQueued() (item DownloadItem, ctx context.Context, end func(), ok b
 // QueueItemExists reports whether a row with this id is in the queue.
 func QueueItemExists(id string) bool {
 	return GetQueueItemStatus(id) != ""
-}
-
-// CooldownRemainingSecs reports how long the community cooldown has left.
-func CooldownRemainingSecs() int {
-	now := time.Now().UnixMilli()
-	cooldownLock.RLock()
-	defer cooldownLock.RUnlock()
-	until, _ := soonestCooldownLocked(now)
-	if until == 0 {
-		return 0
-	}
-	return int((until - now) / 1000)
 }
 
 func StartDownloadItem(id string) {
@@ -684,22 +667,13 @@ func FailDownloadItem(id, errorMsg string) {
 
 	// A community-server break is not a failure: park the item back in the
 	// queue so it resumes when the break ends, instead of painting it red.
-	if strings.Contains(lower, "short break") || strings.Contains(lower, "scheduled") || strings.Contains(lower, "cooldown") {
-		for i := range downloadQueue {
-			if downloadQueue[i].ID == id {
-				downloadQueue[i].Status = StatusQueued
-				downloadQueue[i].ErrorMessage = ""
-				downloadQueue[i].Progress = 0
-				downloadQueue[i].Speed = 0
-				break
-			}
-		}
-		markQueueChangedLocked()
+	if IsBreakMessage(lower) {
 		downloadQueueLock.Unlock()
-		requestQueuePersist()
+		ParkDownloadItem(id, breakWait(lower), errorMsg)
 		return
 	}
 
+	unparkItem(id)
 	for i := range downloadQueue {
 		if downloadQueue[i].ID == id {
 			downloadQueue[i].Status = StatusFailed
@@ -793,9 +767,7 @@ func GetDownloadQueue() DownloadQueueInfo {
 	copy(queueCopy, downloadQueue)
 
 	nowMs := getCurrentTimeMillis()
-	cooldownLock.RLock()
-	cdUntilMs, cdMessage := soonestCooldownLocked(nowMs)
-	cooldownLock.RUnlock()
+	cdUntilMs, cdMessage := queueWaitLocked(nowMs)
 	cd := false
 	cdSecs := 0
 	if cdUntilMs > 0 {

@@ -1669,12 +1669,6 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			}
 			return a.GetAppVersion(), nil
 		}),
-		"GetCommunityBreakStatuses": apiWrap(func(args []json.RawMessage) (interface{}, error) {
-			if err := strictArity(args, 0); err != nil {
-				return nil, err
-			}
-			return a.GetCommunityBreakStatuses(), nil
-		}),
 		"GetCurrentIPInfo": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
 				return nil, err

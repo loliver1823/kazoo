@@ -1,5 +1,5 @@
 // Download queue view: the session timer follows the wall clock on every
-// poll, and the paused / scheduled-break banners follow the backend flags.
+// poll, and the paused / waiting banners follow the backend flags.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, cleanup, act } from '@testing-library/react'
 import { createElement } from 'react'
@@ -62,13 +62,13 @@ describe('DownloadQueueView', () => {
         expect(screen.getByText('1m 7s')).toBeInTheDocument()
     })
 
-    it('shows the paused and scheduled-break banners from the queue flags', async () => {
+    it('shows the paused and waiting banners from the queue flags', async () => {
         backend.GetDownloadQueue.mockResolvedValue(queueInfo({ paused: true, cooldown: true, cooldown_secs: 125 }))
         render(createElement(DownloadQueueView))
         await act(async () => { await vi.advanceTimersByTimeAsync(0) })
         expect(screen.getByText('Queue paused — downloads hold until you resume.')).toBeInTheDocument()
         expect(screen.getByText('Resume')).toBeInTheDocument()
-        expect(screen.getByText(/downloads will resume automatically in/).textContent).toContain('~3 minutes.')
+        expect(screen.getByText(/No source can deliver these tracks right now/).textContent).toContain('tries again in 3m.')
     })
 
     it('hides both banners when the queue runs normally', async () => {
@@ -76,7 +76,7 @@ describe('DownloadQueueView', () => {
         render(createElement(DownloadQueueView))
         await act(async () => { await vi.advanceTimersByTimeAsync(0) })
         expect(screen.queryByText('Queue paused — downloads hold until you resume.')).toBeNull()
-        expect(screen.queryByText(/downloads will resume automatically in/)).toBeNull()
+        expect(screen.queryByText(/No source can deliver these tracks right now/)).toBeNull()
         expect(screen.getByText('Pause all')).toBeInTheDocument()
     })
 })
