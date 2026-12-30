@@ -77,6 +77,11 @@ type DownloadItem struct {
 	// Note says what a song that is taking long is waiting for.
 	Note string `json:"note,omitempty"`
 
+	// RetryAt is when a failed song is tried again by itself (Unix seconds,
+	// 0 = not any more); Retries counts those tries (queue_retry.go).
+	RetryAt int64 `json:"retry_at,omitempty"`
+	Retries int   `json:"retries,omitempty"`
+
 	// People asked for this download on a home server; it goes into their
 	// "My library" when it is done.
 	People []PersonID `json:"people,omitempty"`
@@ -263,6 +268,7 @@ func RequeueDownloadItems(ids []string) error {
 			downloadQueue[i].ErrorMessage = ""
 			downloadQueue[i].Progress = 0
 			downloadQueue[i].Speed = 0
+			downloadQueue[i].RetryAt, downloadQueue[i].Retries = 0, 0
 		}
 	}
 	markQueueChangedLocked()
@@ -556,6 +562,7 @@ func AddToQueueEx(item DownloadItem) string {
 	item.EndTime = 0
 	item.ErrorMessage = ""
 	item.FilePath = ""
+	item.RetryAt, item.Retries = 0, 0
 
 	unparkItem(item.ID)
 	downloadQueueLock.Lock()
@@ -745,9 +752,7 @@ func FailDownloadItem(id, errorMsg string) {
 	unparkItem(id)
 	for i := range downloadQueue {
 		if downloadQueue[i].ID == id {
-			downloadQueue[i].Status = StatusFailed
-			downloadQueue[i].EndTime = time.Now().Unix()
-			downloadQueue[i].ErrorMessage = errorMsg
+			markFailedLocked(&downloadQueue[i], errorMsg)
 			break
 		}
 	}

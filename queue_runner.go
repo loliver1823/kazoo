@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -399,6 +400,7 @@ var (
 		}
 		return u
 	}
+	findTidalTrack = backend.FindTidalTrackURL
 )
 
 // runDownloadQueue is the worker loop. Started once at app startup.
@@ -412,6 +414,7 @@ func (a *App) runDownloadQueue() {
 		}
 		item, ctx, end, ok := backend.ClaimNextQueued()
 		if !ok {
+			backend.RetryFailedDownloads(time.Now())
 			time.Sleep(1200 * time.Millisecond)
 			continue
 		}
@@ -862,6 +865,30 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 					badgeErr = "no link to that source for this track"
 				}
 				continue // nothing to resolve from
+			}
+			if svc == "tidal" && serviceURL == "" && rs.customTidalAPI == "" {
+				isrc := item.ISRC
+				if isrc == "" {
+					isrc = backend.ResolveTrackISRC(item.SpotifyID)
+				}
+				found, err := findTidalTrack(ctx, isrc, item.TrackName, displayArtist, item.AlbumName, item.DurationMs/1000)
+				if ctx.Err() != nil {
+					return // removed meanwhile
+				}
+				serviceURL = found
+				if errors.Is(err, backend.ErrNotOnTidal) {
+					// Tidal itself says so: no other lookup knows better.
+					tried++
+					lastErr = err.Error()
+					if strings.EqualFold(svc, preferred) {
+						badgeErr = lastErr
+					}
+					attempts = append(attempts, svc+": "+lastErr)
+					continue
+				}
+				if err != nil && !errors.Is(err, backend.ErrNoTidalKey) {
+					backend.Dbgf("Tidal catalogue: %v\n", err)
+				}
 			}
 		}
 		tried++

@@ -228,9 +228,7 @@ func ParkDownloadItem(id string, wait time.Duration, reason, errorMsg string) {
 			downloadQueue[i].Progress = 0
 			downloadQueue[i].Speed = 0
 		} else {
-			downloadQueue[i].Status = StatusFailed
-			downloadQueue[i].EndTime = time.Now().Unix()
-			downloadQueue[i].ErrorMessage = errorMsg
+			markFailedLocked(&downloadQueue[i], errorMsg)
 		}
 		break
 	}

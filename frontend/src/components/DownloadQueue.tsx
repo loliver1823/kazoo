@@ -1,4 +1,4 @@
-import { formatWait } from "@/lib/wait";
+import { formatRetry, formatWait } from "@/lib/wait";
 import { useEffect, useRef, useState } from "react";
 import { X, Download, Loader2, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -413,6 +413,10 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
                 {item.status === "failed" && item.error_message && (<div className="mt-1.5 text-xs text-red-500 bg-red-50 dark:bg-red-950/20 rounded px-2 py-1">
                   {item.error_message}
+                </div>)}
+
+                {item.status === "failed" && !!item.retry_at && (<div className="mt-1 text-xs text-muted-foreground">
+                  {item.retry_at > nowSecs ? `Tries again by itself in ${formatRetry(item.retry_at - nowSecs)}` : "Tries again by itself with your next downloads"}
                 </div>)}
 
 
