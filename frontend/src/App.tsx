@@ -20,6 +20,7 @@ import { ArtistInfo } from "@/components/ArtistInfo";
 import { DownloadQueue, QueuePage } from "@/components/DownloadQueue";
 import { CooldownBanner } from "@/components/CooldownBanner";
 import { VerificationPrompt } from "@/components/VerificationPrompt";
+import { HomeBanner } from "@/components/HomeBanner";
 import { PageErrorBoundary } from "@/components/PageErrorBoundary";
 import { Spinner } from "@/components/ui/spinner";
 import { PlayerBar } from "@/components/PlayerBar";
@@ -535,17 +536,18 @@ function AppContent() {
                 </PageErrorBoundary>
             </div>
 
-            <PlayerBar />
+            <PlayerBar page={currentPage} />
 
 
             <CooldownBanner />
             <VerificationPrompt />
+            <HomeBanner />
 
 
             <DownloadQueue isOpen={downloadQueue.isOpen} onClose={downloadQueue.closeQueue}/>
 
 
-            {showScrollTop && (<Button onClick={scrollToTop} className="fixed bottom-6 right-6 z-50 h-10 w-10 rounded-full shadow-lg" size="icon">
+            {showScrollTop && (<Button onClick={scrollToTop} className="fixed bottom-28 right-6 z-30 h-10 w-10 rounded-full shadow-lg" size="icon">
                 <ArrowUp className="h-5 w-5"/>
             </Button>)}
 

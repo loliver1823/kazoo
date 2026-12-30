@@ -70,13 +70,29 @@ type ownedIndex struct {
 	tracks map[string][]ownedTrack // by recordingKey
 	songs  map[string][]ownedTrack // by songKey
 	albums map[string]*ownedAlbum
+	// Matches fixed by hand: Spotify ID to library track, and the lengths of
+	// those songs by recordingKey (see applyFixedMatches).
+	fixed      map[string]int64
+	fixedSongs map[string][]int
 }
 
 func loadOwnedIndex() (*ownedIndex, error) {
-	idx := &ownedIndex{tracks: map[string][]ownedTrack{}, songs: map[string][]ownedTrack{}, albums: map[string]*ownedAlbum{}}
+	idx := &ownedIndex{tracks: map[string][]ownedTrack{}, songs: map[string][]ownedTrack{}, albums: map[string]*ownedAlbum{}, fixed: map[string]int64{}}
 	if libDB == nil {
 		return idx, nil
 	}
+	fixed, err := libDB.Query("SELECT o.spotify_id, o.track_id FROM track_match_overrides o JOIN tracks t ON t.id = o.track_id")
+	if err != nil {
+		return nil, err
+	}
+	for fixed.Next() {
+		var spotifyID string
+		var trackID int64
+		if fixed.Scan(&spotifyID, &trackID) == nil && spotifyID != "" {
+			idx.fixed[spotifyID] = trackID
+		}
+	}
+	fixed.Close()
 	// The second half is virtual membership: a song that appears on two
 	// releases is one file, listed on the other release through album_refs.
 	rows, err := libDB.Query(`

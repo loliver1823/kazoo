@@ -12,6 +12,7 @@ vi.mock('../../../wailsjs/go/main/App', () => ({ GetUserPlaylists: vi.fn(), Sear
 vi.mock('../../../wailsjs/runtime/runtime', () => ({ EventsOn: () => () => { } }))
 
 import { SearchPage } from '@/components/SearchPage'
+import { openPlaylistSearch } from '@/lib/page-links'
 import { EMPTY_LIBRARY, EMPTY_MATCHES, EMPTY_ONLINE } from '@/lib/search'
 
 const ownAlbum = { id: 'own', title: 'Owned Album', albumArtist: 'A', year: 2020, trackCount: 9, coverPath: '' }
@@ -54,6 +55,13 @@ describe('SearchPage', () => {
         await waitFor(() => expect(open).toHaveBeenCalledWith('https://open.spotify.com/album/abc'))
         await new Promise((r) => setTimeout(r, 450))
         expect(search.searchLibrary).not.toHaveBeenCalled()
+    })
+    it('opens ready to look for playlists when asked to', () => {
+        openPlaylistSearch()
+        render(<SearchPage onOpenLink={vi.fn()} onBrowseQobuzArtist={vi.fn()} />)
+        expect(screen.getByRole('button', { name: 'Playlists' })).toHaveAttribute('aria-pressed', 'true')
+        expect(screen.getByPlaceholderText(/Search Spotify playlists/)).toBeInTheDocument()
+        fireEvent.click(screen.getByRole('button', { name: 'Everything' }))
     })
     it('offers a search again once one of its results was used', async () => {
         render(<SearchPage onOpenLink={vi.fn()} onBrowseQobuzArtist={vi.fn()} />)

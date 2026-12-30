@@ -79,4 +79,25 @@ describe('DownloadQueueView', () => {
         expect(screen.queryByText(/No source can deliver these tracks right now/)).toBeNull()
         expect(screen.getByText('Pause all')).toBeInTheDocument()
     })
+
+    // Looking a song up, fetching it and tagging it are one download to the
+    // person waiting for it.
+    it('shows one bar for the current song from start to finish', async () => {
+        const song = (extra: Record<string, unknown>) => queueInfo({ queue: [
+            { id: 'old', track_name: 'Older', status: 'completed', progress: 9, end_time: 10 },
+            { id: 'new', track_name: 'Newer', status: 'completed', progress: 9, end_time: 20 },
+            { id: 'next', track_name: 'Next', status: 'queued' },
+            { id: 'now', track_name: 'Now', status: 'downloading', progress: 0, total_size: 0, ...extra },
+        ] })
+        backend.GetDownloadQueue.mockResolvedValue(song({}))
+        render(createElement(DownloadQueueView))
+        await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+        expect(screen.getAllByText(/^(Now|Next|Newer|Older)$/).map((e) => e.textContent)).toEqual(['Now', 'Next', 'Newer', 'Older'])
+        for (const [extra, value] of [[{}, '0'], [{ progress: 5, total_size: 10 }, '50'], [{ progress: 10, total_size: 10 }, '100']] as const) {
+            backend.GetDownloadQueue.mockResolvedValue(song(extra))
+            await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+            expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', value)
+            expect(screen.queryByText(/Preparing|resolving|tagging/i)).toBeNull()
+        }
+    })
 })

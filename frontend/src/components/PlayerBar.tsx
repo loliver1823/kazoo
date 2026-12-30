@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, Volume2, VolumeX, ListMusic, X, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useLayoutEffect } from "react";
 import { usePlayer, toggle, next, prev, seekFrac, setVolume, toggleShuffle, cycleRepeat, jumpTo, removeFromQueue, clearQueue, moveInQueue } from "@/lib/player";
-import { GetTrackWaveform, GetTrackAudioInfo } from "../../wailsjs/go/main/App";
+import { FindLibraryAlbum, FindLibraryArtistName, GetLibraryTracksByIDs, GetTrackWaveform, GetTrackAudioInfo } from "../../wailsjs/go/main/App";
+import { AddToPlaylistMenu } from "@/components/AddToPlaylistMenu";
+import type { PageType } from "@/components/Sidebar";
+import { splitArtistNames } from "@/lib/artist-links";
+import { openLibraryAlbum, openLibraryArtist } from "@/lib/page-links";
+import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { backend } from "../../wailsjs/go/models";
 
 function fmtAudioInfo(info: backend.TrackAudioInfo): string {
@@ -267,7 +272,24 @@ function QueuePanel({ onClose }: { onClose: () => void }) {
     );
 }
 
-export function PlayerBar() {
+// Back returns to the page the link was used on; within the library the
+// library's own trail takes care of that.
+const cameFrom = (page?: PageType) => (page === "library" ? undefined : page);
+
+async function openArtist(name: string, page?: PageType) {
+    const known = await FindLibraryArtistName(name).catch(() => "");
+    openLibraryArtist(known || name, cameFrom(page));
+}
+
+async function openAlbumOf(track: { id: number; album: string; artist: string }, page?: PageType) {
+    // Albums share titles ("Greatest Hits"), so go by the album's own artist.
+    const owner = await GetLibraryTracksByIDs([track.id]).then((l) => l?.[0]?.albumArtist).catch(() => "");
+    const album = await FindLibraryAlbum(track.album, owner || track.artist).catch(() => null);
+    if (album) openLibraryAlbum(album, cameFrom(page));
+    else toast.info("Couldn't find this song's album");
+}
+
+export function PlayerBar({ page }: { page?: PageType }) {
     const p = usePlayer();
     const track = p.index >= 0 ? p.queue[p.index] : null;
     const [coverFailed, setCoverFailed] = useState(false);
@@ -300,18 +322,28 @@ export function PlayerBar() {
         <div className="fixed bottom-0 left-(--sidebar-w) right-0 z-40 h-[88px] border-t bg-background/95 backdrop-blur grid items-center px-4"
             style={{ gridTemplateColumns: "minmax(180px, 30%) 1fr minmax(180px, 30%)" }}>
             <div className="flex items-center gap-3 min-w-0 pr-4">
-                <div className="h-14 w-14 rounded-md overflow-hidden bg-muted shrink-0 shadow">
+                <button type="button" aria-label={`Open the album ${track.album}`} title={track.album ? `Go to ${track.album}` : undefined} disabled={!track.album}
+                    onClick={() => void openAlbumOf(track, page)}
+                    className="h-14 w-14 rounded-md overflow-hidden bg-muted shrink-0 shadow transition enabled:cursor-pointer enabled:hover:brightness-75">
                     {!coverFailed
                         ? <img src={`/cover?path=${encodeURIComponent(track.path)}&s=128`} alt="" decoding="async" className="h-full w-full object-cover" onError={() => setCoverFailed(true)} />
                         : <div className="h-full w-full flex items-center justify-center text-muted-foreground"><ListMusic className="h-5 w-5" /></div>}
-                </div>
+                </button>
                 <div className="min-w-0">
                     <div className="truncate text-sm font-medium">{track.title}</div>
-                    <div className="truncate text-xs text-muted-foreground">{track.artist}</div>
+                    <div className="truncate text-xs text-muted-foreground">
+                        {splitArtistNames(track.artist).map((name, i) => (
+                            <Fragment key={name}>
+                                {i > 0 && ", "}
+                                <button type="button" title={`Go to ${name}`} onClick={() => void openArtist(name, page)} className="cursor-pointer hover:text-foreground hover:underline">{name}</button>
+                            </Fragment>
+                        ))}
+                    </div>
                     {audioInfo && fmtAudioInfo(audioInfo) && (
                         <div className="truncate text-[10px] text-muted-foreground/80 tabular-nums mt-0.5">{fmtAudioInfo(audioInfo)}</div>
                     )}
                 </div>
+                <AddToPlaylistMenu track={track} />
             </div>
 
             <div className="flex flex-col items-center justify-center gap-1 min-w-0 max-w-2xl w-full mx-auto">

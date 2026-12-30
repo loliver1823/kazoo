@@ -1,7 +1,8 @@
+import { BackBar } from "@/components/BackBar";
 import { Button } from "@/components/ui/button";
 import { AlbumQualityBadge } from "./QualityBadge";
 import { Card, CardContent } from "@/components/ui/card";
-import { Download, FolderOpen, ImageDown, FileText, ArrowLeft } from "lucide-react";
+import { Download, FolderOpen, ImageDown, FileText } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchAndSort } from "./SearchAndSort";
@@ -190,11 +191,7 @@ export function AlbumInfo({ albumInfo, trackList, searchQuery, sortBy, selectedT
         }
     };
     return (<div className="space-y-6">
-      {onBack && (<div>
-        <Button variant="ghost" size="sm" className="-ml-2 text-muted-foreground hover:text-foreground" onClick={onBack}>
-            <ArrowLeft className="h-4 w-4 mr-1"/> Back
-        </Button>
-    </div>)}
+      {onBack && <BackBar onBack={onBack}/>}
       <Card className="relative">
         <CardContent className="px-6">
           <div className="flex gap-6 items-start">

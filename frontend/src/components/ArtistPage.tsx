@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { Disc3, Download, Link2, ListEnd, ListMusic, Pencil, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "@/components/ui/context-menu";
 import { AlbumCard, AlbumGrid } from "@/components/AlbumGrid";
 import { ArtistCover, OnlineCover, QualityStamp } from "@/components/LibraryArt";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
 import { GetButton } from "@/components/GetButton";
+import { MissingSongsDialog } from "@/components/MissingSongsDialog";
 import { ReleaseCard } from "@/components/ReleaseCard";
 import {
     EnrichLibraryArtist, FindLibraryAlbum, GetArtistBanner, GetArtistCatalog, GetArtistMeta, GetArtistSpotifyPlaylists,
@@ -76,9 +76,12 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
     const spotifyPlaylists = artistPlaylists.name === name ? artistPlaylists.playlists : [];
     const [catalog, setCatalog] = useState<CatalogState>({ name, data: null, error: "" });
     if (catalog.name !== name) setCatalog({ name, data: null, error: "" });
-    const [show, setShow] = useState<Show>("all");
+    // What was picked for this artist; until then, what is owned.
+    const [picked, setPicked] = useState<{ name: string; show: Show } | null>(null);
+    const show: Show = picked?.name === name ? picked.show : releases.own?.length ? "own" : "all";
     const [allPopular, setAllPopular] = useState(false);
-    const [confirmGet, setConfirmGet] = useState(false);
+    // Which missing songs are being picked: every release's, or one's.
+    const [asking, setAsking] = useState<string | null>(null);
     const [enriching, setEnriching] = useState(false);
     const { stateOf, getRelease, getReleases, getTrack } = useGetMusic();
     const downloadPopular = (t: backend.ArtistTopTrack) => {
@@ -195,7 +198,6 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
     const settled = !!catalog.data && !catalog.data.partial;
     const checking = !catalog.error && !settled;
     const songCount = own.reduce((n, a) => n + a.trackCount, 0);
-    const missingSongs = lists.missing.reduce((n, r) => n + Math.max(0, r.totalTracks - r.haveTracks), 0);
     const toGet = lists.missing.filter((r) => stateOf(r.id) === "idle");
     const releaseTotal = own.length + lists.main.filter((r) => r.kind === "online").length;
     const shown = lists.main.filter((r) => show === "all" || (show === "own" ? r.kind === "own" : !!r.online && !r.online.inLibrary && !r.online.extra));
@@ -210,7 +212,6 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
             if (all.length) playQueue(all.map(toPlayerTrack));
         } catch (e) { toast.error(`${e}`); }
     };
-    const getAllMissing = () => { setConfirmGet(false); void getReleases(toGet); };
 
     const summary = own.length === 0
         ? (settled ? `${plural(lists.main.length, "release")}, none in your library yet` : "Not in your library yet")
@@ -221,7 +222,7 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
             <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
                 {own.length > 0 && <Button onClick={() => void playArtist()}><Play className="h-4 w-4 fill-current" /> Play</Button>}
                 {settled && toGet.length > 0 && (
-                    <Button variant={own.length > 0 ? "secondary" : "default"} onClick={() => (toGet.length > 1 ? setConfirmGet(true) : getAllMissing())}>
+                    <Button variant={own.length > 0 ? "secondary" : "default"} onClick={() => setAsking("all")}>
                         <Download className="h-4 w-4" /> Get {toGet.length.toLocaleString()} missing
                     </Button>
                 )}
@@ -236,12 +237,18 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
         );
     };
     const getButton = (r: backend.ArtistReleaseCheck) => (
-        <GetButton name={r.name} state={stateOf(r.id)} disabled={!settled} onGet={() => void getRelease(r)}
+        <GetButton name={r.name} state={stateOf(r.id)} disabled={!settled} onGet={() => {
+            // A partly owned release shows what it lacks first.
+            if (r.type !== "appears_on" && r.haveTracks > 0) setAsking(r.id);
+            else void getRelease(r.type === "appears_on" ? { ...r, only: r.missing?.map((s) => s.id) } : r);
+        }}
             label={r.haveTracks > 0 ? `Get ${(r.totalTracks - r.haveTracks).toLocaleString()} more` : "Get"} />
     );
+    // A record by someone else is only here for the songs named on its card.
+    const newSongs = (r: backend.ArtistReleaseCheck) => (r.missing?.length === 1 ? r.missing[0].name : plural(r.missing?.length || 0, "song"));
     const onlineCard = (r: backend.ArtistReleaseCheck) => (
         <ReleaseCard key={r.id} dim={r.haveTracks === 0} cover={<OnlineCover url={r.cover} />} title={r.name}
-            sub={[r.releaseDate.slice(0, 4), onlineTypeLabel(r.type), r.totalTracks > 0 ? plural(r.totalTracks, "song") : ""].filter(Boolean).join(" · ")}
+            sub={[r.releaseDate.slice(0, 4), onlineTypeLabel(r.type), r.type === "appears_on" ? newSongs(r) : r.totalTracks > 0 ? plural(r.totalTracks, "song") : ""].filter(Boolean).join(" · ")}
             footer={getButton(r)} onOpen={() => openOnlineItem(r.url)} />
     );
     const more = (title: string, list: backend.ArtistReleaseCheck[]): ReactNode => list.length > 0 && (
@@ -378,8 +385,8 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
                 {checking && <span className="flex items-center gap-1.5 text-sm text-muted-foreground" role="status"><Spinner className="h-3.5 w-3.5" /> Checking for releases you don't have…</span>}
                 {settled && (
                     <div className="ml-auto flex gap-2" role="group" aria-label="Show">
-                        {([["all", "Everything"], ["own", "In library"], ["missing", `Missing (${lists.missing.length.toLocaleString()})`]] as [Show, string][]).map(([key, label]) => (
-                            <Button key={key} size="sm" className="rounded-full" variant={show === key ? "default" : "secondary"} aria-pressed={show === key} onClick={() => setShow(key)}>{label}</Button>
+                        {([["own", "In library"], ["missing", `Missing (${lists.missing.length.toLocaleString()})`], ["all", "Everything"]] as [Show, string][]).map(([key, label]) => (
+                            <Button key={key} size="sm" className="rounded-full" variant={show === key ? "default" : "secondary"} aria-pressed={show === key} onClick={() => setPicked({ name, show: key })}>{label}</Button>
                         ))}
                     </div>
                 )}
@@ -425,20 +432,10 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
                 </div>
             )}
 
-            <Dialog open={confirmGet} onOpenChange={setConfirmGet}>
-                <DialogContent className="max-w-md">
-                    <DialogHeader>
-                        <DialogTitle>Get {plural(toGet.length, "release")}?</DialogTitle>
-                        <DialogDescription>
-                            About {plural(missingSongs, "song")} by {name} will go in the download queue. Remixes, live versions and spare editions aren't included.
-                        </DialogDescription>
-                    </DialogHeader>
-                    <DialogFooter>
-                        <Button variant="outline" onClick={() => setConfirmGet(false)}>Cancel</Button>
-                        <Button onClick={getAllMissing}>Get them</Button>
-                    </DialogFooter>
-                </DialogContent>
-            </Dialog>
+            {asking && (
+                <MissingSongsDialog artist={name} releases={asking === "all" ? toGet : lists.missing.filter((r) => r.id === asking)}
+                    onClose={() => setAsking(null)} onGet={(list) => void getReleases(list)} onFixed={() => void loadCatalog()} />
+            )}
         </div>
     );
 }

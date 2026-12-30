@@ -78,65 +78,17 @@ func finalizeTidalDownload(outputFilename, spotifyTrackName, spotifyArtistName, 
 	artistName := spotifyArtistName
 	albumTitle := spotifyAlbumName
 
-	type mbResult struct {
-		ISRC     string
-		Metadata Metadata
-	}
-
-	metaChan := make(chan mbResult, 1)
-	if embedGenre && spotifyURL != "" {
-		go func() {
-			res := mbResult{}
-			var isrc string
-			parts := strings.Split(spotifyURL, "/")
-			if len(parts) > 0 {
-				sID := strings.Split(parts[len(parts)-1], "?")[0]
-				if sID != "" {
-					client := NewSongLinkClient()
-					if val, err := client.GetISRC(sID); err == nil {
-						isrc = val
-					}
-				}
-			}
-			res.ISRC = isrc
-			if isrc != "" {
-				if ShouldSkipMusicBrainzMetadataFetch() {
-					Dbgln("Skipping MusicBrainz metadata fetch because status check is offline.")
-				} else {
-					Dbgln("Fetching MusicBrainz metadata...")
-					if fetchedMeta, err := FetchMusicBrainzMetadata(isrc, trackTitle, artistName, albumTitle, useSingleGenre, embedGenre); err == nil {
-						res.Metadata = fetchedMeta
-						Dbgln("MusicBrainz metadata fetched")
-					} else {
-						Dbgf("Warning: Failed to fetch MusicBrainz metadata: %v\n", err)
-					}
-				}
-			}
-			metaChan <- res
-		}()
-	} else {
-		close(metaChan)
-	}
-
 	isrc := strings.TrimSpace(isrcOverride)
-	var mbMeta Metadata
-	if spotifyURL != "" {
-		result := <-metaChan
-		if isrc == "" {
-			isrc = result.ISRC
-		}
-		mbMeta = result.Metadata
-	}
-
 	upc := ""
 	if spotifyURL != "" {
 		if identifiers, err := GetSpotifyTrackIdentifiersDirect(spotifyURL); err == nil || identifiers.ISRC != "" || identifiers.UPC != "" {
-			if strings.TrimSpace(isrc) == "" && strings.TrimSpace(identifiers.ISRC) != "" {
+			if isrc == "" {
 				isrc = strings.TrimSpace(identifiers.ISRC)
 			}
 			upc = strings.TrimSpace(identifiers.UPC)
 		}
 	}
+	genre := startGenreLookup(isrc, trackTitle, artistName, albumTitle, useSingleGenre, embedGenre)
 
 	Dbgln("Adding metadata...")
 
@@ -180,7 +132,7 @@ func finalizeTidalDownload(outputFilename, spotifyTrackName, spotifyArtistName, 
 		Description: "Kazoo Music Manager",
 		ISRC:        isrc,
 		UPC:         upc,
-		Genre:       mbMeta.Genre,
+		Genre:       genre.forFile(outputFilename),
 	}
 
 	if err := EmbedMetadata(outputFilename, metadata, coverPath); err != nil {

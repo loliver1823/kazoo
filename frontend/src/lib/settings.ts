@@ -1,3 +1,4 @@
+import { getHome } from "@/lib/home";
 import { GetDefaults, LoadFonts as LoadFontsFromBackend, LoadSettings, SaveFonts as SaveFontsToBackend, SaveSettings as SaveToBackend, } from "../../wailsjs/go/main/App";
 import { getFirstArtist } from "./utils";
 export type BuiltInFontFamily = "google-sans" | "inter" | "poppins" | "roboto" | "dm-sans" | "plus-jakarta-sans" | "manrope" | "space-grotesk" | "noto-sans" | "nunito-sans" | "figtree" | "raleway" | "public-sans" | "outfit" | "jetbrains-mono" | "geist-sans" | "bricolage-grotesque";
@@ -193,6 +194,12 @@ function detectOS(): "Windows" | "linux/MacOS" {
     }
     return "linux/MacOS";
 }
+// Folder paths are built for the machine that holds the library.
+function libraryOS(): "Windows" | "linux/MacOS" {
+    const home = getHome();
+    if (!home) return detectOS();
+    return home.os === "windows" ? "Windows" : "linux/MacOS";
+}
 export const DEFAULT_SETTINGS: Settings = {
     downloadPath: "",
     downloader: "auto",
@@ -231,7 +238,7 @@ export const DEFAULT_SETTINGS: Settings = {
     existingFileCheckMode: "filename",
     useFirstArtistOnly: false,
     useSingleGenre: false,
-    embedGenre: false,
+    embedGenre: true,
     lastfmApiKey: "",
     redownloadWithSuffix: false,
     separator: "semicolon",
@@ -719,7 +726,7 @@ function normalizeSettingsPayload(settings: SettingsPayload): SettingsPayload {
     if (!("redownloadWithSuffix" in normalized)) {
         normalized.redownloadWithSuffix = false;
     }
-    normalized.operatingSystem = detectOS();
+    normalized.operatingSystem = libraryOS();
     const normalizedCustomFonts = normalizeCustomFonts(normalized.customFonts);
     normalized.customFonts = normalizedCustomFonts;
     normalized.fontFamily = normalizeFontFamily(normalized.fontFamily, normalizedCustomFonts);

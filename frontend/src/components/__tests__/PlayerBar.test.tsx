@@ -52,7 +52,13 @@ vi.mock('@/lib/player', async () => {
 const backend = vi.hoisted(() => ({
     GetTrackWaveform: vi.fn(),
     GetTrackAudioInfo: vi.fn(),
+    FindLibraryArtistName: vi.fn(async (n: string) => n.toUpperCase()),
+    FindLibraryAlbum: vi.fn(async (title: string, artist: string) => ({ id: `${artist}-${title}` })),
+    GetLibraryTracksByIDs: vi.fn(async () => [{ albumArtist: 'Various Artists' }]),
 }))
+const links = vi.hoisted(() => ({ openLibraryArtist: vi.fn(), openLibraryAlbum: vi.fn() }))
+vi.mock('@/lib/page-links', () => links)
+vi.mock('@/lib/toast-with-sound', () => ({ toastWithSound: { info: vi.fn() } }))
 vi.mock('../../../wailsjs/go/main/App', () => backend)
 
 import { PlayerBar } from '@/components/PlayerBar'
@@ -132,6 +138,16 @@ describe('PlayerBar per-track state', () => {
 
         await act(async () => { player.set({ index: 1 }) })
         expect(cover()?.getAttribute('src')).toContain(encodeURIComponent('/music/1.flac'))
+    })
+
+    it('opens each credited artist, and the album from its cover', async () => {
+        backend.GetTrackAudioInfo.mockResolvedValue(flac16)
+        player.set({ queue: [{ ...track(0), artist: 'Diamante;Tyler, The Creator', album: 'Hits' }], index: 0 })
+        render(createElement(PlayerBar, { page: 'settings' }))
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Tyler, The Creator' })) })
+        expect(links.openLibraryArtist).toHaveBeenCalledWith('TYLER, THE CREATOR', 'settings')
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Open the album Hits' })) })
+        expect(links.openLibraryAlbum).toHaveBeenCalledWith({ id: 'Various Artists-Hits' }, 'settings')
     })
 
     it('fetches the waveform for each track it shows', async () => {

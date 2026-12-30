@@ -589,7 +589,7 @@ func ListArtistsNeedingEnrichment() ([]string, error) {
 	if libDB == nil {
 		return out, nil
 	}
-	artists, err := GetLibraryArtistsList("", "name", false)
+	artists, err := GetLibraryArtistsList("", "name", false, LocalPerson)
 	if err != nil {
 		return out, err
 	}

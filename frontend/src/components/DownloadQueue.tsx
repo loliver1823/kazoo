@@ -1,6 +1,6 @@
 import { formatWait } from "@/lib/wait";
 import { useEffect, useRef, useState } from "react";
-import { X, Download, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
+import { X, Download, Loader2, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
@@ -8,21 +8,12 @@ import { GetDownloadQueue, ClearCompletedDownloads, ClearAllDownloads, ExportFai
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { backend } from "../../wailsjs/go/models";
 
-// Show paths library-relative — the full path is noise (and shows up in
-// screenshots); it stays available as a hover tooltip.
 const SOURCE_LABELS: Record<string, string> = { tidal: "Tidal", qobuz: "Qobuz", amazon: "Amazon" };
 
 // Display name for a download source ("tidal" → "Tidal").
 function sourceLabel(source: string): string {
     const key = source.trim().toLowerCase();
     return SOURCE_LABELS[key] || (key ? key[0].toUpperCase() + key.slice(1) : "another source");
-}
-
-function compactPath(p: string): string {
-    if (!p) return "";
-    const parts = p.split(/[\\/]/).filter(Boolean);
-    if (parts.length <= 3) return p;
-    return parts.slice(-3).join("\\");
 }
 
 // Shared queue view — rendered both as the Queue page (sidebar) and inside
@@ -101,7 +92,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     const getStatusIcon = (status: string) => {
         switch (status) {
             case "downloading":
-                return <Download className="h-4 w-4 text-blue-500 animate-bounce"/>;
+                return <Loader2 className="h-4 w-4 text-primary animate-spin"/>;
             case "completed":
                 return <CheckCircle2 className="h-4 w-4 text-green-500"/>;
             case "failed":
@@ -114,18 +105,10 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
                 return null;
         }
     };
-    const getStatusBadge = (status: string) => {
-        const variants: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
-            downloading: "default",
-            completed: "outline",
-            failed: "destructive",
-            skipped: "secondary",
-            queued: "outline",
-        };
-        return (<Badge variant={variants[status] || "outline"} className="text-xs">
-      {status}
-    </Badge>);
-    };
+    // Only what needs attention gets a badge: the icon says the rest.
+    const getStatusBadge = (status: string) => status === "failed"
+        ? <Badge variant="destructive" className="text-xs">Failed</Badge>
+        : null;
     const formatDuration = (startTimestamp: number) => {
         if (startTimestamp === 0)
             return "—";
@@ -157,6 +140,11 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         return item.status === filterStatus;
     });
     const isTerminalOk = (s: string) => s === "completed" || s === "skipped";
+    // The song being worked on leads, then the waiting ones, then what just
+    // finished, newest first.
+    const rank = (s: string) => (s === "downloading" ? 0 : isTerminalOk(s) ? 2 : 1);
+    baseQueue.sort((a, b) => rank(a.status) - rank(b.status)
+        || (isTerminalOk(a.status) ? (b.end_time || 0) - (a.end_time || 0) : 0));
     let hiddenDone = 0;
     let filteredQueue = baseQueue;
     if (filterStatus === "all" && !showAllDone) {
@@ -164,11 +152,6 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         const done = baseQueue.filter((i) => isTerminalOk(i.status));
         hiddenDone = Math.max(0, done.length - DONE_PREVIEW);
         filteredQueue = [...active, ...done.slice(0, DONE_PREVIEW)];
-    } else if (filterStatus === "all") {
-        filteredQueue = [
-            ...baseQueue.filter((i) => !isTerminalOk(i.status)),
-            ...baseQueue.filter((i) => isTerminalOk(i.status)),
-        ];
     }
 
     // Multi-select (ctrl toggles, shift ranges over the visible list).
@@ -386,38 +369,22 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
 
                 {item.status === "downloading" && (() => {
-                    const pct = item.total_size > 0 ? Math.min(100, (item.progress / item.total_size) * 100) : null;
-                    const speed = item.speed > 0 ? item.speed : queueInfo.current_speed;
+                    // One bar from start to finish. Looking the song up and tagging
+                    // it are part of downloading it, not steps to follow.
+                    const pct = item.total_size > 0 && item.progress > 0 ? Math.min(100, (item.progress / item.total_size) * 100) : 0;
                     return (<div className="mt-2">
                       <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                        {pct !== null ? (
-                          <div className="queue-bar-fill h-full rounded-full bg-primary relative overflow-hidden" style={{ width: `${pct}%` }}>
-                            <div className="queue-bar-shimmer absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent"/>
-                          </div>
-                        ) : (
-                          <div className="queue-bar-indeterminate h-full w-1/3 rounded-full bg-primary/70"/>
-                        )}
-                      </div>
-                      <div className="flex items-center justify-between mt-1.5 text-xs text-muted-foreground font-mono">
-                        <span>
-                          {item.progress > 0
-                            ? (pct !== null && pct >= 99.5
-                                ? "Finishing (tagging)…"
-                                : `${item.progress.toFixed(2)}${item.total_size > 0 ? ` / ${item.total_size.toFixed(2)}` : ""} MB`)
-                            : "Preparing (resolving source)…"}
-                        </span>
-                        <span>
-                          {pct !== null ? `${pct.toFixed(0)}% · ` : ""}
-                          {speed > 0 ? `${speed.toFixed(2)} MB/s` : "—"}
-                        </span>
+                        <div role="progressbar" aria-label={`Downloading ${item.track_name}`} aria-valuenow={Math.round(pct)}
+                          className="queue-bar-fill h-full rounded-full bg-primary relative overflow-hidden" style={{ width: `${Math.max(4, pct)}%` }}>
+                          <div className="queue-bar-shimmer absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent"/>
+                        </div>
                       </div>
                     </div>);
                 })()}
 
 
-                {item.status === "completed" && (<div className="flex items-center gap-3 mt-1.5 text-xs text-muted-foreground">
-                  <span className="font-mono">{item.progress.toFixed(2)} MB</span>
-                  {item.source && (<span>via {sourceLabel(item.source)}</span>)}
+                {item.status === "completed" && (<div className="mt-1 text-xs text-muted-foreground" title={item.file_path || undefined}>
+                  {item.progress.toFixed(1)} MB{item.source && ` from ${sourceLabel(item.source)}`}
                 </div>)}
 
                 {item.status === "completed" && item.fallback_from && (<div className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" title={item.fallback_reason || undefined}>
@@ -426,8 +393,8 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
                 </div>)}
 
 
-                {item.status === "skipped" && (<div className="mt-1.5 text-xs text-muted-foreground">
-                  File already exists
+                {item.status === "skipped" && (<div className="mt-1 text-xs text-muted-foreground" title={item.file_path || undefined}>
+                  {item.error_message || "Already in your library"}
                 </div>)}
 
 
@@ -436,9 +403,6 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
                 </div>)}
 
 
-                {(item.status === "completed" || item.status === "skipped") && item.file_path && (<div className="mt-1.5 text-xs text-muted-foreground truncate font-mono" title={item.file_path}>
-                  {compactPath(item.file_path)}
-                </div>)}
               </div>
             </div>
           </div>)))}

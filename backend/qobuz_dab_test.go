@@ -10,7 +10,7 @@ import (
 
 func resetDABCircuit() {
 	dabCircuit.Lock()
-	dabCircuit.until = time.Time{}
+	dabCircuit.until, dabCircuit.pause = time.Time{}, 0
 	dabCircuit.Unlock()
 }
 

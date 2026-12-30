@@ -5,7 +5,13 @@ import { useDownload } from "@/hooks/useDownload";
 import type { GetState } from "@/components/GetButton";
 import type { TrackMetadata } from "@/types/api";
 
-export interface OnlineRelease { id: string; name: string; url: string }
+export interface OnlineRelease {
+    id: string; name: string; url: string;
+    /** When given, only these songs of the release are wanted. */
+    only?: string[];
+    /** Songs of the release that aren't wanted. */
+    skip?: string[];
+}
 
 // Puts whole releases in the download queue without leaving the page. Songs
 // the library already has are linked rather than fetched again (the queue
@@ -28,7 +34,8 @@ export function useGetMusic() {
 
     const getRelease = (r: OnlineRelease) => run(r.id, async () => {
         const meta = await fetchSpotifyMetadata(r.url, false, 0, 300);
-        const list: TrackMetadata[] = "track_list" in meta ? meta.track_list : [];
+        const all: TrackMetadata[] = "track_list" in meta ? meta.track_list : [];
+        const list = all.filter((t) => (!r.only || r.only.includes(t.spotify_id || "")) && !r.skip?.includes(t.spotify_id || ""));
         if (!list.length) { toast.error(`No songs found for ${r.name}`); return false; }
         // No batch name: several releases queued together would otherwise
         // share one playlist file.

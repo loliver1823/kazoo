@@ -4,14 +4,16 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, } from "@/components/ui/select";
-import { Save, RotateCcw, ArrowRight, MonitorCog, FolderCog, Router, FolderLock, Plus, Trash2, ExternalLink, PlugZap, Download, Tags } from "lucide-react";
+import { Save, RotateCcw, ArrowRight, MonitorCog, FolderCog, Router, FolderLock, Plus, Trash2, ExternalLink, PlugZap, Download, Tags, House } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { getSettings, getSettingsWithDefaults, saveSettings, resetToDefaultSettings, applyThemeMode, applyFont, getFontOptions, parseGoogleFontUrl, loadGoogleFontUrl, loadCustomFonts, saveCustomFonts, settingsErrorMessage, TEMPLATE_VARIABLES, DEFAULT_SETTINGS, sanitizeAutoOrder, type Settings as SettingsType, type FontFamily, type CustomFontFamily, type ExistingFileCheckMode, } from "@/lib/settings";
 import { FormatEditor } from "@/components/FormatEditor";
 import { themes, applyTheme } from "@/lib/themes";
 import { OpenConfigFolder, CheckCustomTidalAPI, CheckCustomQobuzAPI, EnsureLibraryFolder } from "../../wailsjs/go/main/App";
-import { useServeCapabilities } from "@/lib/serve-mode";
+import { isServeMode, useServeCapabilities } from "@/lib/serve-mode";
+import { getHome } from "@/lib/home";
+import { HomeLibraryTab } from "./HomeLibraryTab";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { openExternal } from "@/lib/utils";
 import { ApiStatusTab } from "./ApiStatusTab";
@@ -301,7 +303,9 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
             toast.error(`Failed to check Qobuz-DL instance: ${error}`);
         }
     };
-    const [activeTab, setActiveTab] = useState<"general" | "download" | "naming" | "metadata" | "status">("general");
+    const [activeTab, setActiveTab] = useState<"general" | "download" | "naming" | "metadata" | "home" | "status">("general");
+    const home = getHome();
+    const lockedByOwner = !!home && !home.person.owner && ["download", "naming", "metadata"].includes(activeTab);
     return (<div className="space-y-4 h-full flex flex-col">
       <div className="flex items-center justify-between shrink-0">
         <h1 className="text-2xl font-bold">Settings</h1>
@@ -347,6 +351,11 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
           <Tags className="h-4 w-4"/>
           Metadata
         </Button>
+        {/* Most people never use one, so it only shows to those who do. */}
+        {!isServeMode() && (home || activeTab === "home") && (<Button variant={activeTab === "home" ? "default" : "ghost"} size="sm" onClick={() => setActiveTab("home")} className="rounded-b-none gap-2">
+          <House className="h-4 w-4"/>
+          Home library
+        </Button>)}
         <Button variant={activeTab === "status" ? "default" : "ghost"} size="sm" onClick={() => setActiveTab("status")} className="rounded-b-none gap-2">
           <Router className="h-4 w-4"/>
           Status
@@ -354,6 +363,10 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
       </div>
 
       <div className="flex-1 overflow-y-auto pt-4">
+        {lockedByOwner && (<p className="mb-4 text-sm text-muted-foreground">
+            These settings decide how music is saved to the shared library, so only its owner can change them.
+          </p>)}
+        <fieldset disabled={lockedByOwner} className="contents">
         {activeTab === "general" && (<div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-start">
             <div className="space-y-4 md:pr-8 md:border-r border-border">
               <div className="space-y-2">
@@ -464,6 +477,11 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
                 <p className="text-xs text-muted-foreground">
                   Downloads always save into your library. Manage folders from Library → Folders.
                 </p>
+                {!isServeMode() && !home && (
+                <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setActiveTab("home")}>
+                  Connect to a home library
+                </Button>
+                )}
               </div>
             </div>
           </div>)}
@@ -894,6 +912,8 @@ export function SettingsPage({ onUnsavedChangesChange, onResetRequest, }: Settin
             </div>
           </div>)}
 
+        </fieldset>
+        {activeTab === "home" && (<HomeLibraryTab />)}
         {activeTab === "status" && (<ApiStatusTab />)}
       </div>
 

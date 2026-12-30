@@ -128,6 +128,8 @@ type eventHub struct {
 type wsClient struct {
 	hub  *eventHub
 	conn *websocket.Conn
+	// device is the paired device on a home server; 0 for a browser tab.
+	device int64
 	send chan []byte   // bounded outbound queue, drained only by writeLoop
 	done chan struct{} // closed exactly once, by close()
 	once sync.Once
@@ -156,10 +158,41 @@ func serveBroadcast(name string, data ...interface{}) {
 // broadcast enqueues payload for every client without blocking. The hub
 // mutex is held only while copying the client set, never during I/O.
 func (h *eventHub) broadcast(payload []byte) {
+	h.deliver(payload, func(*wsClient) bool { return true })
+}
+
+// sendTo delivers an event to one device only: the answer to something that
+// device asked for, which would be wrong on anyone else's screen.
+func (h *eventHub) sendTo(device int64, name string, data ...interface{}) {
+	payload, err := json.Marshal(map[string]interface{}{"name": name, "data": data})
+	if err != nil {
+		return
+	}
+	h.deliver(payload, func(c *wsClient) bool { return c.device == device })
+}
+
+// closeDevice disconnects a device that is no longer allowed in.
+func (h *eventHub) closeDevice(device int64) {
+	h.mu.Lock()
+	var gone []*wsClient
+	for c := range h.clients {
+		if c.device == device {
+			gone = append(gone, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range gone {
+		c.close()
+	}
+}
+
+func (h *eventHub) deliver(payload []byte, to func(*wsClient) bool) {
 	h.mu.Lock()
 	snapshot := make([]*wsClient, 0, len(h.clients))
 	for c := range h.clients {
-		snapshot = append(snapshot, c)
+		if to(c) {
+			snapshot = append(snapshot, c)
+		}
 	}
 	h.mu.Unlock()
 
@@ -197,11 +230,16 @@ func (h *eventHub) release() {
 // register turns a reservation into a connected client and starts its
 // writer and reader goroutines.
 func (h *eventHub) register(conn *websocket.Conn) *wsClient {
+	return h.registerDevice(conn, 0)
+}
+
+func (h *eventHub) registerDevice(conn *websocket.Conn, device int64) *wsClient {
 	c := &wsClient{
-		hub:  h,
-		conn: conn,
-		send: make(chan []byte, h.limits.sendQueue),
-		done: make(chan struct{}),
+		hub:    h,
+		conn:   conn,
+		device: device,
+		send:   make(chan []byte, h.limits.sendQueue),
+		done:   make(chan struct{}),
 	}
 	h.mu.Lock()
 	h.reserved--
@@ -910,16 +948,32 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 		}),
 		"GetLibraryFacets": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
+			var a1 bool
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.GetLibraryFacets(a0, a1)
+		}),
+		"GetLibraryStats": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 bool
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			return a.GetLibraryFacets(a0)
+			return a.GetLibraryStats(a0)
 		}),
-		"GetLibraryStats": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+		"GetSavedTrackIDs": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
 				return nil, err
 			}
-			return a.GetLibraryStats()
+			return a.GetSavedTrackIDs()
+		}),
+		"SetTracksSaved": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 []int64
+			var a1 bool
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return nil, a.SetTracksSaved(a0, a1)
 		}),
 		"SetLibraryRating": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 int64
@@ -937,11 +991,11 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 		}),
 		"GetLibraryAlbums": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0, a1 string
-			var a2 bool
-			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+			var a2, a3 bool
+			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3); err != nil {
 				return nil, err
 			}
-			return a.GetLibraryAlbums(a0, a1, a2)
+			return a.GetLibraryAlbums(a0, a1, a2, a3)
 		}),
 		"GetAlbumTracks": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
@@ -952,19 +1006,19 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 		}),
 		"GetLibraryArtistsList": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0, a1 string
-			var a2 bool
-			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+			var a2, a3 bool
+			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3); err != nil {
 				return nil, err
 			}
-			return a.GetLibraryArtistsList(a0, a1, a2)
+			return a.GetLibraryArtistsList(a0, a1, a2, a3)
 		}),
 		"GetLibraryAlbumArtists": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0, a1 string
-			var a2 bool
-			if err := strictUnmarshal(args, &a0, &a1, &a2); err != nil {
+			var a2, a3 bool
+			if err := strictUnmarshal(args, &a0, &a1, &a2, &a3); err != nil {
 				return nil, err
 			}
-			return a.GetLibraryAlbumArtists(a0, a1, a2)
+			return a.GetLibraryAlbumArtists(a0, a1, a2, a3)
 		}),
 		"GetArtistReleases": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0, a1 string
@@ -1943,69 +1997,74 @@ func (e *argError) Error() string { return e.msg }
 
 func (a *App) serveAPI(allowlist map[string]apiHandler, cfg serveConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// POST only.
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST required", http.StatusMethodNotAllowed)
-			return
-		}
-
-		// Content-Type: exact media type check via mime.ParseMediaType.
-		ct := r.Header.Get("Content-Type")
-		mediaType, _, _ := mime.ParseMediaType(ct)
-		if mediaType != "application/json" {
-			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-
 		// Origin must match bound authority exactly.
-		if !validateOrigin(r, cfg.boundAuthority) {
+		if r.Method == http.MethodPost && !validateOrigin(r, cfg.boundAuthority) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
-
-		// Method allowlist.
-		name := strings.TrimPrefix(r.URL.Path, "/api/")
-		handler, ok := allowlist[name]
-		if !ok {
-			http.Error(w, fmt.Sprintf("unknown method %q", name), http.StatusNotFound)
-			return
-		}
-
-		// Body limit.
-		body := http.MaxBytesReader(w, r.Body, maxRequestBody)
-		defer body.Close()
-		raw, err := io.ReadAll(body)
-		if err != nil {
-			var tooLarge *http.MaxBytesError
-			if errors.As(err, &tooLarge) {
-				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-			} else {
-				// Truncated or too-slow body (ReadTimeout).
-				http.Error(w, "failed to read request body", http.StatusBadRequest)
-			}
-			return
-		}
-
-		var rawArgs []json.RawMessage
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &rawArgs); err != nil {
-				http.Error(w, "bad arguments: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-		}
-
-		result, err := handler(rawArgs)
-		if err != nil {
-			if _, isArg := err.(*argError); isArg {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-			} else {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(result)
+		serveAPICall(w, r, allowlist)
 	}
+}
+
+// serveAPICall runs one POST /api/<Method> call against an allowlist. The
+// caller has already authenticated the request and checked its origin.
+func serveAPICall(w http.ResponseWriter, r *http.Request, allowlist map[string]apiHandler) {
+	// POST only.
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Content-Type: exact media type check via mime.ParseMediaType.
+	ct := r.Header.Get("Content-Type")
+	mediaType, _, _ := mime.ParseMediaType(ct)
+	if mediaType != "application/json" {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	// Method allowlist.
+	name := strings.TrimPrefix(r.URL.Path, "/api/")
+	handler, ok := allowlist[name]
+	if !ok {
+		http.Error(w, fmt.Sprintf("unknown method %q", name), http.StatusNotFound)
+		return
+	}
+
+	// Body limit.
+	body := http.MaxBytesReader(w, r.Body, maxRequestBody)
+	defer body.Close()
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+		} else {
+			// Truncated or too-slow body (ReadTimeout).
+			http.Error(w, "failed to read request body", http.StatusBadRequest)
+		}
+		return
+	}
+
+	var rawArgs []json.RawMessage
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &rawArgs); err != nil {
+			http.Error(w, "bad arguments: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	result, err := handler(rawArgs)
+	if err != nil {
+		if _, isArg := err.(*argError); isArg {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
 }
 
 // ---------------------------------------------------------------------------

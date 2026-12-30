@@ -86,7 +86,7 @@ func newWatchFixture(t *testing.T, recursive bool) *watchFixture {
 	refreshWatches(f.w)
 	f.playlst = newPlaylist(t)
 	ids := TrackIDsForPaths([]string{filepath.Join(f.album, "CD2", "03.flac")})
-	if _, err := AddTracksToPlaylist(f.playlst, ids); err != nil || len(ids) != 1 {
+	if _, err := AddTracksToPlaylist(LocalPerson, f.playlst, ids); err != nil || len(ids) != 1 {
 		t.Fatalf("playlist setup: %v %v", ids, err)
 	}
 	return f
@@ -170,7 +170,7 @@ func (f *watchFixture) expectWatches(watched, unwatched []string) {
 
 func (f *watchFixture) playlistLen() int {
 	f.t.Helper()
-	tracks, err := GetPlaylistTracks(f.playlst)
+	tracks, err := GetPlaylistTracks(LocalPerson, f.playlst)
 	if err != nil {
 		f.t.Fatal(err)
 	}

@@ -58,7 +58,7 @@ func loadStoredSnapshot(t *testing.T, spotifyID string) (storedSnapshot, bool) {
 
 func TestPersistPlaylistSnapshotReplacesAtomically(t *testing.T) {
 	openTestLibrary(t)
-	first, err := persistPlaylistSnapshot("PL1", "https://open.spotify.com/playlist/PL1", "Old", "me", "", snapshotRefs("a", 3), 1, true)
+	first, err := persistPlaylistSnapshot(LocalPerson, "PL1", "https://open.spotify.com/playlist/PL1", "Old", "me", "", snapshotRefs("a", 3), 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestPersistPlaylistSnapshotReplacesAtomically(t *testing.T) {
 	}
 	// A browse-cache refresh with fewer tracks replaces the list entirely
 	// and keeps the explicit pin.
-	second, err := persistPlaylistSnapshot("PL1", "https://open.spotify.com/playlist/PL1", "New", "me", "", snapshotRefs("b", 2), 2, false)
+	second, err := persistPlaylistSnapshot(LocalPerson, "PL1", "https://open.spotify.com/playlist/PL1", "New", "me", "", snapshotRefs("b", 2), 2, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,13 +112,13 @@ func TestPersistPlaylistSnapshotFailureKeepsPreviousSnapshot(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			openTestLibrary(t)
-			if _, err := persistPlaylistSnapshot("PL1", "u1", "Old", "me", "", snapshotRefs("a", 3), 1, false); err != nil {
+			if _, err := persistPlaylistSnapshot(LocalPerson, "PL1", "u1", "Old", "me", "", snapshotRefs("a", 3), 1, false); err != nil {
 				t.Fatal(err)
 			}
 			before, _ := loadStoredSnapshot(t, "PL1")
 			mustExec(t, libDB, tc.inject)
 
-			got, err := persistPlaylistSnapshot("PL1", "u2", "New", "me", "", snapshotRefs("b", 4), 4, true)
+			got, err := persistPlaylistSnapshot(LocalPerson, "PL1", "u2", "New", "me", "", snapshotRefs("b", 4), 4, true)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want one mentioning %q", err, tc.want)
 			}
@@ -133,7 +133,7 @@ func TestPersistPlaylistSnapshotFailureKeepsPreviousSnapshot(t *testing.T) {
 			// The connection is clean afterwards (not stuck inside the
 			// failed transaction): a later save succeeds and commits.
 			mustExec(t, libDB, "DROP TRIGGER inject_fail")
-			if _, err := persistPlaylistSnapshot("PL1", "u3", "Later", "me", "", snapshotRefs("c", 2), 0, false); err != nil {
+			if _, err := persistPlaylistSnapshot(LocalPerson, "PL1", "u3", "Later", "me", "", snapshotRefs("c", 2), 0, false); err != nil {
 				t.Fatalf("save after failure: %v", err)
 			}
 			later, _ := loadStoredSnapshot(t, "PL1")
@@ -150,7 +150,7 @@ func TestPersistPlaylistSnapshotFailureLeavesNoNewParent(t *testing.T) {
 	openTestLibrary(t)
 	mustExec(t, libDB, `CREATE TRIGGER inject_fail BEFORE INSERT ON synced_playlist_tracks
 		BEGIN SELECT RAISE(ABORT, 'injected failure'); END`)
-	if _, err := persistPlaylistSnapshot("PL9", "u", "Fresh", "me", "", snapshotRefs("a", 2), 0, true); err == nil {
+	if _, err := persistPlaylistSnapshot(LocalPerson, "PL9", "u", "Fresh", "me", "", snapshotRefs("a", 2), 0, true); err == nil {
 		t.Fatal("expected an error")
 	}
 	if _, ok := loadStoredSnapshot(t, "PL9"); ok {

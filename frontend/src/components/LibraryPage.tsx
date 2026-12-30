@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import {
     Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from "@/components/ui/dialog";
-import { FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Link2, Sparkles, Copy, Tags } from "lucide-react";
+import { Bookmark, FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Link2, Sparkles, Copy, Tags } from "lucide-react";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent } from "@/components/ui/context-menu";
 import {
     ScanLibraryFolder, RescanLibrary, GetLibraryAlbums, GetAlbumTracks, GetArtistReleases, GetLibraryArtistsList,
@@ -21,16 +21,20 @@ import {
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
     AuditLibraryGenres, RepairLibraryGenres,
 } from "../../wailsjs/go/main/App";
-import { goToPage, openSpotifyPlaylistView, takePendingLibraryRoute } from "@/lib/page-links";
+import { goToPage, openSpotifyPlaylistView, PLAYLISTS_CHANGED, takePendingLibraryRoute } from "@/lib/page-links";
 import { AlbumGrid, SelectBox } from "@/components/AlbumGrid";
 import { ArtistPage } from "@/components/ArtistPage";
 import { ArtistCover, Cover, QualityStamp } from "@/components/LibraryArt";
 import type { PageType } from "@/components/Sidebar";
 import { bustArt, enrichAttempted } from "@/lib/art";
 import { backend } from "../../wailsjs/go/models";
-import { EventsOn } from "../../wailsjs/runtime/runtime";
+import { NameDialog } from "@/components/NameDialog";
+import { PLAYLIST_LINK, type NamePrompt } from "@/lib/name-prompt";
+import { ClipboardGetText, EventsOn } from "../../wailsjs/runtime/runtime";
 import { playQueue, addToQueue, toPlayerTrack } from "@/lib/player";
 import { useServeCapabilities } from "@/lib/serve-mode";
+import { getHome } from "@/lib/home";
+import { canDeleteMusic, useMyLibrary, type MyLibrary } from "@/lib/my-library";
 import { ArtEditGate } from "@/components/ArtEditGate";
 import { getSettings, saveSettings, settingsErrorMessage } from "@/lib/settings";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
@@ -145,6 +149,9 @@ let savedNav: { stack: Route[]; activeRootId: string; search: string } | null = 
 
 export function LibraryPage() {
     const serveCaps = useServeCapabilities();
+    const myLibrary = useMyLibrary();
+    const mine = myLibrary?.mine ?? false;
+    const canDelete = canDeleteMusic();
     const [stack, setStack] = useState<Route[]>(() => savedNav?.stack ?? [orderedPillList()[0].root]);
     const [pills, setPills] = useState<Pill[]>(() => orderedPillList());
     const dragPill = useRef<string | null>(null);
@@ -233,7 +240,7 @@ export function LibraryPage() {
     const [editArtist, setEditArtist] = useState<string | null>(null);
     const [matchArtist, setMatchArtist] = useState<string | null>(null);
     const [artBust, setArtBust] = useState(0);
-    const [nameDialog, setNameDialog] = useState<{ title: string; value: string; submit: (v: string) => void } | null>(null);
+    const [nameDialog, setNameDialog] = useState<NamePrompt | null>(null);
 
     // What's typed in the filter box, and what the list is filtered by a moment later.
     const [searchText, setSearchText] = useState(savedNav?.search ?? "");
@@ -287,7 +294,9 @@ export function LibraryPage() {
             const r: Route | null = takePendingLibraryRoute();
             if (r) {
                 // Opened from another page, it replaces whatever was drilled into.
-                setStack((s) => [...("from" in r && r.from ? s.slice(0, 1) : s), r]);
+                // Asked for again while it is open, it stays as it is.
+                const id = (x: Route) => (x.kind === "artist" ? `artist ${x.name}` : x.kind === "album" ? `album ${x.album.id}` : "");
+                setStack((s) => (id(s[s.length - 1]) === id(r) ? s : [...("from" in r && r.from ? s.slice(0, 1) : s), r]));
             }
         };
         consume();
@@ -411,6 +420,15 @@ export function LibraryPage() {
         finally { setDeleting(false); }
     };
 
+    // In "Mine" these remove, in "Everything" they add: what a list offers is
+    // always the change that makes sense for what it shows.
+    const saveAll = async (ids: Promise<number[]>) => {
+        try { await myLibrary?.save((await ids) || [], !mine); clearSel(); }
+        catch (e) { toast.error(`${e}`); }
+    };
+    const selectedTrackIDs = async () => selKind === "albums" ? TrackIDsForAlbums([...sel])
+        : selKind === "artists" ? TrackIDsForArtists([...sel]) : [...sel].map(Number);
+
     const primaryArtist = (t: Track) =>
         (t.artists || []).find((a) => a.role === "primary")?.name
         || (t.artists || [])[0]?.name
@@ -435,6 +453,7 @@ export function LibraryPage() {
             case "credits": setCreditsTrack(t); break;
             case "addtoplaylist": if (arg) addToPlaylist(arg, [t.id]); break;
             case "newplaylist": newPlaylist([t.id]); break;
+            case "save": void myLibrary?.save([t.id], !myLibrary.has([t.id])); break;
             case "removefromplaylist":
                 if (arg) RemoveTrackFromPlaylist(arg, t.id).then(() => { toast.success("Removed from playlist"); load(); loadPlaylists(); }).catch((e) => toast.error(`${e}`));
                 break;
@@ -458,7 +477,7 @@ export function LibraryPage() {
     };
     const goArtist = (name: string) => { if (name) push({ kind: "artist", name }); };
 
-    const loadStats = useCallback(async () => { try { setStats(await GetLibraryStats()); } catch { /* */ } }, []);
+    const loadStats = useCallback(async () => { try { setStats(await GetLibraryStats(mine)); } catch { /* */ } }, [mine]);
 
     // Only navigating shows the spinner: a refresh (a download landing, an edit)
     // swaps the new data in without closing what's open. A slower, older load
@@ -472,12 +491,12 @@ export function LibraryPage() {
         };
         if (navigating) setLoading(true);
         try {
-            if (route.kind === "albums") await put(setAlbums, GetLibraryAlbums(search, "name", false));
-            else if (route.kind === "artists") await put(setArtists, GetLibraryArtistsList(search, "name", false));
-            else if (route.kind === "albumartists") await put(setArtists, GetLibraryAlbumArtists(search, "name", false));
+            if (route.kind === "albums") await put(setAlbums, GetLibraryAlbums(search, "name", false, mine));
+            else if (route.kind === "artists") await put(setArtists, GetLibraryArtistsList(search, "name", false, mine));
+            else if (route.kind === "albumartists") await put(setArtists, GetLibraryAlbumArtists(search, "name", false, mine));
             else if (route.kind === "genres" || route.kind === "years") {
                 // Genres A–Z; years newest first.
-                await put(setFacets, GetLibraryFacets(route.kind === "genres" ? "genre" : "year").then((f) => [...f].sort((a, b) => route.kind === "years"
+                await put(setFacets, GetLibraryFacets(route.kind === "genres" ? "genre" : "year", mine).then((f) => [...f].sort((a, b) => route.kind === "years"
                     ? b.value.localeCompare(a.value)
                     : a.value.localeCompare(b.value))));
             } else if (route.kind === "songs") {
@@ -485,7 +504,7 @@ export function LibraryPage() {
                     search, filters: route.filters || {},
                     sort: route.sort || "title",
                     desc: route.desc || false,
-                    limit: 2000, offset: 0,
+                    limit: 2000, offset: 0, mine,
                 } as unknown as backend.LibraryQuery));
             } else if (route.kind === "artist") {
                 const name = route.name;
@@ -499,10 +518,16 @@ export function LibraryPage() {
             else if (route.kind === "playlist") await put(setPlaylistTracks, GetPlaylistTracks(route.playlist.id));
         } catch (e) { toast.error(`${e}`); }
         finally { if (seq === loadSeq.current) setLoading(false); }
-    }, [stack, search]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [stack, search, mine]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const loadPlaylists = useCallback(async () => { try { setPlaylists(await GetPlaylists()); } catch { /* */ } }, []);
-    useEffect(() => { loadPlaylists(); }, [loadPlaylists]);
+    useEffect(() => {
+        void loadPlaylists();
+        // The player adds songs to playlists too.
+        const changed = () => { void loadPlaylists(); if (route.kind === "playlist" || route.kind === "playlists") void load(); };
+        window.addEventListener(PLAYLISTS_CHANGED, changed);
+        return () => window.removeEventListener(PLAYLISTS_CHANGED, changed);
+    }, [loadPlaylists, load, route.kind]);
 
     const addToPlaylist = async (playlistID: number, trackIDs: number[]) => {
         try {
@@ -522,10 +547,14 @@ export function LibraryPage() {
             } catch (e) { toast.error(`${e}`); }
         },
     });
-    const syncPlaylistPrompt = () => setNameDialog({
-        title: "Sync Spotify playlist", value: "",
+    const syncPlaylistPrompt = async () => setNameDialog({
+        title: "Sync a Spotify playlist",
+        // A link that was just copied is filled in already.
+        value: await ClipboardGetText().then((t) => (PLAYLIST_LINK.test(t || "") ? t.trim() : "")).catch(() => ""),
+        link: true,
         submit: async (url) => {
             try {
+                toast.info("Fetching the playlist from Spotify…");
                 const p = await SyncSpotifyPlaylist(url);
                 toast.success(`"${p.name}" synced`);
                 try { setSyncedPls(await ListSyncedPlaylists() || []); } catch { /* */ }
@@ -655,7 +684,7 @@ export function LibraryPage() {
         if (enrichRunning.current) return;
         enrichRunning.current = true;
         try {
-            const artists = await GetLibraryArtistsList("", "name", false);
+            const artists = await GetLibraryArtistsList("", "name", false, false);
             const names = (artists || []).map((a) => a.name).filter(Boolean);
             if (names.length === 0) { toast.info("No artists in the library yet"); return; }
             setEnrichProgress({ done: 0, total: names.length });
@@ -761,9 +790,19 @@ export function LibraryPage() {
     return (
         <div className="flex flex-col h-full bg-background text-foreground relative">
             <div className="flex items-center gap-3 px-6 pt-5 pb-3">
-                <h1 className="text-2xl font-bold tracking-tight">Your Library</h1>
+                <h1 className="shrink-0 whitespace-nowrap text-2xl font-bold tracking-tight">{myLibrary ? (mine ? "My library" : "Everything") : "Your Library"}</h1>
+                {myLibrary && (
+                    <div role="group" aria-label="Which music to show" className="flex rounded-full bg-secondary p-0.5 text-xs font-medium">
+                        {([[true, "Mine"], [false, "Everything"]] as const).map(([value, label]) => (
+                            <button key={label} type="button" aria-pressed={mine === value} onClick={() => myLibrary.setMine(value)}
+                                className={`rounded-full px-3 py-1 transition ${mine === value ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}>
+                                {label}
+                            </button>
+                        ))}
+                    </div>
+                )}
                 {stats && (
-                    <span className="hidden text-xs text-muted-foreground mt-1 sm:inline">
+                    <span className="hidden min-w-0 truncate text-xs text-muted-foreground mt-1 sm:inline">
                         {plural(stats.tracks, "song")} · {plural(stats.albums, "album")} · {plural(stats.artists, "artist")}
                     </span>
                 )}
@@ -820,7 +859,7 @@ export function LibraryPage() {
 
             {stack.length > 1 && (
                 <div className="px-6 pb-2 flex items-center gap-1 text-sm">
-                    <button onClick={back} className="mr-1 text-muted-foreground hover:text-foreground"><ArrowLeft className="h-4 w-4" /></button>
+                    <Button variant="secondary" size="sm" className="mr-2 rounded-full" onClick={back}><ArrowLeft className="h-4 w-4" /> Back</Button>
                     {stack.map((r, i) => (
                         <Fragment key={i}>
                             {i > 0 && <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}
@@ -837,13 +876,15 @@ export function LibraryPage() {
                 {loading && <div className="flex items-center gap-2 text-sm text-muted-foreground py-6"><Spinner className="h-4 w-4" /> Loading…</div>}
 
                 {!loading && route.kind === "albums" && (
-                    albums.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} /> :
-                        <AlbumGrid albums={albums} onOpen={(a) => push({ kind: "album", album: a })} onArtist={goArtist} onEdit={editAlbumMeta} onDelete={deleteAlbum} onRefresh={refreshAlbum}
+                    albums.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} onShowAll={myLibrary && mine && stats?.tracks === 0 ? () => myLibrary.setMine(false) : undefined} /> :
+                        <AlbumGrid albums={albums} onOpen={(a) => push({ kind: "album", album: a })} onArtist={goArtist} onEdit={editAlbumMeta} onDelete={canDelete ? deleteAlbum : undefined} onRefresh={refreshAlbum}
+                            saveLabel={myLibrary ? (mine ? "Remove from My library" : "Add to My library") : undefined}
+                            onSave={(a) => void saveAll(TrackIDsForAlbums([a.id]))}
                             selectedKeys={sel} onSelect={(i, e) => selectAt("albums", albums.map((a) => a.id), i, e)} onToggle={(key) => toggleOne("albums", key)} />
                 )}
 
                 {!loading && (route.kind === "artists" || route.kind === "albumartists") && (
-                    artists.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} /> :
+                    artists.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} onShowAll={myLibrary && mine && stats?.tracks === 0 ? () => myLibrary.setMine(false) : undefined} /> :
                         <div className="grid gap-4" style={{ gridTemplateColumns: GRID }}>
                             {artists.map((a, i) => (
                                 <ContextMenu key={a.name}>
@@ -859,12 +900,15 @@ export function LibraryPage() {
                                         <ContextMenuItem onSelect={() => push({ kind: "artist", name: a.name })}><User className="h-4 w-4 mr-2" /> Go to artist</ContextMenuItem>
                                         <ContextMenuItem onSelect={() => push({ kind: "songs", filters: { artist: a.name }, label: a.name })}><ListMusic className="h-4 w-4 mr-2" /> View all songs</ContextMenuItem>
                                         <ContextMenuItem onSelect={() => void queueArtistTracks(a.name)}><ListEnd className="h-4 w-4 mr-2" /> Add to queue</ContextMenuItem>
+                                        {myLibrary && <ContextMenuItem onSelect={() => void saveAll(TrackIDsForArtists([a.name]))}><Bookmark className="h-4 w-4 mr-2" /> {mine ? "Remove from My library" : "Add to My library"}</ContextMenuItem>}
                                         <ContextMenuSeparator />
                                         <ContextMenuItem onSelect={() => setEditArtist(a.name)}><Pencil className="h-4 w-4 mr-2" /> Edit artist metadata</ContextMenuItem>
                                         <ContextMenuItem onSelect={() => setMatchArtist(a.name)}><Link2 className="h-4 w-4 mr-2" /> Fix match…</ContextMenuItem>
                                         <ContextMenuItem onSelect={() => void refreshArtistTracks(a.name)}><RefreshCw className="h-4 w-4 mr-2" /> Refresh metadata</ContextMenuItem>
-                                        <ContextMenuSeparator />
-                                        <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => void deleteArtist(a.name)}><Trash2 className="h-4 w-4 mr-2" /> Delete from library</ContextMenuItem>
+                                        {canDelete && <>
+                                            <ContextMenuSeparator />
+                                            <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => void deleteArtist(a.name)}><Trash2 className="h-4 w-4 mr-2" /> Delete from library</ContextMenuItem>
+                                        </>}
                                     </ContextMenuContent>
                                 </ContextMenu>
                             ))}
@@ -872,8 +916,8 @@ export function LibraryPage() {
                 )}
 
                 {!loading && route.kind === "songs" && (
-                    songs.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} /> :
-                        <SongList tracks={songs} onAction={handleTrackAction} playlists={playlists}
+                    songs.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} onShowAll={myLibrary && mine && stats?.tracks === 0 ? () => myLibrary.setMine(false) : undefined} /> :
+                        <SongList myLibrary={myLibrary} tracks={songs} onAction={handleTrackAction} playlists={playlists}
                             selectedKeys={sel} onRowClick={(i, e) => selectAt("songs", songs.map((t) => String(t.id)), i, e)}
                             onPlay={(i) => playQueue(songs.map(toPlayerTrack), i)} />
                 )}
@@ -955,14 +999,14 @@ export function LibraryPage() {
                         </div>
                         {playlistTracks.length === 0
                             ? <div className="text-sm text-muted-foreground">Empty playlist — right-click any song and use <b>Add to playlist</b>.</div>
-                            : <SongList tracks={playlistTracks} onAction={handleTrackAction} playlists={playlists} playlistId={route.playlist.id}
+                            : <SongList myLibrary={myLibrary} tracks={playlistTracks} onAction={handleTrackAction} playlists={playlists} playlistId={route.playlist.id}
                                 selectedKeys={sel} onRowClick={(i, e) => selectAt("songs", playlistTracks.map((t) => String(t.id)), i, e)}
                                 onPlay={(i) => playQueue(playlistTracks.map(toPlayerTrack), i)} />}
                     </div>
                 )}
 
                 {!loading && (route.kind === "genres" || route.kind === "years") && (
-                    facets.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} /> :
+                    facets.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} onShowAll={myLibrary && mine && stats?.tracks === 0 ? () => myLibrary.setMine(false) : undefined} /> :
                         <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill,minmax(min(160px,45%),1fr))" }}>
                             {facets.map((f) => {
                                 const field = route.kind === "genres" ? "genre" : "year";
@@ -1006,12 +1050,21 @@ export function LibraryPage() {
                                         </span>
                                     )}
                                 </div>
-                                <Button variant="secondary" size="sm" className="mt-3" onClick={() => editAlbumMeta(route.album)}>
-                                    <Pencil className="h-4 w-4 mr-1.5" /> Edit album
-                                </Button>
+                                <div className="mt-3 flex gap-2">
+                                    {myLibrary && (() => {
+                                        const ids = albumTracks.map((t) => t.id);
+                                        const has = myLibrary.has(ids);
+                                        return (<Button variant={has ? "secondary" : "default"} size="sm" onClick={() => void myLibrary.save(ids, !has)}>
+                                            <Bookmark className={`h-4 w-4 mr-1.5 ${has ? "fill-current" : ""}`} /> {has ? "In My library" : "Add to My library"}
+                                        </Button>);
+                                    })()}
+                                    <Button variant="secondary" size="sm" onClick={() => editAlbumMeta(route.album)}>
+                                        <Pencil className="h-4 w-4 mr-1.5" /> Edit album
+                                    </Button>
+                                </div>
                             </div>
                         </div>
-                        <SongList tracks={albumTracks} numbered onAction={handleTrackAction} playlists={playlists}
+                        <SongList myLibrary={myLibrary} tracks={albumTracks} numbered onAction={handleTrackAction} playlists={playlists}
                             selectedKeys={sel} onRowClick={(i, e) => selectAt("songs", albumTracks.map((t) => String(t.id)), i, e)}
                             onPlay={(i) => playQueue(albumTracks.map(toPlayerTrack), i)} />
                     </div>
@@ -1030,7 +1083,8 @@ export function LibraryPage() {
                     <span className="text-sm font-medium px-2">{sel.size} {selKind === "albums" ? "album" : selKind === "artists" ? "artist" : "song"}{sel.size === 1 ? "" : "s"} selected</span>
                     <Button size="sm" onClick={openBulkEdit}><Pencil className="h-4 w-4 mr-1.5" /> Edit metadata</Button>
                     {selKind === "songs" && <Button size="sm" variant="secondary" onClick={() => newPlaylist([...sel].map(Number))}>Add to playlist</Button>}
-                    <Button size="sm" variant="destructive" onClick={openDeleteSelection}><Trash2 className="h-4 w-4 mr-1.5" /> Delete</Button>
+                    {myLibrary && <Button size="sm" variant="secondary" onClick={() => void saveAll(selectedTrackIDs())}><Bookmark className="h-4 w-4 mr-1.5" /> {mine ? "Remove from My library" : "Add to My library"}</Button>}
+                    {canDelete && <Button size="sm" variant="destructive" onClick={openDeleteSelection}><Trash2 className="h-4 w-4 mr-1.5" /> Delete</Button>}
                     <button onClick={clearSel} className="h-7 w-7 rounded-full hover:bg-accent flex items-center justify-center text-muted-foreground hover:text-foreground"><X className="h-4 w-4" /></button>
                 </div>
             )}
@@ -1040,7 +1094,7 @@ export function LibraryPage() {
                         <DialogTitle>Delete from library?</DialogTitle>
                         <DialogDescription>
                             {confirmDelete?.label} will be removed from the library and the files
-                            will be permanently deleted from disk. This can't be undone.
+                            will be permanently deleted{getHome() ? " for everyone at home" : " from disk"}. This can't be undone.
                         </DialogDescription>
                     </DialogHeader>
                     <DialogFooter>
@@ -1130,7 +1184,12 @@ function TrackInfoDialog({ trackId, onClose }: { trackId: number | null; onClose
 // every Library mount.
 let enrichRetryRan = false;
 
-function Empty({ onOpen }: { onOpen: () => void }) {
+function Empty({ onOpen, onShowAll }: { onOpen: () => void; onShowAll?: () => void }) {
+    if (onShowAll) return (
+        <div className="py-16 text-center text-sm text-muted-foreground">
+            Your own library is empty. What you download joins it, and you can add songs from <button onClick={onShowAll} className="text-primary hover:underline font-medium">everything at home</button>.
+        </div>
+    );
     return (
         <div className="py-16 text-center text-sm text-muted-foreground">
             Nothing here yet. <button onClick={onOpen} className="text-primary hover:underline font-medium">Add a folder</button> to build your library.
@@ -1138,7 +1197,8 @@ function Empty({ onOpen }: { onOpen: () => void }) {
     );
 }
 
-function SongList({ tracks, numbered, onAction, onPlay, playlists, playlistId, selectedKeys, onRowClick }: {
+function SongList({ myLibrary, tracks, numbered, onAction, onPlay, playlists, playlistId, selectedKeys, onRowClick }: {
+    myLibrary: MyLibrary | null;
     tracks: Track[]; numbered?: boolean;
     onAction: (action: string, t: Track, arg?: number) => void;
     // Play context: the parent passes the exact list it renders, so pressing
@@ -1192,6 +1252,7 @@ function SongList({ tracks, numbered, onAction, onPlay, playlists, playlistId, s
             <ContextMenuContent className="w-52">
                 <ContextMenuItem onSelect={() => onPlay(i)}><Play className="h-4 w-4 mr-2" /> Play</ContextMenuItem>
                 <ContextMenuItem onSelect={() => onAction("queue", t)}><ListEnd className="h-4 w-4 mr-2" /> Add to queue</ContextMenuItem>
+                {myLibrary && <ContextMenuItem onSelect={() => onAction("save", t)}><Bookmark className="h-4 w-4 mr-2" /> {myLibrary.has([t.id]) ? "Remove from My library" : "Add to My library"}</ContextMenuItem>}
                 {t.borrowed && <ContextMenuItem onSelect={() => onAction("materialize", t)} title="The file lives in another album's folder — make this album a real copy (no re-download)"><Copy className="h-4 w-4 mr-2" /> Copy into this album</ContextMenuItem>}
                 <ContextMenuSeparator />
                 <ContextMenuItem onSelect={() => onAction("metadata", t)}><Pencil className="h-4 w-4 mr-2" /> Metadata</ContextMenuItem>
@@ -1213,8 +1274,10 @@ function SongList({ tracks, numbered, onAction, onPlay, playlists, playlistId, s
                 <ContextMenuItem onSelect={() => onAction("info", t)}><Info className="h-4 w-4 mr-2" /> Get info</ContextMenuItem>
                 <ContextMenuItem onSelect={() => onAction("credits", t)}><User className="h-4 w-4 mr-2" /> View credits</ContextMenuItem>
                 <ContextMenuItem onSelect={() => onAction("refresh", t)}><RefreshCw className="h-4 w-4 mr-2" /> Refresh metadata</ContextMenuItem>
-                <ContextMenuSeparator />
-                <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => onAction("delete", t)}><Trash2 className="h-4 w-4 mr-2" /> Delete from library</ContextMenuItem>
+                {canDeleteMusic() && <>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => onAction("delete", t)}><Trash2 className="h-4 w-4 mr-2" /> Delete from library</ContextMenuItem>
+                </>}
             </ContextMenuContent>
         </ContextMenu>
     );
@@ -1630,30 +1693,6 @@ function MatchDialog({ name, onClose, onMatched }: { name: string | null; onClos
                         <div className="py-6 text-center text-sm text-muted-foreground">No results</div>
                     )}
                 </div>
-            </DialogContent>
-        </Dialog>
-    );
-}
-
-function NameDialog({ data, onClose }: { data: { title: string; value: string; submit: (v: string) => void } | null; onClose: () => void }) {
-    const [value, setValue] = useState(data?.value || "");
-    // New dialog data resets the field (during render).
-    const [shownData, setShownData] = useState(data);
-    if (shownData !== data) { setShownData(data); setValue(data?.value || ""); }
-    if (!data) return null;
-    const submit = () => { const v = value.trim(); if (v) data.submit(v); onClose(); };
-    return (
-        <Dialog open={!!data} onOpenChange={(o) => !o && onClose()}>
-            <DialogContent className="max-w-sm">
-                <DialogHeader><DialogTitle>{data.title}</DialogTitle></DialogHeader>
-                <input autoFocus value={value} onChange={(e) => setValue(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
-                    placeholder="Playlist name"
-                    className="h-9 w-full rounded-md bg-muted border border-border px-3 text-sm outline-none focus:border-primary" />
-                <DialogFooter>
-                    <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
-                    <Button size="sm" onClick={submit}>Save</Button>
-                </DialogFooter>
             </DialogContent>
         </Dialog>
     );

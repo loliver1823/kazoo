@@ -437,7 +437,25 @@ func (c *SpotifyMetadataClient) processSpotifyData(ctx context.Context, raw inte
 	}
 }
 
+var spotifyTracks = newRecentLookups[apiTrackResponse](30*time.Minute, 300)
+
+// fetchTrack returns a song's details. The answer is shared with whoever else
+// asks for it within the next half hour (recentLookups).
 func (c *SpotifyMetadataClient) fetchTrack(ctx context.Context, trackID string) (*apiTrackResponse, error) {
+	track, err := spotifyTracks.get(ctx, trackID+"\x00"+c.Separator, func() (apiTrackResponse, bool, error) {
+		t, err := c.askTrack(context.WithoutCancel(ctx), trackID)
+		if err != nil {
+			return apiTrackResponse{}, false, err
+		}
+		return *t, t.ID != "", nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &track, nil
+}
+
+func (c *SpotifyMetadataClient) askTrack(ctx context.Context, trackID string) (*apiTrackResponse, error) {
 	client := NewSpotifyClient()
 	if err := client.Initialize(); err != nil {
 		return nil, fmt.Errorf("failed to initialize spotify client: %w", err)
@@ -634,6 +652,9 @@ func (c *SpotifyMetadataClient) fetchTrackComposerWithClient(ctx context.Context
 	return strings.Join(composerNames, separator), nil
 }
 
+// albumQueryHash is Spotify's persisted-query hash for getAlbum.
+const albumQueryHash = "b9bfabef66ed756e5e13f68a942deb60bd4125ec1f1be8cc42769dc0259b4b10"
+
 func (c *SpotifyMetadataClient) fetchAlbum(ctx context.Context, albumID string, callback MetadataCallback) (*apiAlbumResponse, error) {
 	client := NewSpotifyClient()
 	if err := client.Initialize(); err != nil {
@@ -662,7 +683,7 @@ func (c *SpotifyMetadataClient) fetchAlbumWithClient(ctx context.Context, client
 			"extensions": map[string]interface{}{
 				"persistedQuery": map[string]interface{}{
 					"version":    1,
-					"sha256Hash": "b9bfabef66ed756e5e13f68a942deb60bd4125ec1f1be8cc42769dc0259b4b10",
+					"sha256Hash": albumQueryHash,
 				},
 			},
 		}

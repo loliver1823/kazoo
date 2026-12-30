@@ -10,7 +10,7 @@ const api = vi.hoisted(() => ({
 }))
 vi.mock('../../../wailsjs/go/main/App', () => api)
 
-import { addOwnedMatches, EMPTY_LIBRARY, EMPTY_MATCHES, EMPTY_ONLINE, isSpotifyLink, namesMatch, rankByName, recentSearches, rememberSearch, searchOnline, type OnlineHits } from '@/lib/search'
+import { addOwnedMatches, EMPTY_LIBRARY, EMPTY_MATCHES, EMPTY_ONLINE, isSpotifyLink, namesMatch, rankByName, recentSearches, relevantTo, rememberSearch, searchOnline, type OnlineHits } from '@/lib/search'
 
 const online = (names: string[]) => ({ ...EMPTY_ONLINE, artists: names.map((name) => ({ id: name, name })) }) as unknown as OnlineHits
 
@@ -45,6 +45,23 @@ describe('owned matches', () => {
     it('leaves out owned artists that are only similar', async () => {
         const hits = await addOwnedMatches(EMPTY_LIBRARY, online(['Khruangbin', 'Gang of Youths']), { ...EMPTY_MATCHES, artists: { 'Gang of Youths': 'Gang of Youths' } } as never)
         expect(hits.artists).toEqual([])
+    })
+})
+
+describe('results by similar artists', () => {
+    const item = (name: string, artists: string) => ({ name, artists })
+    const names = (l: { name: string }[]) => l.map((x) => x.name)
+    it('are dropped when the search is an artist\'s name', () => {
+        const list = [item('Three Days Grace', 'Three Days Grace'), item('Phobia', 'Breaking Benjamin'), item('The Living End', 'The Living End'), item('Iris', 'DIAMANTE, Breaking Benjamin'), item('VSQ Performs Breaking Benjamin', 'Vitamin String Quartet')]
+        expect(names(relevantTo('breaking benjamin', 'Breaking Benjamin', list))).toEqual(['Phobia', 'Iris', 'VSQ Performs Breaking Benjamin'])
+    })
+    it('are dropped past the top few for any other search', () => {
+        const list = [...Array.from({ length: 5 }, (_, i) => item(`Top ${i}`, 'X')), item('Numb', 'Cover Band'), item('Unrelated', 'Y'), item('Faint', 'Linkin Park')]
+        expect(names(relevantTo('linkn park numb', 'Linkin Park', list)).slice(5)).toEqual(['Numb', 'Faint'])
+    })
+    it('stay when there is nothing to compare with', () => {
+        expect(relevantTo('!!!', '!!!', [item('A', 'B')])).toHaveLength(1)
+        expect(relevantTo('abc', undefined, [item('A', 'B')])).toHaveLength(1)
     })
 })
 

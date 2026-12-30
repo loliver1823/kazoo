@@ -47,18 +47,23 @@ const dabDefaultBaseURL = "https://dabmusic.xyz"
 var dabBaseURL = dabDefaultBaseURL
 
 const (
-	dabLookupTimeout  = 10 * time.Second
+	// A working gateway answers well within this. A song waits this long when
+	// it is down, so each failed check doubles the time until the next one.
+	dabLookupTimeout  = 4 * time.Second
 	dabBreakerTimeout = 5 * time.Minute
+	dabBreakerLongest = 80 * time.Minute
 )
 
 var dabCircuit = struct {
 	sync.Mutex
 	until time.Time
+	pause time.Duration // the last pause; zero while it works
 }{}
 
 // The browserless gateways should fail quickly without becoming a queue-wide
-// cooldown. One unhealthy DAB response buys five minutes for Arcod and Zarz,
-// then a single new lookup tests whether DAB has recovered.
+// cooldown. One unhealthy DAB response buys five minutes for Arcod and Zarz
+// (longer when it keeps failing), then a single new lookup tests whether DAB
+// has recovered.
 func (q *QobuzDownloader) getQobuzDABDownloadURL(trackID int64, quality string) (string, error) {
 	dabCircuit.Lock()
 	if time.Now().Before(dabCircuit.until) {
@@ -69,7 +74,12 @@ func (q *QobuzDownloader) getQobuzDABDownloadURL(trackID int64, quality string) 
 	streamURL, err := q.resolveQobuzDABDownloadURL(trackID, quality)
 	if err != nil && !IsDownloadCancelledError(err) {
 		dabCircuit.Lock()
-		dabCircuit.until = time.Now().Add(dabBreakerTimeout)
+		dabCircuit.pause = min(max(dabBreakerTimeout, 2*dabCircuit.pause), dabBreakerLongest)
+		dabCircuit.until = time.Now().Add(dabCircuit.pause)
+		dabCircuit.Unlock()
+	} else if err == nil {
+		dabCircuit.Lock()
+		dabCircuit.pause = 0
 		dabCircuit.Unlock()
 	}
 	return streamURL, err

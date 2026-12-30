@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,12 +57,22 @@ func GetSpotifyTrackIdentifiersDirect(spotifyTrackID string) (SpotifyTrackIdenti
 	return getSpotifyTrackIdentifiers(&http.Client{Timeout: 30 * time.Second}, spotifyTrackID)
 }
 
+// spotifyIdentifiers remembers complete answers only: one without a UPC may
+// have it the next time.
+var spotifyIdentifiers = newRecentLookups[SpotifyTrackIdentifiers](30*time.Minute, 500)
+
 func getSpotifyTrackIdentifiers(httpClient *http.Client, spotifyTrackID string) (SpotifyTrackIdentifiers, error) {
 	normalizedTrackID, err := extractSpotifyTrackID(spotifyTrackID)
 	if err != nil {
 		return SpotifyTrackIdentifiers{}, err
 	}
+	return spotifyIdentifiers.get(context.Background(), normalizedTrackID, func() (SpotifyTrackIdentifiers, bool, error) {
+		identifiers, err := askSpotifyTrackIdentifiers(httpClient, normalizedTrackID)
+		return identifiers, identifiers.ISRC != "" && identifiers.UPC != "", err
+	})
+}
 
+func askSpotifyTrackIdentifiers(httpClient *http.Client, normalizedTrackID string) (SpotifyTrackIdentifiers, error) {
 	identifiers := SpotifyTrackIdentifiers{}
 
 	cachedISRC, err := GetCachedISRC(normalizedTrackID)

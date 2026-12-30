@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { BackBar } from "@/components/BackBar";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { ArrowLeft, Check, Disc3, Download, Link2, ListMusic, Play, Plus, RefreshCw, Trash2, User } from "lucide-react";
+import { Check, Disc3, Download, Link2, ListMusic, Play, Plus, RefreshCw, Trash2, User } from "lucide-react";
 import {
     SyncSpotifyPlaylist, ListSyncedPlaylists, GetSyncedPlaylistDetail,
     ResyncSyncedPlaylist, RemoveSyncedPlaylist, OpenSpotifyPlaylist, SetPlaylistSynced,
@@ -205,6 +206,15 @@ export function PlaylistSyncPage() {
         );
     };
 
+    const leave = () => {
+        setDetail(null);
+        setLoadingDetail(false);
+        if (fromExternal) {
+            setFromExternal(false);
+            window.dispatchEvent(new CustomEvent("kazoo:playlist-sync-back"));
+        }
+    };
+
     // ---- Detail: a normal playlist page; missing tracks are dulled out ----
     if (detail) {
         const p = detail.playlist;
@@ -213,23 +223,11 @@ export function PlaylistSyncPage() {
         const libTracks = detail.matches.filter((m) => m.local).map((m) => toPlayerTrack(m.local!));
         let libIdx = -1;
         return (
-            <div className="h-full overflow-y-auto">
+            <div>
                 <div className="p-6 pb-24">
-                    <button
-                        type="button"
-                        className="text-sm text-muted-foreground hover:text-foreground transition-colors cursor-pointer flex items-center gap-1 mb-5"
-                        onClick={() => {
-                            setDetail(null);
-                            if (fromExternal) {
-                                setFromExternal(false);
-                                window.dispatchEvent(new CustomEvent("kazoo:playlist-sync-back"));
-                            }
-                        }}
-                    >
-                        <ArrowLeft className="h-4 w-4" /> {fromExternal ? "Back" : "Synced playlists"}
-                    </button>
+                    <BackBar label={fromExternal ? "Back" : "Synced playlists"} onBack={leave} />
 
-                    <div className="flex items-end gap-6 mb-7">
+                    <div className="mt-5 flex items-end gap-6 mb-7">
                         {p.cover
                             ? <img src={p.cover} alt="" className="h-48 w-48 rounded-lg object-cover shadow-xl shrink-0" />
                             : <div className="h-48 w-48 rounded-lg bg-muted shrink-0 flex items-center justify-center shadow-xl"><ListMusic className="h-14 w-14 text-muted-foreground" /></div>}
@@ -369,6 +367,15 @@ export function PlaylistSyncPage() {
                         onApplied={() => { GetSyncedPlaylistDetail(p.id).then(setDetail).catch(() => { }); loadList(); }}
                     />
                 )}
+            </div>
+        );
+    }
+
+    if (fromExternal && loadingDetail) {
+        return (
+            <div className="p-6">
+                <BackBar onBack={leave} />
+                <div className="flex items-center justify-center gap-2 py-16 text-muted-foreground" role="status"><Spinner /> Loading playlist…</div>
             </div>
         );
     }

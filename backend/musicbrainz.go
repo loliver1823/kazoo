@@ -2,6 +2,7 @@ package backend
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +26,8 @@ const (
 	musicBrainzMinRequestInterval    = 1100 * time.Millisecond
 	musicBrainzThrottleCooldownOn503 = 5 * time.Second
 	musicBrainzStatusCheckSkipWindow = 5 * time.Minute
+	// Long enough that a download does not repeat the lookup made ahead of it.
+	musicBrainzNoGenreWindow = 2 * time.Minute
 )
 
 type musicBrainzStatusError struct {
@@ -35,6 +38,8 @@ func (e *musicBrainzStatusError) Error() string {
 	return fmt.Sprintf("MusicBrainz API returned status: %d", e.StatusCode)
 }
 
+var errNoMusicBrainzGenre = errors.New("no genre tags found in MusicBrainz")
+
 type musicBrainzInflightCall struct {
 	done   chan struct{}
 	result Metadata
@@ -43,6 +48,7 @@ type musicBrainzInflightCall struct {
 
 var (
 	musicBrainzCache      sync.Map
+	musicBrainzNoGenre    sync.Map // cache key -> when no genre was found
 	musicBrainzInflightMu sync.Mutex
 	musicBrainzInflight   = make(map[string]*musicBrainzInflightCall)
 
@@ -531,6 +537,9 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 	if cached, ok := musicBrainzCache.Load(cacheKey); ok {
 		return cached.(Metadata), nil
 	}
+	if at, ok := musicBrainzNoGenre.Load(cacheKey); ok && time.Since(at.(time.Time)) < musicBrainzNoGenreWindow {
+		return meta, errNoMusicBrainzGenre
+	}
 
 	if ShouldSkipMusicBrainzMetadataFetch() {
 		resultErr = fmt.Errorf("skipping MusicBrainz lookup because the latest status check reported offline")
@@ -613,7 +622,8 @@ func FetchMusicBrainzMetadata(isrc, title, artist, album string, useSingleGenre 
 	meta.Genre = formatGenreTags(tags, useSingleGenre)
 
 	if meta.Genre == "" {
-		resultErr = fmt.Errorf("no genre tags found in MusicBrainz")
+		musicBrainzNoGenre.Store(cacheKey, time.Now())
+		resultErr = errNoMusicBrainzGenre
 		return meta, resultErr
 	}
 

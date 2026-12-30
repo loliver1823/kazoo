@@ -46,6 +46,19 @@ export async function openOnlineArtist(artist: { id: string; name: string; url: 
 export function openOnlineItem(url: string) {
     window.dispatchEvent(new CustomEvent("kazoo:fetch-url", { detail: url }));
 }
+// Opens the Search page ready to look for Spotify playlists by name.
+let playlistSearchWanted = false;
+export function openPlaylistSearch() {
+    playlistSearchWanted = true;
+    goToPage("main");
+}
+export function takePlaylistSearch(): boolean {
+    const wanted = playlistSearchWanted;
+    playlistSearchWanted = false;
+    return wanted;
+}
+// Sent when a playlist changed outside the library page.
+export const PLAYLISTS_CHANGED = "kazoo:playlists-changed";
 export function goToPage(page: PageType) {
     window.dispatchEvent(new CustomEvent("kazoo:go-page", { detail: page }));
 }

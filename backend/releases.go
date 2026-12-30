@@ -32,6 +32,17 @@ type ArtistReleaseCheck struct {
 	// Extra marks a missing release that isn't new music: remixes, live and
 	// instrumental versions, and editions of a release listed elsewhere.
 	Extra bool `json:"extra"`
+	// Missing lists the songs the library doesn't have. On an appears_on
+	// release it is only the artist's own songs that are on no release of
+	// theirs: nothing else on it is worth getting.
+	Missing []MissingSong `json:"missing,omitempty"`
+}
+
+type MissingSong struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Artists string `json:"artists"`
+	Seconds int    `json:"seconds"`
 }
 
 type ArtistCatalog struct {
@@ -49,18 +60,22 @@ const catalogFreshFor = 24 * time.Hour
 
 // catalogRelease is one release as saved in artist_catalog.
 type catalogRelease struct {
-	ID       string         `json:"id"`
-	Name     string         `json:"name"`
-	Type     string         `json:"type"`
-	Date     string         `json:"date"`
-	Cover    string         `json:"cover"`
-	URL      string         `json:"url"`
-	Total    int            `json:"total"`
-	Explicit bool           `json:"explicit,omitempty"`
-	Tracks   []catalogTrack `json:"tracks,omitempty"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Date     string `json:"date"`
+	Cover    string `json:"cover"`
+	URL      string `json:"url"`
+	Total    int    `json:"total"`
+	Explicit bool   `json:"explicit,omitempty"`
+	// Various: a compilation. Set on appears_on releases, whose Tracks are
+	// only the artist's own songs.
+	Various bool           `json:"various,omitempty"`
+	Tracks  []catalogTrack `json:"tracks,omitempty"`
 }
 
 type catalogTrack struct {
+	ID      string `json:"id,omitempty"`
 	Name    string `json:"name"`
 	Artists string `json:"artists"`
 	Seconds int    `json:"seconds"`
@@ -107,7 +122,7 @@ func GetArtistCatalog(name string, refresh bool, onPartial func(ArtistCatalog)) 
 	}
 	out.Releases = checkReleases(idx, name, list)
 	out.CheckedAt = checkedAt
-	out.Stale = time.Since(time.Unix(checkedAt, 0)) > catalogFreshFor
+	out.Stale = time.Since(time.Unix(checkedAt, 0)) > catalogFreshFor || lacksSongDetails(list)
 	return out, nil
 }
 
@@ -172,13 +187,13 @@ func fetchCatalog(spid string, onList func([]catalogRelease)) ([]catalogRelease,
 	}
 	// Releases the artist only appears on (soundtracks, compilations, other
 	// artists' albums) — the Spotify artist page's "Appears On" shelf.
-	return append(catalogReleases(payload), fetchArtistAppearsOn(spid)...), nil
+	return append(catalogReleases(payload), fetchArtistAppearsOn(ctx, spid)...), nil
 }
 
 func catalogReleases(payload ArtistDiscographyPayload) []catalogRelease {
 	tracks := map[string][]catalogTrack{}
 	for _, t := range payload.TrackList {
-		tracks[t.AlbumID] = append(tracks[t.AlbumID], catalogTrack{Name: t.Name, Artists: t.Artists, Seconds: t.DurationMS / 1000})
+		tracks[t.AlbumID] = append(tracks[t.AlbumID], catalogTrack{ID: t.SpotifyID, Name: t.Name, Artists: t.Artists, Seconds: t.DurationMS / 1000})
 	}
 	var list []catalogRelease
 	for _, a := range payload.AlbumList {
@@ -261,10 +276,66 @@ func markExtras(list []ArtistReleaseCheck) {
 	}
 }
 
+func missingSong(t catalogTrack) MissingSong {
+	return MissingSong{ID: t.ID, Name: t.Name, Artists: t.Artists, Seconds: t.Seconds}
+}
+
+// owns reports whether the library has this song of an artist's release.
+func (x *ownedIndex) owns(t catalogTrack, page, albumKey string) bool {
+	if x.fixed[t.ID] != 0 {
+		return true
+	}
+	for _, seconds := range x.fixedSongs[recordingKey(t.Name)] {
+		if diff := seconds - t.Seconds; diff <= sameLengthSeconds && diff >= -sameLengthSeconds {
+			return true
+		}
+	}
+	return x.track(append([]string{page}, creditKeys(t.Artists)...), t.Name, t.Seconds, albumKey) != 0
+}
+
+// applyFixedMatches carries a match fixed by hand over to the same recording
+// on the artist's other releases, where it has another ID.
+func (x *ownedIndex) applyFixedMatches(list []catalogRelease) {
+	x.fixedSongs = map[string][]int{}
+	for _, r := range list {
+		for _, t := range r.Tracks {
+			if x.fixed[t.ID] != 0 {
+				key := recordingKey(t.Name)
+				x.fixedSongs[key] = append(x.fixedSongs[key], t.Seconds)
+			}
+		}
+	}
+}
+
+// lacksSongDetails spots a list saved by an earlier version, before songs
+// carried their ID and appears_on releases their songs.
+func lacksSongDetails(list []catalogRelease) bool {
+	for _, r := range list {
+		if r.Type == "appears_on" && len(r.Tracks) == 0 {
+			return true
+		}
+		for _, t := range r.Tracks {
+			if t.ID == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func checkReleases(idx *ownedIndex, artist string, list []catalogRelease) []ArtistReleaseCheck {
 	out := []ArtistReleaseCheck{}
 	page := normArtistName(artist)
+	idx.applyFixedMatches(list)
+	guests := newGuestSongs(idx, page, list)
 	for _, r := range distinctReleases(list) {
+		if r.Type == "appears_on" {
+			if songs := guests[r.ID]; len(songs) > 0 {
+				out = append(out, ArtistReleaseCheck{ID: r.ID, Name: r.Name, Type: r.Type, ReleaseDate: r.Date, Cover: r.Cover, URL: r.URL,
+					TotalTracks: len(songs), Missing: songs})
+			}
+			continue
+		}
 		c := ArtistReleaseCheck{ID: r.ID, Name: r.Name, Type: r.Type, ReleaseDate: r.Date, Cover: r.Cover, URL: r.URL, TotalTracks: max(r.Total, len(r.Tracks))}
 		onAlbum := 0
 		if al := idx.albumByTitle([]string{page}, r.Name); al != nil {
@@ -272,8 +343,10 @@ func checkReleases(idx *ownedIndex, artist string, list []catalogRelease) []Arti
 		}
 		albumKey := recordingKey(r.Name)
 		for _, t := range r.Tracks {
-			if idx.track(append([]string{page}, creditKeys(t.Artists)...), t.Name, t.Seconds, albumKey) != 0 {
+			if idx.owns(t, page, albumKey) {
 				c.HaveTracks++
+			} else {
+				c.Missing = append(c.Missing, missingSong(t))
 			}
 		}
 		// Titles can be spelled differently on disk; owning at least as many
@@ -282,78 +355,12 @@ func checkReleases(idx *ownedIndex, artist string, list []catalogRelease) []Arti
 		if c.TotalTracks > 0 {
 			c.HaveTracks = min(c.HaveTracks, c.TotalTracks)
 		}
-		c.InLibrary = c.HaveTracks > 0 && c.HaveTracks >= c.TotalTracks
+		if c.InLibrary = c.HaveTracks > 0 && c.HaveTracks >= c.TotalTracks; c.InLibrary {
+			c.Missing = nil
+		}
 		out = append(out, c)
 	}
 	markExtras(out)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ReleaseDate > out[j].ReleaseDate })
-	return out
-}
-
-// fetchArtistAppearsOn parses the "Appears On" shelf out of the artist
-// overview call. Best-effort: an empty result just hides the section.
-func fetchArtistAppearsOn(artistID string) []catalogRelease {
-	out := []catalogRelease{}
-	client := NewSpotifyClient()
-	if err := client.Initialize(); err != nil {
-		return out
-	}
-	payload := map[string]interface{}{
-		"variables":     map[string]interface{}{"uri": "spotify:artist:" + artistID, "locale": ""},
-		"operationName": "queryArtistOverview",
-		"extensions": map[string]interface{}{
-			"persistedQuery": map[string]interface{}{"version": 1, "sha256Hash": artistOverviewQueryHash},
-		},
-	}
-	data, err := client.Query(payload)
-	if err != nil {
-		return out
-	}
-	items := getSlice(getMap(getMap(getMap(getMap(data, "data"), "artistUnion"), "relatedContent"), "appearsOn"), "items")
-	for _, it := range items {
-		m, ok := it.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		rels := getSlice(getMap(m, "releases"), "items")
-		if len(rels) == 0 {
-			continue
-		}
-		r, ok := rels[0].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		id, name := getString(r, "id"), getString(r, "name")
-		if id == "" || name == "" {
-			continue
-		}
-		year := 0
-		if d := getMap(r, "date"); d != nil {
-			if y, ok := d["year"].(float64); ok {
-				year = int(y)
-			}
-		}
-		cover := ""
-		if ca := getMap(r, "coverArt"); ca != nil {
-			for _, src := range getSlice(ca, "sources") {
-				if sm, ok := src.(map[string]interface{}); ok {
-					if h, ok := sm["height"].(float64); ok && int(h) == 300 {
-						cover = getString(sm, "url")
-					}
-					if cover == "" {
-						cover = getString(sm, "url")
-					}
-				}
-			}
-		}
-		date := ""
-		if year > 0 {
-			date = fmt.Sprintf("%d", year)
-		}
-		out = append(out, catalogRelease{
-			ID: id, Name: name, Type: "appears_on", Date: date,
-			Cover: cover, URL: "https://open.spotify.com/album/" + id,
-		})
-	}
 	return out
 }
