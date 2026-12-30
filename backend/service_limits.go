@@ -45,13 +45,15 @@ type ServiceLimits struct {
 }
 
 type serviceLimitState struct {
-	Uses         []int64 `json:"uses"`
-	HourLimit    int     `json:"hour_limit,omitempty"`
-	DayLimit     int     `json:"day_limit,omitempty"`
-	BlockedToMs  int64   `json:"blocked_to_ms,omitempty"`
-	ArcodDown    bool    `json:"arcod_down,omitempty"`
-	RefusedUntil int64   `json:"refused_until,omitempty"`
-	PassRefused  bool    `json:"pass_refused,omitempty"`
+	Uses        []int64 `json:"uses"`
+	HourLimit   int     `json:"hour_limit,omitempty"`
+	DayLimit    int     `json:"day_limit,omitempty"`
+	BlockedToMs int64   `json:"blocked_to_ms,omitempty"`
+	ArcodDown   bool    `json:"arcod_down,omitempty"`
+	// Artists and labels arcod may not deliver, until when (arcod_health.go).
+	BlockedOwners map[string]int64 `json:"blocked_owners,omitempty"`
+	RefusedUntil  int64            `json:"refused_until,omitempty"`
+	PassRefused   bool             `json:"pass_refused,omitempty"`
 }
 
 var (

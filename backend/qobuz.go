@@ -30,6 +30,7 @@ type QobuzDownloader struct {
 	// sameRecording are other Qobuz ids of the track being downloaded, for
 	// when its own release is blocked.
 	sameRecording []int64
+	owner         string // artist and label, see arcodOwner
 }
 
 func (q *QobuzDownloader) SetCustomAPIURL(apiURL string) {
@@ -454,6 +455,9 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 			Dbgf("DAB browserless stream failed: %v; trying Arcod\n", err)
 
 			// Every request counts against arcod's allowance.
+			if arcodErr == nil && arcodBlocks(q.owner, time.Now()) {
+				arcodErr, copiesTried = errQobuzEditionBlocked, true
+			}
 			if err = arcodErr; arcodAgain(arcodErr, qual) {
 				streamURL, err = q.arcodStream(trackID, qual)
 				if err == nil {
@@ -468,7 +472,8 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 			// Labels block some editions of a recording and not others.
 			if errors.Is(err, errQobuzEditionBlocked) && !copiesTried {
 				copiesTried = true
-				for _, id := range q.sameRecording {
+				blocked := true
+				for _, id := range q.sameRecording[:min(len(q.sameRecording), arcodOtherReleases)] {
 					copyURL, copyErr := q.arcodStream(id, qual)
 					if copyErr == nil {
 						Dbgf("Success (Arcod, same recording on another edition: %d)\n", id)
@@ -477,6 +482,10 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 					if IsDownloadCancelledError(copyErr) {
 						return "", copyErr
 					}
+					blocked = blocked && errors.Is(copyErr, errQobuzEditionBlocked)
+				}
+				if blocked {
+					noteArcodBlocked(q.owner, time.Now())
 				}
 			}
 			Dbgf("Arcod browserless stream failed: %v; trying zarz\n", err)
@@ -725,7 +734,7 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 		Dbgf("Quality %s unavailable for this track — requesting %s directly\n", quality, clamped)
 		quality = clamped
 	}
-	q.sameRecording = nil
+	q.sameRecording, q.owner = nil, arcodOwner(*track)
 	if copies, err := searchQobuzTracks(isrc); err == nil {
 		q.sameRecording = otherQobuzEditions(*track, copies)
 	}

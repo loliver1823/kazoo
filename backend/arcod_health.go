@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,20 +16,24 @@ import (
 // hourly limit.
 const (
 	arcodFailuresAllowed = 3
-	// "Not available" is normal for a song its label blocks, so more of those
-	// are needed before arcod itself is doubted.
+	// A label can close its songs to the country of arcod's account. After this
+	// many songs of an artist on that label the rest is not asked for either.
 	arcodBlockedAllowed = 5
-	arcodDownPause      = 15 * time.Minute
-	arcodDownLongest    = time.Hour
+	arcodBlockedFor     = 24 * time.Hour
+	// Songs of this many artists blocked in a row: arcod itself has nothing.
+	arcodBlockedArtists = 4
+	// Other releases of a blocked song are often blocked too.
+	arcodOtherReleases = 2
+	arcodDownPause     = 15 * time.Minute
+	arcodDownLongest   = time.Hour
 )
 
 var arcodHealth struct {
 	sync.Mutex
 	failures int
-	blocked  int
 	last     int64 // the song that failed last: its other qualities don't count
-	good     int64 // the song delivered last, to tell a blocked album from an outage
 	pause    time.Duration
+	blocked  map[string]int // songs in a row blocked, by artist and label
 }
 
 var (
@@ -44,9 +49,7 @@ func (q *QobuzDownloader) arcodStream(trackID int64, quality string) (string, er
 	if err == nil {
 		err = q.probeQobuzFLACStream(streamURL)
 	}
-	if noteArcodResult(trackID, err, time.Now()) {
-		q.checkArcodWithAKnownSong(quality)
-	}
+	noteArcodResult(trackID, err, time.Now())
 	if err != nil {
 		return "", err
 	}
@@ -55,57 +58,77 @@ func (q *QobuzDownloader) arcodStream(trackID int64, quality string) (string, er
 
 var reAnyLink = regexp.MustCompile(`https?://\S+`)
 
-// checkArcodWithAKnownSong settles whether a run of blocked songs is a blocked
-// album or arcod having nothing at all.
-func (q *QobuzDownloader) checkArcodWithAKnownSong(quality string) {
-	arcodHealth.Lock()
-	good := arcodHealth.good
-	arcodHealth.Unlock()
-	if good != 0 {
-		if _, err := q.getQobuzArcodDownloadURL(good, quality); err == nil || IsDownloadCancelledError(err) || errors.Is(err, errArcodPaused) {
-			return
-		}
-	}
-	arcodHealth.Lock()
-	defer arcodHealth.Unlock()
-	leaveArcodLocked(time.Now())
-}
-
-// noteArcodResult keeps count. It reports true when so many songs in a row were
-// blocked that arcod itself has to be checked.
-func noteArcodResult(trackID int64, err error, now time.Time) (doubtful bool) {
+func noteArcodResult(trackID int64, err error, now time.Time) {
 	if err != nil && (IsDownloadCancelledError(err) || errors.Is(err, errArcodPaused)) {
-		return false // says nothing about arcod
+		return // says nothing about arcod
 	}
 	arcodHealth.Lock()
 	defer arcodHealth.Unlock()
 	if err == nil {
-		arcodHealth.failures, arcodHealth.blocked, arcodHealth.last, arcodHealth.pause = 0, 0, 0, 0
-		arcodHealth.good = trackID
-		return false
+		arcodHealth.failures, arcodHealth.last, arcodHealth.pause, arcodHealth.blocked = 0, 0, 0, nil
+		return
 	}
 	Notef("arcod did not deliver song %d: %s", trackID, reAnyLink.ReplaceAllString(err.Error(), "(link)"))
-	if trackID == arcodHealth.last {
-		return false
+	if trackID == arcodHealth.last || errors.Is(err, errQobuzEditionBlocked) {
+		return
 	}
 	arcodHealth.last = trackID
-	if errors.Is(err, errQobuzEditionBlocked) {
-		if arcodHealth.blocked++; arcodHealth.blocked < arcodBlockedAllowed {
-			return false
-		}
-		arcodHealth.blocked = 0
-		return true
-	}
 	if arcodHealth.failures++; arcodHealth.failures >= arcodFailuresAllowed {
 		leaveArcodLocked(now)
 	}
-	return false
+}
+
+// noteArcodBlocked counts a song that arcod has on none of its releases. owner
+// is the artist and label (arcodOwner).
+func noteArcodBlocked(owner string, now time.Time) {
+	if owner == "" {
+		return
+	}
+	arcodHealth.Lock()
+	defer arcodHealth.Unlock()
+	if arcodHealth.blocked == nil {
+		arcodHealth.blocked = map[string]int{}
+	}
+	arcodHealth.blocked[owner]++
+	if arcodHealth.blocked[owner] >= arcodBlockedAllowed {
+		changeLimits(func(l *serviceLimitState) {
+			if l.BlockedOwners == nil {
+				l.BlockedOwners = map[string]int64{}
+			}
+			for other, until := range l.BlockedOwners {
+				if until <= now.Unix() {
+					delete(l.BlockedOwners, other)
+				}
+			}
+			l.BlockedOwners[owner] = now.Add(arcodBlockedFor).Unix()
+		})
+		Notef("arcod may not deliver %s, not asked for it until tomorrow", owner)
+	}
+	if len(arcodHealth.blocked) >= arcodBlockedArtists {
+		leaveArcodLocked(now)
+	}
+}
+
+// arcodBlocks reports whether arcod had nothing by this artist on this label
+// lately.
+func arcodBlocks(owner string, now time.Time) bool {
+	limitsMu.Lock()
+	defer limitsMu.Unlock()
+	return owner != "" && limits.BlockedOwners[owner] > now.Unix()
+}
+
+func arcodOwner(track QobuzTrack) string {
+	artist, label := strings.TrimSpace(track.Performer.Name), strings.TrimSpace(track.Album.Label.Name)
+	if artist == "" || label == "" {
+		return ""
+	}
+	return artist + " (" + label + ")"
 }
 
 func leaveArcodLocked(now time.Time) {
 	arcodHealth.pause = min(max(arcodDownPause, 2*arcodHealth.pause), arcodDownLongest)
 	// Next time two songs decide: one alone may have a problem of its own.
-	arcodHealth.failures, arcodHealth.blocked, arcodHealth.last = arcodFailuresAllowed-2, arcodBlockedAllowed-2, 0
+	arcodHealth.failures, arcodHealth.last, arcodHealth.blocked = arcodFailuresAllowed-2, 0, nil
 	until := now.Add(arcodHealth.pause)
 	arcodLimitUntil.Store(until.UnixMilli())
 	changeLimits(func(l *serviceLimitState) { l.BlockedToMs, l.ArcodDown = until.UnixMilli(), true })

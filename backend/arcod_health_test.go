@@ -13,7 +13,7 @@ func resetArcodHealth(t *testing.T) {
 	t.Helper()
 	reset := func() {
 		arcodHealth.Lock()
-		arcodHealth.failures, arcodHealth.blocked, arcodHealth.last, arcodHealth.good, arcodHealth.pause = 0, 0, 0, 0, 0
+		arcodHealth.failures, arcodHealth.last, arcodHealth.pause, arcodHealth.blocked = 0, 0, 0, nil
 		arcodHealth.Unlock()
 		arcodLimitUntil.Store(0)
 		changeLimits(func(l *serviceLimitState) { *l = serviceLimitState{} })
@@ -116,27 +116,13 @@ func TestArcodsReasonIsNotedWithoutLinks(t *testing.T) {
 	}
 }
 
-// Seen on 2026-12-31: arcod answered "not available" for every song and
-// counted each one, so a queue used up the hour without a download.
-func TestArcodIsLeftAloneWhenEverySongIsNotAvailable(t *testing.T) {
+// Seen on 2026-12-31: a label blocked all songs of the queued artist, and
+// asking for each of them used up the hour without a download.
+func TestABlockedArtistIsNotAskedForSongBySong(t *testing.T) {
 	resetArcodHealth(t)
 	asked := 0
-	useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		asked++
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	for id := int64(1); id <= 100; id++ {
-		_, _ = NewQobuzDownloader().arcodStream(id, "27")
-	}
-	if asked != arcodBlockedAllowed || !GetServiceLimits(time.Now()).ArcodDown {
-		t.Fatalf("asked %d times, want %d; %+v", asked, arcodBlockedAllowed, GetServiceLimits(time.Now()))
-	}
-}
-
-// One album that its label blocks is no reason to leave arcod alone.
-func TestABlockedAlbumDoesNotStopArcod(t *testing.T) {
-	resetArcodHealth(t)
 	useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
 		switch {
 		case r.URL.Path == "/audio":
 			_, _ = w.Write([]byte("fLaC"))
@@ -146,14 +132,44 @@ func TestABlockedAlbumDoesNotStopArcod(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	q := NewQobuzDownloader()
-	if _, err := q.arcodStream(900, "27"); err != nil {
-		t.Fatal(err)
+	f := newFakeZarz(t)
+	f.dl = func(w http.ResponseWriter, _ int) { w.WriteHeader(http.StatusNotFound) }
+	arcod := arcodBaseURL
+	useFakeZarz(t, f)
+	arcodBaseURL = arcod
+	get := func(id int64, owner string) error {
+		q := NewQobuzDownloader()
+		q.owner, q.sameRecording = owner, []int64{id + 10_000, id + 20_000, id + 30_000}
+		_, err := q.GetDownloadURL(id, "6", true)
+		return err
 	}
-	for id := int64(1); id <= 20; id++ {
-		_, _ = q.arcodStream(id, "27")
+	for id := int64(1); id <= 50; id++ {
+		_ = get(id, "Band (Label)")
+	}
+	// Five songs, each on its own release and two others.
+	if want := arcodBlockedAllowed * (1 + arcodOtherReleases); asked != want {
+		t.Fatalf("asked %d times, want %d", asked, want)
 	}
 	if arcodLimitUntil.Load() != 0 {
-		t.Fatal("arcod was left alone although it still delivers")
+		t.Fatal("other artists have to wait for a blocked one")
+	}
+	if err := get(900, "Other (Label)"); err != nil {
+		t.Fatalf("another artist: %v", err)
+	}
+	if !arcodBlocks("Band (Label)", time.Now()) || arcodBlocks("Band (Label)", time.Now().Add(25*time.Hour)) {
+		t.Fatal("blocked for the wrong time")
+	}
+}
+
+func TestArcodIsLeftAloneWhenNoArtistIsAvailable(t *testing.T) {
+	resetArcodHealth(t)
+	for i, owner := range []string{"A (x)", "B (x)", "C (y)", "D (z)"} {
+		if arcodLimitUntil.Load() != 0 {
+			t.Fatalf("given up after %d artists", i)
+		}
+		noteArcodBlocked(owner, time.Now())
+	}
+	if arcodLimitUntil.Load() == 0 {
+		t.Fatal("still asked although no artist is available")
 	}
 }
