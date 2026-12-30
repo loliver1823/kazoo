@@ -58,6 +58,7 @@ func main() {
 	// the house (home_server.go).
 	if len(os.Args) > 1 && os.Args[1] == "home" {
 		app.serveMode = true
+		backend.ChecksNeedAPerson.Store(true)
 		app.startup(context.Background())
 		if err := app.runHome(os.Args[2:]); err != nil {
 			log.Fatal("Home server error: ", err.Error())

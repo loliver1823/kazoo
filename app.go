@@ -356,7 +356,7 @@ func (a *App) startup(ctx context.Context) {
 		func(target string) {
 			// On Windows the backend owns an isolated Edge fallback, so this
 			// callback notifies the UI without opening a second browser.
-			if goruntime.GOOS != "windows" {
+			if goruntime.GOOS != "windows" && !backend.ChecksNeedAPerson.Load() {
 				if !a.serveMode && a.ctx != nil {
 					runtime.BrowserOpenURL(a.ctx, target)
 				} else {

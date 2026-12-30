@@ -299,7 +299,9 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-300">
             <Timer className="h-4 w-4 shrink-0"/>
             <span>
-              {queueInfo.needs_check
+              {queueInfo.cooldown_message.includes("hourly limit")
+                ? `The fast source has reached its hourly limit. Kazoo goes on by itself in ${formatWait(queueInfo.cooldown_secs || 0)}. A quick browser check lets it use a slower source now.`
+                : queueInfo.needs_check
                 ? `These tracks need a quick check in the browser. Kazoo asks again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : `No source can deliver these tracks right now. Kazoo tries again in ${formatWait(queueInfo.cooldown_secs || 0)}.`}
             </span>

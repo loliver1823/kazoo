@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func useFakeArcod(t *testing.T, handler http.Handler) *httptest.Server {
@@ -200,5 +201,30 @@ func TestArcodIsLeftAloneOnceItsHourlyLimitIsReached(t *testing.T) {
 	}
 	if asked != 1 {
 		t.Fatalf("asked %d times, want 1", asked)
+	}
+}
+
+// A home server has nobody in front of it: it waits for the hourly limit to
+// end rather than asking for a check, unless someone asks for the check.
+func TestAHomeServerWaitsForTheHourlyLimitBeforeAskingForACheck(t *testing.T) {
+	f := newFakeZarz(t)
+	f.dl = qobuzOK
+	browser, _ := useFakeZarz(t, f)
+	useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	ChecksNeedAPerson.Store(true)
+	t.Cleanup(func() { ChecksNeedAPerson.Store(false); checkWanted.Store(false) })
+
+	_, err := NewQobuzDownloader().GetDownloadURL(1, "27", true)
+	if err == nil || browser.count() != 0 {
+		t.Fatalf("err %v, checks %d", err, browser.count())
+	}
+	if wait, ok := SourceBreakWait("qobuz", err.Error()); !ok || wait < 9*time.Minute || wait > 11*time.Minute {
+		t.Fatalf("%v: wait %v %v, want about 10 minutes", err, wait, ok)
+	}
+	StartVerification()
+	if _, err := NewQobuzDownloader().GetDownloadURL(1, "27", true); err != nil || browser.count() != 1 {
+		t.Fatalf("after asking for the check: %v, checks %d", err, browser.count())
 	}
 }

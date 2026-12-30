@@ -302,6 +302,11 @@ func openVerificationBrowser(target string, pending *pendingVerification, visibl
 		default:
 		}
 	}
+	if ChecksNeedAPerson.Load() {
+		checkWanted.Store(false)
+		visible(target)
+		return
+	}
 	profile, err := os.MkdirTemp("", "kazoo-verification-*")
 	if err != nil {
 		Dbgf("verification browser profile: %v; using visible browser\n", err)

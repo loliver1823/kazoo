@@ -857,7 +857,7 @@ func GetDownloadQueue() DownloadQueueInfo {
 		Cooldown:         cd,
 		CooldownSecs:     cdSecs,
 		CooldownMessage:  cdMessage,
-		NeedsCheck:       cdMessage == parkCheckMessage,
+		NeedsCheck:       cdMessage == parkCheckMessage || cdMessage == parkLimitMessage,
 		Paused:           IsQueuePaused(),
 		PersistError:     QueuePersistError(),
 	}

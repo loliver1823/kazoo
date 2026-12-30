@@ -27,12 +27,15 @@ const (
 
 	parkWaitingMessage = "Every source for the queued tracks is on a break."
 	parkCheckMessage   = "The queued tracks need a quick check first."
+	parkLimitMessage   = "The fast source has reached its hourly limit."
 )
 
 type parkedItem struct {
 	untilMs int64
 	rounds  int
-	check   bool // waits for a browser check rather than a break
+	// check: a browser check would let it go on; limit: so would waiting for
+	// the source without one.
+	check, limit bool
 }
 
 var (
@@ -98,7 +101,7 @@ func SourceBreakWait(service, msg string) (wait time.Duration, ok bool) {
 
 // parkItem schedules the next try. It reports false once the track has waited
 // often enough.
-func parkItem(id string, wait time.Duration, check bool) bool {
+func parkItem(id string, wait time.Duration, errorMsg string) bool {
 	parkedMu.Lock()
 	defer parkedMu.Unlock()
 	p := parkedItems[id]
@@ -108,7 +111,8 @@ func parkItem(id string, wait time.Duration, check bool) bool {
 	}
 	wait = min(max(wait, parkFirstWait<<p.rounds), parkMaxWait)
 	p.rounds++
-	p.check = check
+	p.limit = strings.Contains(errorMsg, hourlyLimitText)
+	p.check = p.limit || isCheckMessage(errorMsg)
 	p.untilMs = getCurrentTimeMillis() + wait.Milliseconds()
 	parkedItems[id] = p
 	return true
@@ -144,22 +148,46 @@ func parkedUntil(id string, nowMs int64) int64 {
 	return 0
 }
 
-func parkedForCheck(id string) bool {
+// parkRestLocked lets every queued track wait along with one that waits for the
+// hourly limit: trying them one by one would only find the same limit. The
+// caller holds downloadQueueLock.
+func parkRestLocked(id string) {
 	parkedMu.Lock()
 	defer parkedMu.Unlock()
-	return parkedItems[id].check
+	first := parkedItems[id]
+	if !first.limit {
+		return
+	}
+	for i := range downloadQueue {
+		other := downloadQueue[i].ID
+		if other == id || downloadQueue[i].Status != StatusQueued {
+			continue
+		}
+		p := parkedItems[other]
+		if p.untilMs < first.untilMs {
+			p.untilMs, p.check, p.limit = first.untilMs, true, true
+			parkedItems[other] = p
+		}
+	}
+}
+
+func parkedForCheck(id string) (check, limit bool) {
+	parkedMu.Lock()
+	defer parkedMu.Unlock()
+	return parkedItems[id].check, parkedItems[id].limit
 }
 
 // ParkDownloadItem puts an item back in the queue until a break ends. After
 // too many waits it fails with errorMsg instead.
 func ParkDownloadItem(id string, wait time.Duration, errorMsg string) {
-	parked := parkItem(id, wait, isCheckMessage(errorMsg))
+	parked := parkItem(id, wait, errorMsg)
 	downloadQueueLock.Lock()
 	for i := range downloadQueue {
 		if downloadQueue[i].ID != id {
 			continue
 		}
 		if parked {
+			parkRestLocked(id)
 			downloadQueue[i].Status = StatusQueued
 			downloadQueue[i].ErrorMessage = ""
 			downloadQueue[i].Progress = 0
@@ -192,7 +220,9 @@ func queueWaitLocked(nowMs int64) (untilMs int64, message string) {
 			if untilMs == 0 || until < untilMs {
 				untilMs = until
 			}
-			if parkedForCheck(downloadQueue[i].ID) {
+			if check, limit := parkedForCheck(downloadQueue[i].ID); limit {
+				message = parkLimitMessage
+			} else if check && message == "" {
 				message = parkCheckMessage
 			}
 		}

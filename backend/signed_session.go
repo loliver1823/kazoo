@@ -381,6 +381,9 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 		}
 		return record, nil
 	}
+	if err := checkPostponed(); err != nil {
+		return nil, &signedSessionError{name: s.cfg.name, err: err, unprompted: true}
+	}
 	// After a verification that was not completed, the callers queued
 	// behind it (and the rest of the queue) fall back to other sources for
 	// a while instead of each opening another browser tab.
@@ -407,6 +410,23 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	s.verifySucceededLocked()
 	return record, nil
 }
+
+// ChecksNeedAPerson is set on a home server. A browser there has no screen, and
+// a check it tries by itself only uses up the tries of whoever is asked next.
+var ChecksNeedAPerson atomic.Bool
+
+// checkPostponed is the reason not to ask for a check yet, or nil. While the
+// source without a check only has its hourly limit reached, waiting for it
+// beats calling someone to the screen.
+func checkPostponed() error {
+	left := time.Until(time.UnixMilli(arcodLimitUntil.Load()))
+	if !ChecksNeedAPerson.Load() || checkWanted.Load() || left <= 0 {
+		return nil
+	}
+	return fmt.Errorf("%s, trying again in about %d minutes", hourlyLimitText, int(left.Minutes())+1)
+}
+
+const hourlyLimitText = "hourly limit cooldown"
 
 // checkWanted is set when the user asked for the check: it is shown at once
 // instead of after the hidden browser had its try.

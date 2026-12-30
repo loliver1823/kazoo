@@ -146,3 +146,24 @@ func TestTracksWaitForTheCheckInsteadOfFailing(t *testing.T) {
 		t.Fatalf("after the check the row is %s (%s), want completed", got.Status, got.ErrorMessage)
 	}
 }
+
+// The hourly limit holds for every song, so they all wait at once.
+func TestTheHourlyLimitHoldsTheWholeQueue(t *testing.T) {
+	a, asked := breakHarness(t, map[string]string{"qobuz": "zarz verification failed: hourly limit cooldown, trying again in about 10 minutes"})
+	for _, id := range []string{"one", "two", "three"} {
+		backend.AddToQueueEx(backend.DownloadItem{ID: id, TrackName: id, ArtistName: "Artist", Service: "qobuz", ISRC: "qobuz_" + id})
+	}
+	runClaimed(t, a)
+	if _, _, _, ok := backend.ClaimNextQueued(); ok || len(*asked) != 1 {
+		t.Fatalf("another song was tried during the limit (asked %v)", *asked)
+	}
+	if info := backend.GetDownloadQueue(); !info.Cooldown || !info.NeedsCheck || info.QueuedCount != 3 || info.CooldownSecs > 11*60 {
+		t.Fatalf("the queue does not show the wait: %+v", info)
+	}
+	backend.ResumeAfterCheck()
+	if _, _, end, ok := backend.ClaimNextQueued(); !ok {
+		t.Fatal("the queue did not go on")
+	} else {
+		end()
+	}
+}
