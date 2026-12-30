@@ -758,9 +758,18 @@ func (a *App) GetArtistSpotifyPlaylists(name string) ([]backend.ProfilePlaylist,
 }
 
 // GetArtistCatalog returns every release Spotify lists for the artist with
-// what the library has of each. refresh fetches the list again.
+// what the library has of each. refresh fetches the list again; the first
+// fetch sends the bare list ahead as an "artist:catalog" event.
 func (a *App) GetArtistCatalog(name string, refresh bool) (backend.ArtistCatalog, error) {
-	return backend.GetArtistCatalog(name, refresh)
+	return backend.GetArtistCatalog(name, refresh, func(partial backend.ArtistCatalog) {
+		a.emit("artist:catalog", map[string]interface{}{"name": name, "catalog": partial})
+	})
+}
+
+// LinkOnlineArtist returns the name to open an online artist's page under
+// ("" when that name belongs to a different artist in the library).
+func (a *App) LinkOnlineArtist(name, spotifyID string) (string, error) {
+	return backend.LinkOnlineArtist(name, spotifyID)
 }
 
 // MatchOnline reports which online search results the library already has.

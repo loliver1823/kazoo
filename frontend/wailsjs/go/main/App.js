@@ -430,6 +430,10 @@ export function IsFFprobeInstalled() {
   return window['go']['main']['App']['IsFFprobeInstalled']();
 }
 
+export function LinkOnlineArtist(arg1, arg2) {
+  return window['go']['main']['App']['LinkOnlineArtist'](arg1, arg2);
+}
+
 export function ListArtistsNeedingEnrichment() {
   return window['go']['main']['App']['ListArtistsNeedingEnrichment']();
 }

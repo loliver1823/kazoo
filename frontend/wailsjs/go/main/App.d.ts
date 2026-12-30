@@ -217,6 +217,8 @@ export function IsFFmpegInstalled():Promise<boolean>;
 
 export function IsFFprobeInstalled():Promise<boolean>;
 
+export function LinkOnlineArtist(arg1:string,arg2:string):Promise<string>;
+
 export function ListArtistsNeedingEnrichment():Promise<Array<string>>;
 
 export function ListAudioFilesInDir(arg1:string):Promise<Array<backend.FileInfo>>;

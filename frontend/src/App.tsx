@@ -11,9 +11,8 @@ import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { useServeCapabilities, ServeCapabilitiesProvider } from "@/lib/serve-mode";
 import { TitleBar } from "@/components/TitleBar";
 import { Sidebar, type PageType } from "@/components/Sidebar";
-import { Header } from "@/components/Header";
-import { SearchBar } from "@/components/SearchBar";
-import { hasCachedSearchResults } from "@/lib/search-cache";
+import { SearchPage } from "@/components/SearchPage";
+import { openOnlineArtist } from "@/lib/page-links";
 import { TrackInfo } from "@/components/TrackInfo";
 import { AlbumInfo } from "@/components/AlbumInfo";
 import { PlaylistInfo } from "@/components/PlaylistInfo";
@@ -53,14 +52,17 @@ function PageFallback() {
 }
 function AppContent() {
     const [currentPage, setCurrentPage] = useState<PageType>("library");
+    const currentPageRef = useRef(currentPage);
+    const pageChangeRef = useRef<(page: PageType) => void>(setCurrentPage);
+    useEffect(() => { currentPageRef.current = currentPage; }, [currentPage]);
     const contentScrollRef = useRef<HTMLDivElement | null>(null);
     const playlistSyncOriginRef = useRef<PageType | null>(null);
-    const [spotifyUrl, setSpotifyUrl] = useState("");
+    // The page an online item was opened from; Back returns there.
+    const itemOriginRef = useRef<PageType | null>(null);
     const [selectedTracks, setSelectedTracks] = useState<string[]>([]);
     const [searchQuery, setSearchQuery] = useState("");
     const [sortBy, setSortBy] = useState<string>("default");
     const [currentListPage, setCurrentListPage] = useState(1);
-    const [isSearchMode, setIsSearchMode] = useState(false);
     const [showScrollTop, setShowScrollTop] = useState(false);
     const [hasUnsavedSettings, setHasUnsavedSettings] = useState(false);
     const [pendingPageChange, setPendingPageChange] = useState<PageType | null>(null);
@@ -116,6 +118,18 @@ function AppContent() {
             if (!hasCurrentTrack()) return;
             e.preventDefault();
             toggle();
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, []);
+    // Ctrl+K (Cmd+K) goes to the search box from anywhere.
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key.toLowerCase() !== "k" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            const box = document.getElementById("search");
+            if (box) box.focus();
+            else pageChangeRef.current("main");
         };
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
@@ -286,23 +300,37 @@ function AppContent() {
             setFfmpegInstallStatus("");
         }
     };
-    const handleFetchMetadata = async () => {
-        const updatedUrl = await metadata.handleFetchMetadata(spotifyUrl);
-        if (updatedUrl) {
-            setSpotifyUrl(updatedUrl);
-        }
+    const leaveItem = () => {
+        const origin = itemOriginRef.current;
+        itemOriginRef.current = null;
+        if (origin) setCurrentPage(origin);
     };
-    // Bridge from other pages (e.g. a "This Is ..." playlist on a library
-    // artist page): switch to the Download page and fetch the URL.
+    // Every artist has one page, in the library or not.
+    const openArtist = async (artist: { id: string; name: string; external_urls: string }) => {
+        if (artist.id && artist.external_urls && !artist.id.startsWith("qobuz"))
+            await openOnlineArtist({ id: artist.id, name: artist.name, url: artist.external_urls }, "main");
+        else
+            await metadata.handleArtistClick(artist);
+    };
+    const openTrack = async (track: TrackMetadata) => {
+        if (track.external_urls) await metadata.handleFetchMetadata(track.external_urls);
+    };
+    // Bridge from other pages (e.g. a missing album on an artist's page):
+    // switch to the Search page and open the link there.
     useEffect(() => {
         const onFetch = (e: Event) => {
             const url = (e as CustomEvent<string>).detail;
             if (!url) return;
+            const from = currentPageRef.current;
+            if (from !== "main") {
+                metadata.resetMetadata();
+                itemOriginRef.current = from;
+            }
             setCurrentPage("main");
-            setIsSearchMode(false);
-            setSpotifyUrl(url);
-            void metadata.handleFetchMetadata(url);
+            void metadata.handleFetchMetadata(url).then((ok) => { if (!ok) leaveItem(); });
         };
+        const onGoPage = (e: Event) => setCurrentPage((e as CustomEvent<PageType>).detail);
+        window.addEventListener("kazoo:go-page", onGoPage);
         window.addEventListener("kazoo:fetch-url", onFetch);
         // Remember which page pushed a playlist open so its back button can
         // return there instead of the synced-playlists list.
@@ -327,6 +355,7 @@ function AppContent() {
         window.addEventListener("kazoo:open-queue", onOpenQueue);
         return () => {
             window.removeEventListener("kazoo:fetch-url", onFetch);
+            window.removeEventListener("kazoo:go-page", onGoPage);
             window.removeEventListener("kazoo:open-playlist-sync", onOpenPlaylistSync);
             window.removeEventListener("kazoo:playlist-sync-back", onPlaylistSyncBack);
             window.removeEventListener("kazoo:open-library", onOpenLibrary);
@@ -380,13 +409,10 @@ function AppContent() {
             toast.error(`Error opening folder: ${error}`);
         }
     };
-    // Back from a fetched item: when the metadata stack empties and there are
-    // cached search results, return to them instead of the bare fetch view.
+    // Back from the last opened item lands on the search, or on the page the
+    // item was opened from.
     const handleMetadataBack = () => {
-        const landedOn = metadata.goBack();
-        if (!landedOn && hasCachedSearchResults()) {
-            setIsSearchMode(true);
-        }
+        if (!metadata.goBack()) leaveItem();
     };
     const renderMetadata = () => {
         if (!metadata.metadata)
@@ -394,28 +420,11 @@ function AppContent() {
         if ("track" in metadata.metadata) {
             const { track } = metadata.metadata;
             const trackId = track.spotify_id || "";
-            return (<TrackInfo track={track} isDownloading={download.isDownloading} downloadingTrack={download.downloadingTrack} isDownloaded={download.downloadedTracks.has(trackId)} isFailed={download.failedTracks.has(trackId)} isSkipped={download.skippedTracks.has(trackId)} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} downloadedLyrics={lyrics.downloadedLyrics.has(track.spotify_id || "")} failedLyrics={lyrics.failedLyrics.has(track.spotify_id || "")} skippedLyrics={lyrics.skippedLyrics.has(track.spotify_id || "")} checkingAvailability={availability.checkingTrackId === track.spotify_id} availability={availability.availabilityMap.get(track.spotify_id || "")} downloadingCover={cover.downloadingCoverTrack === (track.spotify_id || `${track.name}-${track.artists}`)} downloadedCover={cover.downloadedCovers.has(track.spotify_id || `${track.name}-${track.artists}`)} failedCover={cover.failedCovers.has(track.spotify_id || `${track.name}-${track.artists}`)} skippedCover={cover.skippedCovers.has(track.spotify_id || `${track.name}-${track.artists}`)} onDownload={download.handleDownloadTrack} onDownloadLyrics={(spotifyId, name, artists, albumName, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, undefined, undefined, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _playlistName, _position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, undefined, undefined, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onOpenFolder={handleOpenFolder} onAlbumClick={metadata.handleAlbumClick} onArtistClick={async (artist) => {
-                    const artistUrl = await metadata.handleArtistClick(artist);
-                    if (artistUrl) {
-                        setSpotifyUrl(artistUrl);
-                    }
-                }} onBack={handleMetadataBack}/>);
+            return (<TrackInfo track={track} isDownloading={download.isDownloading} downloadingTrack={download.downloadingTrack} isDownloaded={download.downloadedTracks.has(trackId)} isFailed={download.failedTracks.has(trackId)} isSkipped={download.skippedTracks.has(trackId)} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} downloadedLyrics={lyrics.downloadedLyrics.has(track.spotify_id || "")} failedLyrics={lyrics.failedLyrics.has(track.spotify_id || "")} skippedLyrics={lyrics.skippedLyrics.has(track.spotify_id || "")} checkingAvailability={availability.checkingTrackId === track.spotify_id} availability={availability.availabilityMap.get(track.spotify_id || "")} downloadingCover={cover.downloadingCoverTrack === (track.spotify_id || `${track.name}-${track.artists}`)} downloadedCover={cover.downloadedCovers.has(track.spotify_id || `${track.name}-${track.artists}`)} failedCover={cover.failedCovers.has(track.spotify_id || `${track.name}-${track.artists}`)} skippedCover={cover.skippedCovers.has(track.spotify_id || `${track.name}-${track.artists}`)} onDownload={download.handleDownloadTrack} onDownloadLyrics={(spotifyId, name, artists, albumName, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, undefined, undefined, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _playlistName, _position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, undefined, undefined, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onOpenFolder={handleOpenFolder} onAlbumClick={metadata.handleAlbumClick} onArtistClick={openArtist} onBack={handleMetadataBack}/>);
         }
         if ("album_info" in metadata.metadata) {
             const { album_info, track_list } = metadata.metadata;
-            return (<AlbumInfo albumInfo={album_info} trackList={track_list} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.handleDownloadTrack} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, album_info.name, position, albumArtist, releaseDate, discNumber, true)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, album_info.name, position, trackId, albumArtist, releaseDate, discNumber, true)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, album_info.name, undefined, true)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, album_info.name, true)} onDownloadAll={() => download.handleDownloadAll(track_list, album_info.name, true)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, album_info.name, true)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onPageChange={setCurrentListPage} onBack={handleMetadataBack} onArtistClick={async (artist) => {
-                    const pendingArtistUrl = artist.external_urls.replace(/\/$/, "") + "/discography/all";
-                    setSpotifyUrl(pendingArtistUrl);
-                    const artistUrl = await metadata.handleArtistClick(artist);
-                    if (artistUrl) {
-                        setSpotifyUrl(artistUrl);
-                    }
-                }} onTrackClick={async (track) => {
-                    if (track.external_urls) {
-                        setSpotifyUrl(track.external_urls);
-                        await metadata.handleFetchMetadata(track.external_urls);
-                    }
-                }}/>);
+            return (<AlbumInfo albumInfo={album_info} trackList={track_list} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.handleDownloadTrack} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, album_info.name, position, albumArtist, releaseDate, discNumber, true)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, album_info.name, position, trackId, albumArtist, releaseDate, discNumber, true)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, album_info.name, undefined, true)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, album_info.name, true)} onDownloadAll={() => download.handleDownloadAll(track_list, album_info.name, true)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, album_info.name, true)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onPageChange={setCurrentListPage} onBack={handleMetadataBack} onArtistClick={openArtist} onTrackClick={openTrack}/>);
         }
         if ("playlist_info" in metadata.metadata) {
             const { playlist_info, track_list } = metadata.metadata;
@@ -423,35 +432,11 @@ function AppContent() {
             const playlistFolderName = buildPlaylistFolderName(playlist_info.owner.name, playlist_info.owner.display_name, settings.playlistOwnerFolderName);
             // owner.name is the playlist's name; display_name is its owner.
             const playlistContext = { name: playlist_info.owner.name, owner: playlist_info.owner.display_name };
-            return (<PlaylistInfo playlistInfo={playlist_info} trackList={track_list} playlistUrl={metadata.lastPlaylistUrl} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.downloadTrackForPlaylist(playlistContext)} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, playlistFolderName, position, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, playlistFolderName, position, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, playlistFolderName)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, playlistFolderName)} onDownloadAll={() => download.handleDownloadAll(track_list, playlistFolderName, false, playlistContext)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, playlistFolderName, false, playlistContext)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onPageChange={setCurrentListPage} onBack={handleMetadataBack} onAlbumClick={metadata.handleAlbumClick} onArtistClick={async (artist) => {
-                    const pendingArtistUrl = artist.external_urls.replace(/\/$/, "") + "/discography/all";
-                    setSpotifyUrl(pendingArtistUrl);
-                    const artistUrl = await metadata.handleArtistClick(artist);
-                    if (artistUrl) {
-                        setSpotifyUrl(artistUrl);
-                    }
-                }} onTrackClick={async (track) => {
-                    if (track.external_urls) {
-                        setSpotifyUrl(track.external_urls);
-                        await metadata.handleFetchMetadata(track.external_urls);
-                    }
-                }}/>);
+            return (<PlaylistInfo playlistInfo={playlist_info} trackList={track_list} playlistUrl={metadata.lastPlaylistUrl} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.downloadTrackForPlaylist(playlistContext)} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, playlistFolderName, position, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, playlistFolderName, position, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, playlistFolderName)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, playlistFolderName)} onDownloadAll={() => download.handleDownloadAll(track_list, playlistFolderName, false, playlistContext)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, playlistFolderName, false, playlistContext)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onPageChange={setCurrentListPage} onBack={handleMetadataBack} onAlbumClick={metadata.handleAlbumClick} onArtistClick={openArtist} onTrackClick={openTrack}/>);
         }
         if ("artist_info" in metadata.metadata) {
             const { artist_info, album_list, track_list } = metadata.metadata;
-            return (<ArtistInfo artistInfo={artist_info} albumList={album_list} trackList={track_list} onBrowseQobuz={metadata.fetchQobuzArtist} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.handleDownloadTrack} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, artist_info.name, position, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, artist_info.name, position, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, artist_info.name)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, artist_info.name)} onDownloadAll={() => download.handleDownloadAll(track_list, artist_info.name)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, artist_info.name)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onAlbumClick={metadata.handleAlbumClick} onBack={handleMetadataBack} onArtistClick={async (artist) => {
-                    const pendingArtistUrl = artist.external_urls.replace(/\/$/, "") + "/discography/all";
-                    setSpotifyUrl(pendingArtistUrl);
-                    const artistUrl = await metadata.handleArtistClick(artist);
-                    if (artistUrl) {
-                        setSpotifyUrl(artistUrl);
-                    }
-                }} onPageChange={setCurrentListPage} onTrackClick={async (track) => {
-                    if (track.external_urls) {
-                        setSpotifyUrl(track.external_urls);
-                        await metadata.handleFetchMetadata(track.external_urls);
-                    }
-                }}/>);
+            return (<ArtistInfo artistInfo={artist_info} albumList={album_list} trackList={track_list} onBrowseQobuz={metadata.fetchQobuzArtist} searchQuery={searchQuery} sortBy={sortBy} selectedTracks={selectedTracks} downloadedTracks={download.downloadedTracks} failedTracks={download.failedTracks} skippedTracks={download.skippedTracks} downloadingTrack={download.downloadingTrack} isDownloading={download.isDownloading} isEnqueuing={download.isEnqueuing} bulkDownloadType={download.bulkDownloadType} downloadProgress={download.downloadProgress} downloadRemainingCount={download.downloadRemainingCount} currentDownloadInfo={download.currentDownloadInfo} currentPage={currentListPage} itemsPerPage={ITEMS_PER_PAGE} downloadedLyrics={lyrics.downloadedLyrics} failedLyrics={lyrics.failedLyrics} skippedLyrics={lyrics.skippedLyrics} downloadingLyricsTrack={lyrics.downloadingLyricsTrack} checkingAvailabilityTrack={availability.checkingTrackId} availabilityMap={availability.availabilityMap} downloadedCovers={cover.downloadedCovers} failedCovers={cover.failedCovers} skippedCovers={cover.skippedCovers} downloadingCoverTrack={cover.downloadingCoverTrack} isBulkDownloadingCovers={cover.isBulkDownloadingCovers} isBulkDownloadingLyrics={lyrics.isBulkDownloadingLyrics} isMetadataLoading={metadata.loading} onSearchChange={handleSearchChange} onSortChange={setSortBy} onToggleTrack={toggleTrackSelection} onToggleSelectAll={toggleSelectAll} onSelectTrackRange={selectTrackRange} onDownloadTrack={download.handleDownloadTrack} onDownloadLyrics={(spotifyId, name, artists, albumName, _folderName, _isArtistDiscography, position, albumArtist, releaseDate, discNumber) => lyrics.handleDownloadLyrics(spotifyId, name, artists, albumName, artist_info.name, position, albumArtist, releaseDate, discNumber)} onDownloadCover={(coverUrl, trackName, artistName, albumName, _folderName, _isArtistDiscography, position, trackId, albumArtist, releaseDate, discNumber) => cover.handleDownloadCover(coverUrl, trackName, artistName, albumName, artist_info.name, position, trackId, albumArtist, releaseDate, discNumber)} onCheckAvailability={availability.checkAvailability} onDownloadAllLyrics={() => lyrics.handleDownloadAllLyrics(track_list, artist_info.name)} onDownloadAllCovers={() => cover.handleDownloadAllCovers(track_list, artist_info.name)} onDownloadAll={() => download.handleDownloadAll(track_list, artist_info.name)} onDownloadSelected={() => download.handleDownloadSelected(selectedTracks, track_list, artist_info.name)} onStopDownload={download.handleStopDownload} onOpenFolder={handleOpenFolder} onAlbumClick={metadata.handleAlbumClick} onBack={handleMetadataBack} onArtistClick={openArtist} onPageChange={setCurrentListPage} onTrackClick={openTrack}/>);
         }
         return null;
     };
@@ -466,8 +451,15 @@ function AppContent() {
             window.dispatchEvent(new CustomEvent("kazoo:library-home"));
             return;
         }
+        // Clicking Search with an item open returns to the search itself.
+        if (page === "main" && currentPage === "main") {
+            itemOriginRef.current = null;
+            metadata.resetMetadata();
+            return;
+        }
         setCurrentPage(page);
     };
+    useEffect(() => { pageChangeRef.current = handlePageChange; });
     const handleDiscardChanges = () => {
         setShowUnsavedChangesDialog(false);
         if (resetSettingsFn) {
@@ -514,24 +506,11 @@ function AppContent() {
                 if (!serveCaps.lyricsFolder) return <div className="p-8 text-muted-foreground">Lyrics manager is not available in browser mode.</div>;
                 return <LyricsManagerPage />;
             default:
-                return (<>
-                    {/* The big brand header only shows while searching/landing —
-                        item pages need the vertical space. */}
-                    {!(metadata.metadata && !isSearchMode) && <Header />}
-
-
-
-
-                    <SearchBar url={spotifyUrl} loading={metadata.loading} onUrlChange={setSpotifyUrl} onFetch={handleFetchMetadata} onBrowseQobuzArtist={metadata.fetchQobuzArtist} onFetchUrl={async (url) => {
-                        setSpotifyUrl(url);
-                        const updatedUrl = await metadata.handleFetchMetadata(url);
-                        if (updatedUrl) {
-                            setSpotifyUrl(updatedUrl);
-                        }
-                    }} hasResult={!!metadata.metadata} searchMode={isSearchMode} onSearchModeChange={setIsSearchMode}/>
-
-                    {!isSearchMode && metadata.metadata && renderMetadata()}
-                </>);
+                if (metadata.metadata) return renderMetadata();
+                if (metadata.loading) return (<div className="flex min-h-48 items-center justify-center gap-3 text-muted-foreground" role="status">
+                        <Spinner className="h-5 w-5"/> Opening…
+                    </div>);
+                return <SearchPage onOpenLink={(url) => void metadata.handleFetchMetadata(url)} onBrowseQobuzArtist={(name) => void metadata.fetchQobuzArtist(name)}/>;
         }
     };
     return (<TooltipProvider>
@@ -540,14 +519,14 @@ function AppContent() {
             <Sidebar currentPage={currentPage} onPageChange={handlePageChange}/>
 
 
-            <div ref={contentScrollRef} className={`fixed top-10 right-0 left-14 overflow-x-hidden ${playerActive ? "bottom-[88px]" : "bottom-0"} ${currentPage === "library" ? "overflow-y-hidden" : "overflow-y-auto"}`}>
+            <div ref={contentScrollRef} className={`fixed top-10 right-0 left-(--sidebar-w) overflow-x-hidden ${playerActive ? "bottom-[88px]" : "bottom-0"} ${currentPage === "library" ? "overflow-y-hidden" : "overflow-y-auto"}`}>
                 <PageErrorBoundary resetKey={currentPage}>
                     <Suspense fallback={<PageFallback />}>
                         {currentPage === "library" ? (
                             renderPage()
                         ) : (
                             <div className="p-4 md:p-8">
-                                <div className="max-w-4xl mx-auto space-y-6">
+                                <div className={`${currentPage === "main" && !metadata.metadata ? "max-w-7xl" : "max-w-4xl"} mx-auto space-y-6`}>
                                     {renderPage()}
                                 </div>
                             </div>
@@ -622,10 +601,8 @@ function AppContent() {
                                 </span>
                             )}
                             <span className="block">
-                                If this looks like a region or network block, a high-quality VPN
-                                (Surfshark, ExpressVPN, Proton VPN, â€¦) on a location such as the
-                                USA, UK, Germany, Netherlands or Singapore can help â€” otherwise
-                                just retry.
+                                If other sites work, Spotify may be blocked in your region. A VPN set to
+                                the USA, UK or Germany can help. Otherwise, just try again.
                             </span>
                         </DialogDescription>
                     </DialogHeader>

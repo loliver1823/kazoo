@@ -138,11 +138,14 @@ func loadOwnedIndex() (*ownedIndex, error) {
 	return idx, rows.Err()
 }
 
+// Online credits arrive joined with ", ", library ones with ";".
+var creditSeparatorRe = regexp.MustCompile(`\s*[;；]\s*|, `)
+
 // creditKeys lists the names a joined credit may stand for. The whole string
 // is tried too: "Tyler, The Creator" is one artist.
 func creditKeys(credit string) []string {
 	var out []string
-	for _, name := range append([]string{credit}, strings.Split(credit, ", ")...) {
+	for _, name := range append([]string{credit}, creditSeparatorRe.Split(credit, -1)...) {
 		if k := normArtistName(name); k != "" {
 			out = append(out, k)
 		}
@@ -293,4 +296,29 @@ func MatchOnline(req OnlineMatchRequest) (OnlineMatches, error) {
 		}
 	}
 	return out, nil
+}
+
+// LinkOnlineArtist returns the name under which an online artist's page opens:
+// the library's spelling when the artist is there, else the online one. It is
+// "" when that name already belongs to a different artist.
+func LinkOnlineArtist(name, spotifyID string) (string, error) {
+	name, spotifyID = strings.TrimSpace(name), strings.TrimSpace(spotifyID)
+	if libDB == nil || name == "" || spotifyID == "" {
+		return "", nil
+	}
+	own, err := FindLibraryArtistName(name)
+	if err != nil {
+		return "", err
+	}
+	if own != "" {
+		name = own
+	}
+	switch artistSpotifyMatch(name) {
+	case spotifyID:
+	case "":
+		saveArtistSpotifyMatch(name, spotifyID)
+	default:
+		return "", nil
+	}
+	return name, nil
 }

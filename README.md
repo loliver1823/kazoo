@@ -17,9 +17,10 @@ Linux.
 - Player with queue, shuffle and repeat. The next track is preloaded so
   transitions don't stutter, and playback starts immediately.
 - Codec, sample rate and bitrate shown on album cards and track rows.
-- Artist pages with bio, photo, popular tracks and full discography, plus a
-  "New releases" check that compares an artist's discography against what you
-  have.
+- One search for your library and everything online. Results show what you
+  already have, and anything else is one click to get.
+- Artist pages with bio, photo, popular tracks and every release in one list:
+  yours and the ones you're missing.
 - Get Info on any track: file location, size, codec details, dates, play count
   and a dump of every tag in the file. Refresh Metadata re-reads tags from disk.
 - Metadata editing for tracks, albums and artists.

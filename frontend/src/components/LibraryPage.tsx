@@ -4,32 +4,32 @@ import { Button } from "@/components/ui/button";
 import {
     Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from "@/components/ui/dialog";
-import { FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Check, Link2, Sparkles, Download, Copy, Tags } from "lucide-react";
+import { FolderPlus, Search, Play, Music, ArrowLeft, Clock, ChevronRight, FolderCog, Trash2, Folder, RefreshCw, Pencil, ListPlus, ListEnd, User, Disc3, Info, Plus, ListMusic, X, Link2, Sparkles, Copy, Tags } from "lucide-react";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent } from "@/components/ui/context-menu";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
     ScanLibraryFolder, RescanLibrary, GetLibraryAlbums, GetAlbumTracks, GetArtistReleases, GetLibraryArtistsList,
     GetLibraryAlbumArtists, GetEmbeddedCover, GetLibraryTracks, GetLibraryStats, GetLibraryFolders, RemoveLibraryFolder,
     GetLibraryFacets, GetTrackCredits, GetCommonMetadata, GetArtistMeta, WriteArtistMetadata, GetArtistImage, SetArtistImage,
     GetArtistBanner, SetArtistBanner, SetArtistBio,
-    EnrichLibraryArtist, GetArtistTopTracks, ListArtistsNeedingEnrichment,
+    EnrichLibraryArtist, ListArtistsNeedingEnrichment,
     LockArtistFields, UnlockArtistFields, GetArtistLocks, RescanLibraryQuiet,
-    SetArtistMatch, SearchArtistMatchCandidates, RefreshArtistMetadata, GetLibraryTracksByIDs,
-    GetArtistArtCandidates, GetAlbumArtCandidates, GetArtistSpotifyPlaylists,
+    SetArtistMatch, SearchArtistMatchCandidates, RefreshArtistMetadata,
+    GetArtistArtCandidates, GetAlbumArtCandidates,
     WriteBulkTrackMetadata, TrackIDsForAlbums, TrackIDsForArtists, GetImageInfo, EmbedCoverFromSource, SelectFile, GetPlaylists,
     GetPlaylistTracks, CreatePlaylist, RenamePlaylist, DeletePlaylist, AddTracksToPlaylist, RemoveTrackFromPlaylist, SelectFolder,
-    FindLibraryAlbum, GetArtistNewReleases, DeleteLibraryTracks, GetTrackDetails, RefreshTrackMetadata, OpenFolder, DeleteAlbumRefs, MaterializeAlbumRef, PurgeArtistArt,
+    DeleteLibraryTracks, GetTrackDetails, RefreshTrackMetadata, OpenFolder, DeleteAlbumRefs, MaterializeAlbumRef, PurgeArtistArt,
     ListSyncedPlaylists, RemoveSyncedPlaylist, SyncSpotifyPlaylist,
     AuditLibraryGenres, RepairLibraryGenres,
 } from "../../wailsjs/go/main/App";
-import { openSpotifyPlaylistView, takePendingLibraryRoute } from "@/lib/page-links";
-import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
-import { fetchSpotifyMetadata } from "@/lib/api";
-import type { TrackMetadata } from "@/types/api";
+import { goToPage, openSpotifyPlaylistView, takePendingLibraryRoute } from "@/lib/page-links";
+import { AlbumGrid, SelectBox } from "@/components/AlbumGrid";
+import { ArtistPage } from "@/components/ArtistPage";
+import { ArtistCover, Cover, QualityStamp } from "@/components/LibraryArt";
+import type { PageType } from "@/components/Sidebar";
+import { bustArt, enrichAttempted } from "@/lib/art";
 import { backend } from "../../wailsjs/go/models";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import { playQueue, addToQueue, toPlayerTrack } from "@/lib/player";
-import { useDownload } from "@/hooks/useDownload";
 import { useServeCapabilities } from "@/lib/serve-mode";
 import { ArtEditGate } from "@/components/ArtEditGate";
 import { getSettings, saveSettings, settingsErrorMessage } from "@/lib/settings";
@@ -51,8 +51,9 @@ type Route =
     | { kind: "playlists" }
     | { kind: "playlist"; playlist: Playlist }
     | { kind: "songs"; filters?: Record<string, string>; label?: string; sort?: string; desc?: boolean }
-    | { kind: "artist"; name: string }
-    | { kind: "album"; album: Album };
+    // "from" is the page that opened it, which Back returns to.
+    | { kind: "artist"; name: string; from?: PageType }
+    | { kind: "album"; album: Album; from?: PageType };
 
 type Pill = { id: string; label: string; root: Route };
 const PILLS: Pill[] = [
@@ -125,47 +126,6 @@ function labelFor(r: Route): string {
     }
 }
 
-// Art is served over HTTP (/cover, /artistart) instead of base64 across the
-// JS bridge: the browser lazy-loads offscreen images, decodes off the main
-// thread, and caches thumbnails — this is what keeps big grids snappy.
-// Bump artVersion (via bustArt) after cover/photo edits to refresh URLs.
-let artVersion = 1;
-function bustArt() { artVersion++; }
-function coverURL(path: string, size = 320): string {
-    return `/cover?path=${encodeURIComponent(path)}&s=${size}&v=${artVersion}`;
-}
-
-function Cover({ path, circle, size = 320 }: { path: string; circle?: boolean; size?: number }) {
-    const [failed, setFailed] = useState(false);
-    // A new path gets a fresh load attempt (reset during render).
-    const [shownPath, setShownPath] = useState(path);
-    if (shownPath !== path) { setShownPath(path); setFailed(false); }
-    const r = circle ? "rounded-full" : "rounded-md";
-    if (!path || failed) {
-        return (
-            <div className={`${r} w-full h-full flex items-center justify-center bg-gradient-to-br from-muted to-card`}>
-                <Music className="h-1/3 w-1/3 text-muted-foreground/40" />
-            </div>
-        );
-    }
-    return <img src={coverURL(path, size)} alt="" loading="lazy" decoding="async"
-        className={`${r} object-cover w-full h-full bg-gradient-to-br from-muted to-card`}
-        draggable={false} onError={() => setFailed(true)} />;
-}
-
-// --- playback helpers (module-level so grids/menus can use them anywhere) ----
-async function playAlbumNow(a: Album) {
-    try {
-        const ts = await GetAlbumTracks(a.id);
-        if (ts.length) playQueue(ts.map(toPlayerTrack));
-    } catch (e) { toast.error(`${e}`); }
-}
-async function queueAlbumTracks(a: Album) {
-    try {
-        const ts = await GetAlbumTracks(a.id);
-        if (ts.length) { addToQueue(ts.map(toPlayerTrack)); toast.success(`Added ${ts.length} track${ts.length === 1 ? "" : "s"} to queue`); }
-    } catch (e) { toast.error(`${e}`); }
-}
 async function queueArtistTracks(name: string) {
     try {
         const q = { search: "", filters: { artist: name }, sort: "title", desc: false, limit: 2000, offset: 0 } as unknown as backend.LibraryQuery;
@@ -174,39 +134,11 @@ async function queueArtistTracks(name: string) {
     } catch (e) { toast.error(`${e}`); }
 }
 
-function ArtistCover({ name, fallback, circle }: { name: string; fallback: string; circle?: boolean }) {
-    const [failed, setFailed] = useState(false);
-    // A new artist gets a fresh load attempt (reset during render).
-    const [shownName, setShownName] = useState(name);
-    if (shownName !== name) { setShownName(name); setFailed(false); }
-    if (failed) return <Cover path={fallback} circle={circle} />;
-    const r = circle ? "rounded-full" : "rounded-md";
-    return <img src={`/artistart?name=${encodeURIComponent(name)}&v=${artVersion}`} alt="" loading="lazy" decoding="async"
-        className={`${r} object-cover w-full h-full bg-gradient-to-br from-muted to-card`}
-        draggable={false} onError={() => setFailed(true)} />;
-}
-
-function SelectBox({ checked, onToggle }: { checked: boolean; onToggle: () => void }) {
-    const stop = (e: { stopPropagation: () => void; preventDefault: () => void }) => { e.stopPropagation(); e.preventDefault(); };
-    return (
-        <div
-            onPointerDown={stop}
-            onMouseDown={stop}
-            onClick={(e) => { e.stopPropagation(); e.preventDefault(); onToggle(); }}
-            className={`absolute top-2 left-2 h-6 w-6 rounded-md border-2 flex items-center justify-center cursor-pointer transition z-20 ${checked ? "bg-primary border-primary text-primary-foreground opacity-100" : "bg-background/70 border-foreground/60 opacity-0 group-hover:opacity-100 hover:border-primary"}`}>
-            {checked && <Check className="h-4 w-4" />}
-        </div>
-    );
-}
-
-const GRID = "repeat(auto-fill,minmax(160px,1fr))";
+const GRID = "repeat(auto-fill,minmax(min(160px,45%),1fr))";
 
 // Sorting is fixed per view (no global sort dropdown): names A–Z everywhere,
 // years and artist releases newest→oldest, and "songs" routes may carry their
 // own sort (e.g. Recently Added = date added, newest first).
-// order release-type sections on an artist page (unknown types appended, then Appears On)
-const SECTION_ORDER = ["Albums", "EPs", "Singles", "Compilations", "Live", "Soundtracks", "Demos", "Remixes", "Mixtapes", "DJ-Mixes", "Broadcasts", "Spoken Word", "Field Recordings", "Other"];
-
 // Navigation survives page switches (opening a playlist, visiting Settings…)
 // — the component unmounts, so the current view is cached at module level.
 let savedNav: { stack: Route[]; activeRootId: string; search: string } | null = null;
@@ -288,7 +220,7 @@ export function LibraryPage() {
     const [artists, setArtists] = useState<Artist[]>([]);
     const [songs, setSongs] = useState<Track[]>([]);
     const [facets, setFacets] = useState<backend.Facet[]>([]);
-    const [artistReleases, setArtistReleases] = useState<backend.ArtistReleases | null>(null);
+    const [artistReleases, setArtistReleases] = useState<{ name: string; releases: backend.ArtistReleases } | null>(null);
     const [albumTracks, setAlbumTracks] = useState<Track[]>([]);
     const [playlists, setPlaylists] = useState<Playlist[]>([]);
     const [syncedPls, setSyncedPls] = useState<backend.SyncedPlaylist[]>([]);
@@ -303,12 +235,15 @@ export function LibraryPage() {
     const [artBust, setArtBust] = useState(0);
     const [nameDialog, setNameDialog] = useState<{ title: string; value: string; submit: (v: string) => void } | null>(null);
 
+    // What's typed in the filter box, and what the list is filtered by a moment later.
+    const [searchText, setSearchText] = useState(savedNav?.search ?? "");
     const [search, setSearch] = useState(savedNav?.search ?? "");
     // Sidebar "Library" clicked while already here → back to the root view,
     // with the first pill selected to match.
     useEffect(() => {
         const onHome = () => {
             const first = orderedPillList()[0];
+            setSearchText("");
             setSearch("");
             setActiveRootId(first.id);
             setStack([first.root]);
@@ -332,8 +267,17 @@ export function LibraryPage() {
     const push = (r: Route) => {
         setStack((s) => [...s, r]);
     };
-    const back = () => setStack((s) => (s.length > 1 ? s.slice(0, -1) : s));
-    const setRoot = (p: Pill) => { setSearch(""); setActiveRootId(p.id); setStack([p.root]); };
+    const back = () => {
+        if (stack.length < 2) return;
+        const rest = stack.slice(0, -1);
+        setStack(rest);
+        if ((route.kind === "artist" || route.kind === "album") && route.from) {
+            // This page unmounts before its own effect can save the new view.
+            savedNav = { stack: rest, activeRootId, search };
+            goToPage(route.from);
+        }
+    };
+    const setRoot = (p: Pill) => { setSearchText(""); setSearch(""); setActiveRootId(p.id); setStack([p.root]); };
     const gotoCrumb = (i: number) => setStack((s) => s.slice(0, i + 1));
 
     // Open a route pushed from another page (also handles the case where the
@@ -342,7 +286,8 @@ export function LibraryPage() {
         const consume = () => {
             const r: Route | null = takePendingLibraryRoute();
             if (r) {
-                setStack((s) => [...s, r]);
+                // Opened from another page, it replaces whatever was drilled into.
+                setStack((s) => [...("from" in r && r.from ? s.slice(0, 1) : s), r]);
             }
         };
         consume();
@@ -515,36 +460,45 @@ export function LibraryPage() {
 
     const loadStats = useCallback(async () => { try { setStats(await GetLibraryStats()); } catch { /* */ } }, []);
 
-    const load = useCallback(async () => {
-        setLoading(true);
+    // Only navigating shows the spinner: a refresh (a download landing, an edit)
+    // swaps the new data in without closing what's open. A slower, older load
+    // never overwrites a newer one.
+    const loadSeq = useRef(0);
+    const load = useCallback(async (navigating = false) => {
+        const seq = ++loadSeq.current;
+        const put = async <T,>(set: (v: T) => void, value: Promise<T>) => {
+            const v = await value;
+            if (seq === loadSeq.current) set(v);
+        };
+        if (navigating) setLoading(true);
         try {
-            if (route.kind === "albums") setAlbums(await GetLibraryAlbums(search, "name", false));
-            else if (route.kind === "artists") setArtists(await GetLibraryArtistsList(search, "name", false));
-            else if (route.kind === "albumartists") setArtists(await GetLibraryAlbumArtists(search, "name", false));
+            if (route.kind === "albums") await put(setAlbums, GetLibraryAlbums(search, "name", false));
+            else if (route.kind === "artists") await put(setArtists, GetLibraryArtistsList(search, "name", false));
+            else if (route.kind === "albumartists") await put(setArtists, GetLibraryAlbumArtists(search, "name", false));
             else if (route.kind === "genres" || route.kind === "years") {
-                const f = await GetLibraryFacets(route.kind === "genres" ? "genre" : "year");
                 // Genres A–Z; years newest first.
-                f.sort((a, b) => route.kind === "years"
+                await put(setFacets, GetLibraryFacets(route.kind === "genres" ? "genre" : "year").then((f) => [...f].sort((a, b) => route.kind === "years"
                     ? b.value.localeCompare(a.value)
-                    : a.value.localeCompare(b.value));
-                setFacets([...f]);
+                    : a.value.localeCompare(b.value))));
             } else if (route.kind === "songs") {
-                const q = {
+                await put(setSongs, GetLibraryTracks({
                     search, filters: route.filters || {},
                     sort: route.sort || "title",
                     desc: route.desc || false,
                     limit: 2000, offset: 0,
-                } as unknown as backend.LibraryQuery;
-                setSongs(await GetLibraryTracks(q));
-            } else if (route.kind === "artist") setArtistReleases(await GetArtistReleases(route.name, "year", true));
-            else if (route.kind === "album") setAlbumTracks(await GetAlbumTracks(route.album.id));
-            else if (route.kind === "playlists") {
-                setPlaylists(await GetPlaylists());
-                try { setSyncedPls(await ListSyncedPlaylists() || []); } catch { setSyncedPls([]); }
+                } as unknown as backend.LibraryQuery));
+            } else if (route.kind === "artist") {
+                const name = route.name;
+                await put(setArtistReleases, GetArtistReleases(name, "year", true).then((releases) => ({ name, releases })));
             }
-            else if (route.kind === "playlist") setPlaylistTracks(await GetPlaylistTracks(route.playlist.id));
+            else if (route.kind === "album") await put(setAlbumTracks, GetAlbumTracks(route.album.id));
+            else if (route.kind === "playlists") {
+                await put(setPlaylists, GetPlaylists());
+                await put(setSyncedPls, ListSyncedPlaylists().then((l) => l || []).catch(() => []));
+            }
+            else if (route.kind === "playlist") await put(setPlaylistTracks, GetPlaylistTracks(route.playlist.id));
         } catch (e) { toast.error(`${e}`); }
-        finally { setLoading(false); }
+        finally { if (seq === loadSeq.current) setLoading(false); }
     }, [stack, search]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const loadPlaylists = useCallback(async () => { try { setPlaylists(await GetPlaylists()); } catch { /* */ } }, []);
@@ -587,7 +541,7 @@ export function LibraryPage() {
         catch (e) { toast.error(`${e}`); }
     };
 
-    useEffect(() => { load(); }, [load]);
+    useEffect(() => { void load(true); }, [load]);
     useEffect(() => { loadStats(); }, [loadStats]);
     // Navigating clears the selection (reset during render) and its
     // shift-click anchor.
@@ -799,6 +753,7 @@ export function LibraryPage() {
     };
 
     const onSearch = (v: string) => {
+        setSearchText(v);
         if (searchTimer.current) window.clearTimeout(searchTimer.current);
         searchTimer.current = window.setTimeout(() => setSearch(v), 250);
     };
@@ -808,7 +763,7 @@ export function LibraryPage() {
             <div className="flex items-center gap-3 px-6 pt-5 pb-3">
                 <h1 className="text-2xl font-bold tracking-tight">Your Library</h1>
                 {stats && (
-                    <span className="text-xs text-muted-foreground mt-1">
+                    <span className="hidden text-xs text-muted-foreground mt-1 sm:inline">
                         {plural(stats.tracks, "song")} · {plural(stats.albums, "album")} · {plural(stats.artists, "artist")}
                     </span>
                 )}
@@ -823,14 +778,16 @@ export function LibraryPage() {
                     </span>
                 )}
                 <div className="ml-auto flex items-center gap-2">
+                    {["albums", "artists", "albumartists", "songs"].includes(route.kind) && (
                     <div className="relative">
                         <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                         <input
-                            placeholder="Search"
+                            placeholder="Filter" aria-label="Filter this list" value={searchText}
                             className="h-9 w-52 rounded-full bg-muted focus:bg-accent pl-9 pr-3 text-sm outline-none placeholder:text-muted-foreground"
                             onChange={(e) => onSearch(e.target.value)}
                         />
                     </div>
+                    )}
                     <Button variant="secondary" size="sm" className="rounded-full" onClick={() => setFoldersOpen(true)}>
                         <FolderCog className="h-4 w-4 mr-1.5" /> Folders
                     </Button>
@@ -1006,7 +963,7 @@ export function LibraryPage() {
 
                 {!loading && (route.kind === "genres" || route.kind === "years") && (
                     facets.length === 0 ? <Empty onOpen={() => setFoldersOpen(true)} /> :
-                        <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))" }}>
+                        <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill,minmax(min(160px,45%),1fr))" }}>
                             {facets.map((f) => {
                                 const field = route.kind === "genres" ? "genre" : "year";
                                 return (
@@ -1020,8 +977,8 @@ export function LibraryPage() {
                         </div>
                 )}
 
-                {!loading && route.kind === "artist" && artistReleases && (
-                    <ArtistView releases={artistReleases} name={route.name} bust={artBust}
+                {!loading && route.kind === "artist" && artistReleases?.name === route.name && (
+                    <ArtistPage releases={artistReleases.releases} name={route.name} bust={artBust}
                         onOpenAlbum={(a) => push({ kind: "album", album: a })}
                         onAllSongs={() => push({ kind: "songs", filters: { artist: route.name }, label: route.name })}
                         onArtist={goArtist} onEdit={editAlbumMeta} onEditArtist={() => setEditArtist(route.name)}
@@ -1110,31 +1067,6 @@ export function LibraryPage() {
     );
 }
 
-// Quality stamp from scan-time DB fields: "FLAC · 44.1 kHz" for lossless,
-// "MP3 · 320 kbps" for lossy. No bit depth by design.
-function fmtQualityStamp(codec?: string, sampleRate?: number, bitrate?: number): string {
-    const c = (codec || "").toUpperCase();
-    if (!c) return "";
-    if (c === "MIXED") return "Mixed";
-    const lossy = ["MP3", "AAC", "M4A", "OGG", "OPUS", "VORBIS", "WMA"].includes(c);
-    if (lossy) return bitrate && bitrate > 0 ? `${c} · ${bitrate} kbps` : c;
-    if (sampleRate && sampleRate > 0) {
-        const khz = sampleRate / 1000;
-        return `${c} · ${Number.isInteger(khz) ? khz : khz.toFixed(1)} kHz`;
-    }
-    return c;
-}
-
-function QualityStamp({ codec, sampleRate, bitrate, className }: { codec?: string; sampleRate?: number; bitrate?: number; className?: string }) {
-    const text = fmtQualityStamp(codec, sampleRate, bitrate);
-    if (!text) return null;
-    return (
-        <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none whitespace-nowrap bg-muted text-muted-foreground ${className || ""}`}>
-            {text}
-        </span>
-    );
-}
-
 function fmtBytes(n: number): string {
     if (!n) return "\u2014";
     const units = ["B", "KB", "MB", "GB"];
@@ -1194,524 +1126,9 @@ function TrackInfoDialog({ trackId, onClose }: { trackId: number | null; onClose
     );
 }
 
-function AlbumGrid({ albums, onOpen, onArtist, onEdit, onDelete, onRefresh, selectedKeys, onSelect, onToggle }: {
-    albums: Album[]; onOpen: (a: Album) => void; onArtist?: (name: string) => void; onEdit?: (a: Album) => void;
-    onDelete?: (a: Album) => void; onRefresh?: (a: Album) => void;
-    selectedKeys?: Set<string>; onSelect?: (index: number, e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => void;
-    onToggle?: (key: string) => void;
-}) {
-    return (
-        <div className="grid gap-4" style={{ gridTemplateColumns: GRID }}>
-            {albums.map((a, i) => (
-                <ContextMenu key={a.id}>
-                    <ContextMenuTrigger asChild>
-                        <button onClick={(e) => { if (onSelect && (e.ctrlKey || e.metaKey || e.shiftKey)) onSelect(i, e); else onOpen(a); }}
-                            className={`group text-left rounded-lg p-3 transition ${selectedKeys?.has(a.id) ? "bg-accent ring-2 ring-primary" : "bg-card hover:bg-accent"}`}>
-                            <div className="relative aspect-square mb-3">
-                                <Cover path={a.coverPath} />
-                                {onToggle && <SelectBox checked={!!selectedKeys?.has(a.id)} onToggle={() => onToggle(a.id)} />}
-                                <div role="button" tabIndex={-1}
-                                    onClick={(e) => { e.stopPropagation(); void playAlbumNow(a); }}
-                                    className="absolute bottom-2 right-2 h-12 w-12 rounded-full bg-primary text-primary-foreground shadow-xl flex items-center justify-center opacity-0 translate-y-2 group-hover:opacity-100 group-hover:translate-y-0 transition cursor-pointer hover:scale-105">
-                                    <Play className="h-5 w-5 fill-current ml-0.5" />
-                                </div>
-                            </div>
-                            <div className="font-semibold truncate text-sm">{a.title}</div>
-                            <div className="text-xs text-muted-foreground truncate mt-0.5">{a.year ? `${a.year} · ` : ""}{a.albumArtist}</div>
-                            <div className="mt-1"><QualityStamp codec={a.codec} sampleRate={a.sampleRate} bitrate={a.bitrate} /></div>
-                        </button>
-                    </ContextMenuTrigger>
-                    <ContextMenuContent className="w-48">
-                        <ContextMenuItem onSelect={() => void playAlbumNow(a)}><Play className="h-4 w-4 mr-2" /> Play</ContextMenuItem>
-                        <ContextMenuItem onSelect={() => void queueAlbumTracks(a)}><ListEnd className="h-4 w-4 mr-2" /> Add to queue</ContextMenuItem>
-                        <ContextMenuSeparator />
-                        <ContextMenuItem onSelect={() => onOpen(a)}><Disc3 className="h-4 w-4 mr-2" /> Go to album</ContextMenuItem>
-                        {onArtist && a.albumArtist && <ContextMenuItem onSelect={() => onArtist(a.albumArtist)}><User className="h-4 w-4 mr-2" /> Go to artist</ContextMenuItem>}
-                        {onEdit && <><ContextMenuSeparator /><ContextMenuItem onSelect={() => onEdit(a)}><Pencil className="h-4 w-4 mr-2" /> Edit album metadata</ContextMenuItem></>}
-                        {onRefresh && <ContextMenuItem onSelect={() => onRefresh(a)}><RefreshCw className="h-4 w-4 mr-2" /> Refresh metadata</ContextMenuItem>}
-                        {onDelete && <><ContextMenuSeparator /><ContextMenuItem className="text-destructive focus:text-destructive" onSelect={() => onDelete(a)}><Trash2 className="h-4 w-4 mr-2" /> Delete from library</ContextMenuItem></>}
-                    </ContextMenuContent>
-                </ContextMenu>
-            ))}
-        </div>
-    );
-}
-
-// Artists we already tried to enrich this session — avoids re-hitting Spotify
-// on every page open for artists that simply aren't on it.
-const enrichAttempted = new Set<string>();
-
 // The startup "retry missed artists" pass runs once per app session, not on
 // every Library mount.
 let enrichRetryRan = false;
-
-// Bio with a character cap and Show more/Show less. When expanded inside the
-// fixed-height banner it scrolls instead of overflowing.
-function BioText({ text, limit, className, buttonClass, scrollWhenExpanded }: {
-    text: string; limit: number; className: string; buttonClass: string; scrollWhenExpanded?: boolean;
-}) {
-    const [expanded, setExpanded] = useState(false);
-    // New text starts collapsed (reset during render).
-    const [shownText, setShownText] = useState(text);
-    if (shownText !== text) { setShownText(text); setExpanded(false); }
-    if (!text) return null;
-    const needsClamp = text.length > limit;
-    const shown = !needsClamp || expanded ? text : text.slice(0, limit).trimEnd() + "…";
-    return (
-        <p className={`${className} ${expanded && scrollWhenExpanded ? "max-h-24 overflow-y-auto pr-2" : ""}`}>
-            {shown}
-            {needsClamp && (
-                <button type="button" onClick={(e) => { e.stopPropagation(); setExpanded((v) => !v); }}
-                    className={`ml-1.5 font-semibold hover:underline cursor-pointer ${buttonClass}`}>
-                    {expanded ? "Show less" : "Show more"}
-                </button>
-            )}
-        </p>
-    );
-}
-
-function ArtistView({ releases, name, bust, onOpenAlbum, onAllSongs, onArtist, onEdit, onEditArtist, onFixMatch, onArtChanged, selectedKeys, onToggle }: {
-    releases: backend.ArtistReleases; name: string; bust: number;
-    onOpenAlbum: (a: Album) => void; onAllSongs: () => void; onArtist: (name: string) => void; onEdit: (a: Album) => void; onEditArtist: () => void;
-    onFixMatch: () => void;
-    onArtChanged: () => void;
-    selectedKeys: Set<string>; onToggle: (key: string) => void;
-}) {
-    const [banner, setBanner] = useState("");
-    const [bannerRatio, setBannerRatio] = useState<number | null>(null);
-    const [bio, setBio] = useState("");
-    const [topTracks, setTopTracks] = useState<backend.ArtistTopTrack[]>([]);
-    // Tagged with their artist: a new artist clears them during render, and an
-    // answer for any other artist is never shown.
-    const [artistPlaylists, setArtistPlaylists] = useState<{ name: string; playlists: backend.ProfilePlaylist[] }>({ name, playlists: [] });
-    if (artistPlaylists.name !== name) setArtistPlaylists({ name, playlists: [] });
-    const spotifyPlaylists = artistPlaylists.name === name ? artistPlaylists.playlists : [];
-    const [enriching, setEnriching] = useState(false);
-    const { handleDownloadTrack, handleDownloadAll, downloadingTrack } = useDownload();
-    const downloadPopular = (t: backend.ArtistTopTrack) => {
-        // Clicking while something downloads enqueues it (shared chain).
-        // t.artist carries the FULL credited artists ("Lana Del Rey, Bleachers")
-        // — the page artist may only be featured on the track.
-        handleDownloadTrack(t.spotifyId, t.title, t.artist || name, t.album, t.spotifyId);
-    };
-    const [fixTrack, setFixTrack] = useState<backend.ArtistTopTrack | null>(null);
-    const reloadTopTracks = () => GetArtistTopTracks(name).then((t) => setTopTracks(t || [])).catch(() => { });
-    // "New releases": full Spotify discography vs the library, missing first.
-    const [newRelOpen, setNewRelOpen] = useState(false);
-    const [newRel, setNewRel] = useState<backend.ArtistReleaseCheck[] | null>(null);
-    const [newRelLoading, setNewRelLoading] = useState(false);
-    const [newRelFilter, setNewRelFilter] = useState("all");
-    const [selRel, setSelRel] = useState<Set<string>>(new Set());
-    const [dlRel, setDlRel] = useState<Set<string>>(new Set());
-    // Fetches a release's tracks in the background and enqueues them all —
-    // no page switch. Already-owned recordings skip via ISRC dedup.
-    const downloadRelease = async (r: backend.ArtistReleaseCheck) => {
-        if (dlRel.has(r.id)) return;
-        setDlRel((prev) => new Set(prev).add(r.id));
-        try {
-            const meta = await fetchSpotifyMetadata(r.url, false, 0, 300);
-            const list: TrackMetadata[] = "track_list" in meta ? meta.track_list : [];
-            if (!list.length) { toast.error(`No tracks found for ${r.name}`); return; }
-            await handleDownloadAll(list, r.name);
-        } catch (e) { toast.error(`${e}`); }
-        finally {
-            setDlRel((prev) => { const n = new Set(prev); n.delete(r.id); return n; });
-        }
-    };
-    const downloadReleaseList = async (rels: backend.ArtistReleaseCheck[]) => {
-        for (const r of rels) await downloadRelease(r);
-    };
-    const openNewReleases = async () => {
-        setNewRelOpen(true);
-        setNewRelLoading(true);
-        setNewRelFilter("all");
-        setSelRel(new Set());
-        setNewRel(null);
-        try { setNewRel(await GetArtistNewReleases(name) || []); }
-        catch (e) { toast.error(`${e}`); setNewRelOpen(false); }
-        finally { setNewRelLoading(false); }
-    };
-    // Prefer the library album; fall back to fetching it on the Download page.
-    const goToPopularAlbum = async (t: backend.ArtistTopTrack) => {
-        if (t.album) {
-            const alb = await FindLibraryAlbum(t.album, name).catch(() => null);
-            if (alb) { onOpenAlbum(alb); return; }
-        }
-        if (t.spotifyId) {
-            try {
-                const meta = await fetchSpotifyMetadata(`https://open.spotify.com/track/${t.spotifyId}`, false, 0, 10);
-                const albumId = ("track" in meta && meta.track) ? meta.track.album_id : "";
-                if (albumId) {
-                    window.dispatchEvent(new CustomEvent("kazoo:fetch-url", { detail: `https://open.spotify.com/album/${albumId}` }));
-                    return;
-                }
-            }
-            catch { /* fall through */ }
-        }
-        toast.info("Couldn't find this track's album");
-    };
-    // Downloads auto-import — refresh the Popular badges as tracks land
-    // (debounced: one refresh per burst, not one per file).
-    useEffect(() => {
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        const off = EventsOn("library:changed", () => {
-            if (timer) clearTimeout(timer);
-            timer = setTimeout(() => {
-                timer = null;
-                GetArtistTopTracks(name).then((t) => setTopTracks(t || [])).catch(() => { });
-            }, 2500);
-        });
-        return () => { off(); if (timer) clearTimeout(timer); };
-    }, [name]);
-    useEffect(() => {
-        let alive = true;
-        GetArtistSpotifyPlaylists(name).then((p) => { if (alive) setArtistPlaylists({ name, playlists: p || [] }); }).catch(() => { });
-        return () => { alive = false; };
-    }, [name]);
-    useEffect(() => {
-        let alive = true;
-        GetArtistBanner(name).then((u) => { if (alive) setBanner(u || ""); }).catch(() => { });
-        GetArtistMeta(name).then((m) => { if (alive) setBio(m.bio || ""); }).catch(() => { });
-        GetArtistTopTracks(name).then((t) => { if (alive) setTopTracks(t || []); }).catch(() => { });
-        return () => { alive = false; };
-    }, [name, bust]);
-    // Play the artist's in-library popular tracks, in displayed rank order,
-    // starting from the clicked one — the queue mirrors the Popular list.
-    const playPopular = async (rank: number) => {
-        const inLib = topTracks.filter((t) => t.inLibrary && t.libraryTrackId);
-        if (inLib.length === 0) return;
-        try {
-            const tracks = await GetLibraryTracksByIDs(inLib.map((t) => t.libraryTrackId!));
-            if (tracks.length === 0) return;
-            const idx = inLib.findIndex((t) => t.rank === rank);
-            playQueue(tracks.map(toPlayerTrack), Math.max(0, idx));
-        } catch (e) { toast.error(`${e}`); }
-    };
-    const queuePopular = async (t: backend.ArtistTopTrack) => {
-        if (!t.libraryTrackId) return;
-        try {
-            const tracks = await GetLibraryTracksByIDs([t.libraryTrackId]);
-            if (tracks.length) { addToQueue(tracks.map(toPlayerTrack)); toast.success("Added to queue"); }
-        } catch (e) { toast.error(`${e}`); }
-    };
-    // Plex-style on-demand enrichment: first time an artist page opens with no
-    // Spotify data yet, pull photo/banner/bio/top-tracks in the background.
-    useEffect(() => {
-        let alive = true;
-        (async () => {
-            if (enrichAttempted.has(name)) return;
-            enrichAttempted.add(name);
-            try {
-                const existing = await GetArtistTopTracks(name);
-                if (!alive || (existing || []).length > 0) return;
-                setEnriching(true);
-                const r = await EnrichLibraryArtist(name);
-                if (!alive) return;
-                if (r.photo || r.banner || r.bio || r.topTracks > 0) {
-                    onArtChanged();
-                    const t = await GetArtistTopTracks(name);
-                    if (alive) setTopTracks(t || []);
-                }
-            } catch { /* offline or not on Spotify — fine */ }
-            finally { if (alive) setEnriching(false); }
-        })();
-        return () => { alive = false; };
-    }, [name]); // eslint-disable-line react-hooks/exhaustive-deps
-    const groups = new Map<string, Album[]>();
-    for (const a of releases.own || []) {
-        const k = a.releaseType || "Albums";
-        if (!groups.has(k)) groups.set(k, []);
-        groups.get(k)!.push(a);
-    }
-    const ordered = [
-        ...SECTION_ORDER.filter((s) => groups.has(s)),
-        ...[...groups.keys()].filter((k) => !SECTION_ORDER.includes(k)).sort(),
-    ];
-    const cover = releases.own?.[0]?.coverPath || releases.appearsOn?.[0]?.coverPath || "";
-    const appearsOn = releases.appearsOn || [];
-    return (
-        <div>
-            {/* Wide windows: hero on the left, Popular fills the empty right
-                side; below 1600px everything stacks back vertically. */}
-            <div className="flex flex-col min-[1600px]:flex-row min-[1600px]:items-start min-[1600px]:gap-10">
-            <div className="min-w-0 min-[1600px]:w-full min-[1600px]:max-w-[1080px] min-[1600px]:shrink-0">
-            {banner ? (
-                // Sized to the image's own aspect ratio (capped) so the full
-                // banner picture is visible instead of a fixed-height crop.
-                <div className="relative mb-6 rounded-xl overflow-hidden max-h-[420px]"
-                    style={{ aspectRatio: bannerRatio ? String(bannerRatio) : "7 / 3" }}>
-                    <img src={banner} alt="" className="absolute inset-0 w-full h-full object-cover"
-                        onLoad={(e) => {
-                            const im = e.currentTarget;
-                            if (im.naturalWidth > 0 && im.naturalHeight > 0) setBannerRatio(im.naturalWidth / im.naturalHeight);
-                        }} />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/40 to-black/10" />
-                    <div className="absolute bottom-0 left-0 right-0 p-5 flex items-end gap-4">
-                        <div className="h-24 w-24 shrink-0 rounded-full overflow-hidden ring-2 ring-white/20"><ArtistCover name={name} fallback={cover} circle /></div>
-                        <div className="min-w-0 flex-1">
-                            <div className="text-xs uppercase tracking-wide text-white/70">Artist</div>
-                            <div className="text-4xl font-bold text-white drop-shadow-lg">{name}</div>
-                            {bio && <BioText text={bio} limit={220} scrollWhenExpanded
-                                className="text-sm text-white/85 mt-1.5 max-w-2xl drop-shadow"
-                                buttonClass="text-white" />}
-                            <div className="mt-2 flex items-center gap-3">
-                                <button onClick={onAllSongs} className="text-sm text-white hover:underline">View all songs →</button>
-                                <button onClick={openNewReleases} className="text-sm text-white/75 hover:text-white inline-flex items-center gap-1"><Sparkles className="h-3.5 w-3.5" /> New releases</button>
-                                <button onClick={onEditArtist} className="text-sm text-white/75 hover:text-white inline-flex items-center gap-1"><Pencil className="h-3.5 w-3.5" /> Edit</button>
-                                <button onClick={onFixMatch} className="text-sm text-white/75 hover:text-white inline-flex items-center gap-1"><Link2 className="h-3.5 w-3.5" /> Fix match</button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            ) : (
-                <div className="mb-6">
-                    <div className="flex items-center gap-4">
-                        <div className="h-28 w-28 shrink-0"><ArtistCover name={name} fallback={cover} circle /></div>
-                        <div>
-                            <div className="text-xs uppercase tracking-wide text-muted-foreground">Artist</div>
-                            <div className="text-4xl font-bold">{name}</div>
-                            <div className="mt-2 flex items-center gap-3">
-                                <button onClick={onAllSongs} className="text-sm text-primary hover:underline">View all songs →</button>
-                                <button onClick={openNewReleases} className="text-sm text-muted-foreground hover:text-foreground inline-flex items-center gap-1"><Sparkles className="h-3.5 w-3.5" /> New releases</button>
-                                <button onClick={onEditArtist} className="text-sm text-muted-foreground hover:text-foreground inline-flex items-center gap-1"><Pencil className="h-3.5 w-3.5" /> Edit</button>
-                                <button onClick={onFixMatch} className="text-sm text-muted-foreground hover:text-foreground inline-flex items-center gap-1"><Link2 className="h-3.5 w-3.5" /> Fix match</button>
-                            </div>
-                        </div>
-                    </div>
-                    {bio && <BioText text={bio} limit={400}
-                        className="text-sm text-muted-foreground mt-4 max-w-3xl leading-relaxed whitespace-pre-line"
-                        buttonClass="text-primary" />}
-                </div>
-            )}
-            {enriching && (
-                <div className="mb-4 flex items-center gap-2 text-xs text-muted-foreground">
-                    <Spinner className="h-3.5 w-3.5" /> Fetching artist info from Spotify…
-                </div>
-            )}
-            <Dialog open={newRelOpen} onOpenChange={(o) => { if (!o) setNewRelOpen(false); }}>
-                <DialogContent className="max-w-2xl">
-                    <DialogHeader>
-                        <DialogTitle>New releases</DialogTitle>
-                        <DialogDescription>
-                            {newRel === null
-                                ? "Checking Spotify's discography against your library…"
-                                : (() => {
-                                    const missing = newRel.filter((r) => !r.inLibrary).length;
-                                    return missing > 0
-                                        ? `${missing} of ${newRel.length} releases missing from your library.`
-                                        : `Your library has all ${newRel.length} releases Spotify lists.`;
-                                })()}
-                        </DialogDescription>
-                    </DialogHeader>
-                    {newRelLoading && (
-                        <div className="flex items-center justify-center py-10 text-muted-foreground">
-                            <Spinner className="h-5 w-5 mr-2" /> Fetching discography…
-                        </div>
-                    )}
-                    {!newRelLoading && newRel && (() => {
-                        const missingRel = newRel.filter((r) => !r.inLibrary);
-                        const types = [...new Set(missingRel.map((r) => (r.type || "other").toLowerCase()))];
-                        const shown = newRelFilter === "all" ? missingRel : missingRel.filter((r) => (r.type || "other").toLowerCase() === newRelFilter);
-                        const chipLabel = (t: string) => t === "ep" ? "EPs" : t === "appears_on" ? "Appears on" : `${t.charAt(0).toUpperCase()}${t.slice(1)}s`;
-                        const openRelease = (r: backend.ArtistReleaseCheck) => {
-                            setNewRelOpen(false);
-                            window.dispatchEvent(new CustomEvent("kazoo:fetch-url", { detail: r.url }));
-                        };
-                        return (<>
-                            {types.length > 1 && (
-                                <div className="flex gap-1.5 flex-wrap">
-                                    <button type="button" onClick={() => setNewRelFilter("all")}
-                                        className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${newRelFilter === "all" ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:text-foreground"}`}>
-                                        All ({missingRel.length})
-                                    </button>
-                                    {types.map((t) => (
-                                        <button key={t} type="button" onClick={() => setNewRelFilter(t)}
-                                            className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${newRelFilter === t ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:text-foreground"}`}>
-                                            {chipLabel(t)} ({missingRel.filter((r) => (r.type || "other").toLowerCase() === t).length})
-                                        </button>
-                                    ))}
-                                </div>
-                            )}
-                            <div className="max-h-96 overflow-y-auto -mx-1">
-                                {missingRel.length === 0 && (
-                                    <div className="py-8 text-center text-sm text-muted-foreground">
-                                        Nothing missing — you have it all 🎉
-                                    </div>
-                                )}
-                                {shown.map((r) => (
-                                    <div key={r.id} onClick={() => openRelease(r)}
-                                        className="flex items-center gap-3 px-3 py-2 rounded-md hover:bg-accent group cursor-pointer"
-                                        title="Open this release on the Download page">
-                                        <span onClick={(e) => e.stopPropagation()} className="shrink-0 flex items-center">
-                                            <Checkbox checked={selRel.has(r.id)} onCheckedChange={(c) => setSelRel((prev) => {
-                                                const n = new Set(prev);
-                                                if (c === true) n.add(r.id); else n.delete(r.id);
-                                                return n;
-                                            })} />
-                                        </span>
-                                        {r.cover
-                                            ? <img src={r.cover} alt="" loading="lazy" className="h-11 w-11 rounded object-cover shrink-0" />
-                                            : <div className="h-11 w-11 rounded bg-muted shrink-0" />}
-                                        <div className="min-w-0 flex-1">
-                                            <div className="text-sm truncate">{r.name}
-                                                {r.haveTracks > 0 && (
-                                                    <span className="ml-2 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none bg-amber-500/15 text-amber-500">
-                                                        Incomplete · {r.haveTracks}/{r.totalTracks}
-                                                    </span>
-                                                )}
-                                            </div>
-                                            <div className="text-xs text-muted-foreground">
-                                                {(r.releaseDate || "").slice(0, 4)}
-                                                {r.type ? ` · ${r.type.charAt(0).toUpperCase()}${r.type.slice(1)}` : ""}
-                                                {r.totalTracks > 0 ? ` · ${plural(r.totalTracks, "track")}` : ""}
-                                            </div>
-                                        </div>
-                                        {dlRel.has(r.id)
-                                            ? <Spinner className="h-4 w-4 shrink-0" />
-                                            : (<button type="button" title="Download this release"
-                                                className="shrink-0 text-primary opacity-0 group-hover:opacity-100 transition cursor-pointer hover:scale-110"
-                                                onClick={(e) => { e.stopPropagation(); void downloadRelease(r); }}>
-                                                <Download className="h-4 w-4" />
-                                            </button>)}
-                                        <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 transition" />
-                                    </div>
-                                ))}
-                            </div>
-                            {missingRel.length > 0 && (
-                                <div className="flex items-center gap-2 pt-1">
-                                    <Button size="sm" onClick={() => void downloadReleaseList(shown)} disabled={dlRel.size > 0}>
-                                        <Download className="h-4 w-4 mr-1.5" /> Download all ({shown.length.toLocaleString()})
-                                    </Button>
-                                    {selRel.size > 0 && (
-                                        <Button size="sm" variant="secondary" disabled={dlRel.size > 0}
-                                            onClick={() => void downloadReleaseList(shown.filter((r) => selRel.has(r.id)))}>
-                                            Download selected ({selRel.size.toLocaleString()})
-                                        </Button>
-                                    )}
-                                </div>
-                            )}
-                        </>);
-                    })()}
-                </DialogContent>
-            </Dialog>
-            </div>
-            {topTracks.length > 0 && (
-                <div className="mb-7 min-w-0 min-[1600px]:flex-1">
-                    <div className="text-xl font-bold mb-3">Popular</div>
-                    <div className="max-w-2xl min-[1600px]:max-w-none">
-                        {topTracks.map((t) => (
-                            <ContextMenu key={t.rank}>
-                              <ContextMenuTrigger asChild>
-                                <div
-                                    className={`group flex items-center gap-3 px-3 py-1.5 rounded-md hover:bg-accent/50 ${t.inLibrary ? "cursor-pointer" : ""}`}
-                                    onDoubleClick={() => t.inLibrary && playPopular(t.rank)}
-                                    onClick={(e) => { if (e.detail === 1 && t.inLibrary && (e.target as Element).closest("[data-pop-play]")) playPopular(t.rank); }}>
-                                    <span className={`w-5 text-right text-sm text-muted-foreground tabular-nums ${t.inLibrary ? "group-hover:hidden" : ""}`}>{t.rank}</span>
-                                    {t.inLibrary && <span data-pop-play className="w-5 hidden group-hover:flex justify-end cursor-pointer"><Play className="h-3.5 w-3.5 fill-current hover:text-primary" /></span>}
-                                    <div className="flex-1 min-w-0">
-                                        <div className="flex items-center gap-1.5 min-w-0">
-                                            <span className="truncate text-sm">{t.title}</span>
-                                            {t.inLibrary && <QualityStamp codec={t.codec} sampleRate={t.sampleRate} bitrate={t.bitrate} className="shrink-0" />}
-                                        </div>
-                                        <div className="truncate text-xs text-muted-foreground">
-                                            {t.artist}{t.album ? ` · ${t.album}` : ""}
-                                        </div>
-                                    </div>
-                                    {t.inLibrary
-                                        ? <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary/15 text-primary whitespace-nowrap">In library</span>
-                                        : (<>
-                                            {downloadingTrack === t.spotifyId
-                                                ? <Spinner className="h-4 w-4 shrink-0" />
-                                                : t.spotifyId && (
-                                                    <button type="button"
-                                                        className="shrink-0 text-amber-500 hover:text-amber-400 transition-colors cursor-pointer disabled:opacity-50"
-                                                        title="Download this track"
-                                                        onClick={(e) => { e.stopPropagation(); downloadPopular(t); }}>
-                                                        <Download className="h-4 w-4" />
-                                                    </button>
-                                                )}
-                                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground whitespace-nowrap">Not in library</span>
-                                        </>)}
-                                </div>
-                              </ContextMenuTrigger>
-                              <ContextMenuContent>
-                                {t.inLibrary && (
-                                    <ContextMenuItem onClick={() => playPopular(t.rank)}>
-                                        <Play className="h-4 w-4 mr-2" /> Play
-                                    </ContextMenuItem>
-                                )}
-                                {t.inLibrary && t.libraryTrackId && (
-                                    <ContextMenuItem onClick={() => void queuePopular(t)}>
-                                        <ListEnd className="h-4 w-4 mr-2" /> Add to queue
-                                    </ContextMenuItem>
-                                )}
-                                {!t.inLibrary && t.spotifyId && (
-                                    <ContextMenuItem onClick={() => downloadPopular(t)}>
-                                        <Download className="h-4 w-4 mr-2" /> Download
-                                    </ContextMenuItem>
-                                )}
-                                {t.spotifyId && (
-                                    <ContextMenuItem onClick={() => setFixTrack(t)}>
-                                        <Link2 className="h-4 w-4 mr-2" /> Fix match…
-                                    </ContextMenuItem>
-                                )}
-                                <ContextMenuItem onClick={() => goToPopularAlbum(t)}>
-                                    <Disc3 className="h-4 w-4 mr-2" /> Go to album
-                                </ContextMenuItem>
-                              </ContextMenuContent>
-                            </ContextMenu>
-                        ))}
-                        {fixTrack && (
-                            <FixTrackMatchDialog
-                                open
-                                spotifyId={fixTrack.spotifyId}
-                                initialQuery={fixTrack.title}
-                                currentTrackId={fixTrack.libraryTrackId ? Number(fixTrack.libraryTrackId) : undefined}
-                                onClose={() => setFixTrack(null)}
-                                onApplied={reloadTopTracks}
-                            />
-                        )}
-                    </div>
-                </div>
-            )}
-            </div>
-            {spotifyPlaylists.length > 0 && (
-                <div className="mb-7">
-                    <div className="text-xl font-bold mb-3">On Spotify</div>
-                    <div className="flex gap-4 flex-wrap">
-                        {spotifyPlaylists.map((p) => (
-                            <button key={p.id} type="button" title={`Open ${p.name}`}
-                                onClick={() => openSpotifyPlaylistView(p.url)}
-                                className="group w-36 text-left rounded-lg p-2.5 bg-card hover:bg-accent transition cursor-pointer">
-                                <div className="relative aspect-square mb-2 rounded-md overflow-hidden bg-muted">
-                                    {p.image && <img src={p.image} alt="" loading="lazy" className="w-full h-full object-cover" />}
-                                    <div className="absolute bottom-1.5 right-1.5 h-9 w-9 rounded-full bg-primary text-primary-foreground shadow-lg flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
-                                        <ListMusic className="h-4 w-4" />
-                                    </div>
-                                </div>
-                                <div className="text-sm font-medium truncate">{p.name}</div>
-                                <div className="text-[11px] text-muted-foreground truncate">by {p.owner}</div>
-                            </button>
-                        ))}
-                    </div>
-                </div>
-            )}
-            {ordered.length === 0 && appearsOn.length === 0 && <div className="text-sm text-muted-foreground">No releases.</div>}
-            {ordered.map((section) => (
-                <div key={section} className="mb-7">
-                    <div className="text-xl font-bold mb-3">{section}</div>
-                    <AlbumGrid albums={groups.get(section)!} onOpen={onOpenAlbum} onArtist={onArtist} onEdit={onEdit} selectedKeys={selectedKeys} onToggle={onToggle} />
-                </div>
-            ))}
-            {appearsOn.length > 0 && (
-                <div className="mb-7">
-                    <div className="text-xl font-bold mb-3">Appears On</div>
-                    <AlbumGrid albums={appearsOn} onOpen={onOpenAlbum} onArtist={onArtist} onEdit={onEdit} selectedKeys={selectedKeys} onToggle={onToggle} />
-                </div>
-            )}
-        </div>
-    );
-}
 
 function Empty({ onOpen }: { onOpen: () => void }) {
     return (

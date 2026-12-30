@@ -35,10 +35,14 @@ type ArtistReleaseCheck struct {
 }
 
 type ArtistCatalog struct {
+	SpotifyID string               `json:"spotifyId"`
 	Releases  []ArtistReleaseCheck `json:"releases"`
 	CheckedAt int64                `json:"checkedAt"` // unix seconds
 	// Stale: the saved list is old enough to be worth refreshing.
 	Stale bool `json:"stale"`
+	// Partial: the songs of each release are still being fetched, so what is
+	// owned and which copy is explicit isn't settled yet.
+	Partial bool `json:"partial"`
 }
 
 const catalogFreshFor = 24 * time.Hour
@@ -64,8 +68,9 @@ type catalogTrack struct {
 
 // GetArtistCatalog lists an artist's releases with what the library has of
 // each. Fetching a discography takes one request per release, so the list is
-// saved and answered from there; refresh fetches it again.
-func GetArtistCatalog(name string, refresh bool) (ArtistCatalog, error) {
+// saved and answered from there; refresh fetches it again. onPartial, when
+// given, gets the bare release list as soon as it is known.
+func GetArtistCatalog(name string, refresh bool, onPartial func(ArtistCatalog)) (ArtistCatalog, error) {
 	out := ArtistCatalog{Releases: []ArtistReleaseCheck{}}
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -78,9 +83,18 @@ func GetArtistCatalog(name string, refresh bool) (ArtistCatalog, error) {
 		}
 		saveArtistSpotifyMatch(name, spid)
 	}
+	out.SpotifyID = spid
 	list, checkedAt := loadSavedCatalog(spid)
 	if refresh || checkedAt == 0 {
-		fetched, err := fetchCatalog(spid)
+		var onList func([]catalogRelease)
+		if onPartial != nil && checkedAt == 0 {
+			onList = func(list []catalogRelease) {
+				if idx, err := loadOwnedIndex(); err == nil {
+					onPartial(ArtistCatalog{SpotifyID: spid, Releases: checkReleases(idx, name, list), Partial: true})
+				}
+			}
+		}
+		fetched, err := fetchCatalog(spid, onList)
 		if err != nil {
 			return out, err
 		}
@@ -134,10 +148,16 @@ func saveCatalog(spid string, list []catalogRelease, checkedAt int64) {
 	}
 }
 
-func fetchCatalog(spid string) ([]catalogRelease, error) {
+func fetchCatalog(spid string, onList func([]catalogRelease)) ([]catalogRelease, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	data, err := GetFilteredSpotifyData(ctx, "https://open.spotify.com/artist/"+spid+"/discography/all", false, time.Second, ", ", nil)
+	// The callback gets the release list first, then each release's songs.
+	callback := func(data interface{}) {
+		if p, ok := data.(ArtistDiscographyPayload); ok && onList != nil {
+			onList(catalogReleases(p))
+		}
+	}
+	data, err := GetFilteredSpotifyData(ctx, "https://open.spotify.com/artist/"+spid+"/discography/all", false, time.Second, ", ", callback)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +170,12 @@ func fetchCatalog(spid string) ([]catalogRelease, error) {
 	default:
 		return nil, fmt.Errorf("unexpected discography response")
 	}
+	// Releases the artist only appears on (soundtracks, compilations, other
+	// artists' albums) — the Spotify artist page's "Appears On" shelf.
+	return append(catalogReleases(payload), fetchArtistAppearsOn(spid)...), nil
+}
+
+func catalogReleases(payload ArtistDiscographyPayload) []catalogRelease {
 	tracks := map[string][]catalogTrack{}
 	for _, t := range payload.TrackList {
 		tracks[t.AlbumID] = append(tracks[t.AlbumID], catalogTrack{Name: t.Name, Artists: t.Artists, Seconds: t.DurationMS / 1000})
@@ -166,9 +192,7 @@ func fetchCatalog(spid string) ([]catalogRelease, error) {
 		list = append(list, catalogRelease{ID: a.ID, Name: a.Name, Type: strings.ToLower(a.AlbumType), Date: a.ReleaseDate,
 			Cover: a.Images, URL: url, Total: a.TotalTracks, Explicit: a.IsExplicit, Tracks: tracks[a.ID]})
 	}
-	// Releases the artist only appears on (soundtracks, compilations, other
-	// artists' albums) — the Spotify artist page's "Appears On" shelf.
-	return append(list, fetchArtistAppearsOn(spid)...), nil
+	return list
 }
 
 var (

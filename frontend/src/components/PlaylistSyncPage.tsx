@@ -159,7 +159,7 @@ export function PlaylistSyncPage() {
     };
 
     // Context-menu nav: prefer the library page; if we don't have the artist
-    // or album locally, land on the Download page with it fetched instead.
+    // or album locally, land on the Search page with it fetched instead.
     const goToArtist = async (m: Match) => {
         const artist = (m.ref.artistNames || [])[0] || m.local?.artist || "";
         if (!artist) { toast.error("No artist on this track"); return; }

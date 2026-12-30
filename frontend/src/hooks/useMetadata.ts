@@ -16,12 +16,14 @@ export function useMetadata() {
     const [lastPlaylistUrl, setLastPlaylistUrl] = useState("");
     const [showVpnAdviceDialog, setShowVpnAdviceDialog] = useState(false);
     const [fetchFailureReason, setFetchFailureReason] = useState("");
-    const loadingToastId = useRef<string | number | null>(null);
-    const fetchedCount = useRef(0);
-    const currentName = useRef("");
     // Back stack: drilling Track → Album → Artist pushes each view so Back
     // returns to the previous one instead of dumping to home.
     const metadataRef = useRef<SpotifyMetadataResponse | null>(null);
+    // Leaving for the search page abandons a fetch that's still running.
+    const requestSeq = useRef(0);
+    // Every fetch streams its songs to all listeners, including ones that only
+    // fill the queue; they are shown only while this hook is opening something.
+    const showStream = useRef(false);
     const viewStack = useRef<SpotifyMetadataResponse[]>([]);
     useEffect(() => {
         metadataRef.current = metadata;
@@ -49,48 +51,9 @@ export function useMetadata() {
         return results[0]?.external_urls || null;
     };
     useEffect(() => {
-        if (loading) {
-            fetchedCount.current = 0;
-            currentName.current = "";
-            loadingToastId.current = toast.silentInfo("fetching metadata...", {
-                duration: Infinity,
-                description: "please wait while we retrieve the information"
-            });
-            return;
-        }
-        if (loadingToastId.current) {
-            toast.dismiss(loadingToastId.current);
-            loadingToastId.current = null;
-        }
-    }, [loading]);
-    useEffect(() => {
         const handler = (data: MetadataStreamEvent) => {
-            if (!data) {
+            if (!data || !showStream.current) {
                 return;
-            }
-            if (Array.isArray(data)) {
-                fetchedCount.current += data.length;
-                if (loadingToastId.current && currentName.current) {
-                    toast.silentInfo(`fetching tracks for ${currentName.current.toLowerCase()}...`, {
-                        id: loadingToastId.current,
-                        description: `${fetchedCount.current.toLocaleString()} tracks fetched`
-                    });
-                }
-            }
-            else {
-                const baseInfo = data;
-                const name = "artist_info" in baseInfo ? baseInfo.artist_info.name :
-                    "album_info" in baseInfo ? baseInfo.album_info.name :
-                        "playlist_info" in baseInfo ? (baseInfo.playlist_info.name || baseInfo.playlist_info.owner.name) : "";
-                if (name) {
-                    currentName.current = name;
-                    if (loadingToastId.current) {
-                        toast.silentInfo(`fetching tracks for ${name.toLowerCase()}...`, {
-                            id: loadingToastId.current,
-                            description: `${fetchedCount.current.toLocaleString()} tracks fetched`
-                        });
-                    }
-                }
             }
             setMetadata(prev => {
                 if (Array.isArray(data)) {
@@ -126,12 +89,14 @@ export function useMetadata() {
             return "artist";
         return "unknown";
     };
-    const fetchMetadataDirectly = async (url: string) => {
+    const fetchMetadataDirectly = async (url: string): Promise<boolean> => {
         const urlType = getUrlType(url);
         logger.info(`fetching ${urlType} metadata...`);
         logger.debug(`url: ${url}`);
         const previousView = metadataRef.current;
+        const request = ++requestSeq.current;
         setLoading(true);
+        showStream.current = true;
         // Metadata must be nulled here: streamed track chunks append to whatever
         // view is current, so the old view can't stay up during a streaming fetch.
         setMetadata(null);
@@ -139,14 +104,15 @@ export function useMetadata() {
             const startTime = Date.now();
             const timeout = urlType === "artist" ? 60 : 300;
             const data = await fetchSpotifyMetadata(url, true, 1.0, timeout);
+            if (request !== requestSeq.current) return true;
             const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
             if ("playlist_info" in data) {
                 const playlistInfo = data.playlist_info;
                 if (!playlistInfo.owner.name && playlistInfo.tracks.total === 0 && data.track_list.length === 0) {
                     logger.warning("playlist appears to be empty or private");
                     toast.error("Playlist not found or may be private");
-                    setMetadata(null);
-                    return;
+                    setMetadata(previousView);
+                    return false;
                 }
             }
             else if ("album_info" in data) {
@@ -154,8 +120,8 @@ export function useMetadata() {
                 if (!albumInfo.name && albumInfo.total_tracks === 0 && data.track_list.length === 0) {
                     logger.warning("album appears to be empty or not found");
                     toast.error("Album not found or may be private");
-                    setMetadata(null);
-                    return;
+                    setMetadata(previousView);
+                    return false;
                 }
             }
             pushView(previousView);
@@ -178,27 +144,35 @@ export function useMetadata() {
                 logger.debug(`${data.album_list.length} albums, ${data.track_list.length} tracks`);
             }
             logger.info(`fetch completed in ${elapsed}s`);
-            toast.success("Metadata fetched successfully");
+            return true;
         }
         catch (err) {
+            if (request !== requestSeq.current) return true;
             const errorMsg = err instanceof Error ? err.message : "Failed to fetch metadata";
             logger.error(`fetch failed: ${errorMsg}`);
             toast.error(errorMsg);
             showFetchFailureAdvice(errorMsg);
+            setMetadata(previousView);
+            return false;
         }
         finally {
-            setLoading(false);
+            if (request === requestSeq.current) {
+                showStream.current = false;
+                setLoading(false);
+            }
         }
     };
     // Fallback catalog: assemble the artist's discography from Qobuz when
     // Spotify's listing is missing or sparse (artists who pulled their music).
     const fetchQobuzArtist = async (artistName: string) => {
         const previousView = metadataRef.current;
+        const request = ++requestSeq.current;
         setLoading(true);
         setMetadata(null);
         logger.info(`fetching ${artistName} discography from Qobuz...`);
         try {
             const jsonString = await GetQobuzArtistDiscography(artistName);
+            if (request !== requestSeq.current) return;
             const data = JSON.parse(jsonString);
             // Switching catalog source shouldn't lose the artist's identity —
             // keep the richer Spotify profile (bio, banner, gallery, stats)
@@ -226,28 +200,28 @@ export function useMetadata() {
             toast.success(`Loaded ${data.album_list?.length || 0} releases from Qobuz`);
         }
         catch (err) {
+            if (request !== requestSeq.current) return;
             const msg = err instanceof Error ? err.message : `${err}`;
             logger.error(`Qobuz discography failed: ${msg}`);
             toast.error(msg);
             setMetadata(previousView);
         }
         finally {
-            setLoading(false);
+            if (request === requestSeq.current) setLoading(false);
         }
     };
     const handleFetchMetadata = async (url: string) => {
         if (!url.trim()) {
             logger.warning("empty url provided");
             toast.error("Please enter a Spotify URL");
-            return;
+            return false;
         }
         let urlToFetch = url.trim();
         if (urlToFetch.includes("/artist/") && !urlToFetch.includes("/discography")) {
             urlToFetch = urlToFetch.replace(/\/$/, "") + "/discography/all";
             logger.debug("converted to discography url");
         }
-        await fetchMetadataDirectly(urlToFetch);
-        return urlToFetch;
+        return fetchMetadataDirectly(urlToFetch);
     };
     const handleAlbumClick = async (album: {
         id: string;
@@ -284,19 +258,21 @@ export function useMetadata() {
         }
         logger.info(`fetching album: ${album.name}...`);
         logger.debug(`url: ${albumUrl}`);
+        const request = ++requestSeq.current;
         setLoading(true);
         // Keep the current view visible while the album loads, then swap to it —
         // nulling metadata here blanks to the home screen and causes a flash.
+        const opening = toast.silentInfo(`Opening ${album.name}…`, { duration: Infinity });
         try {
             const startTime = Date.now();
             const data = await fetchSpotifyMetadata(albumUrl);
+            if (request !== requestSeq.current) return "";
             const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
             if ("album_info" in data) {
                 const albumInfo = data.album_info;
                 if (!albumInfo.name && albumInfo.total_tracks === 0 && data.track_list.length === 0) {
                     logger.warning("album appears to be empty or not found");
                     toast.error("Album not found or may be private");
-                    setMetadata(null);
                     return albumUrl;
                 }
             }
@@ -310,6 +286,7 @@ export function useMetadata() {
             return albumUrl;
         }
         catch (err) {
+            if (request !== requestSeq.current) return "";
             const errorMsg = err instanceof Error ? err.message : "Failed to fetch album metadata";
             logger.error(`fetch failed: ${errorMsg}`);
             toast.error(errorMsg);
@@ -317,7 +294,8 @@ export function useMetadata() {
             return "";
         }
         finally {
-            setLoading(false);
+            toast.dismiss(opening);
+            if (request === requestSeq.current) setLoading(false);
         }
     };
     const handleArtistClick = async (artist: {
@@ -357,7 +335,11 @@ export function useMetadata() {
         handleArtistClick,
         goBack,
         resetMetadata: () => {
+            requestSeq.current++;
+            showStream.current = false;
             viewStack.current = [];
+            metadataRef.current = null;
+            setLoading(false);
             setMetadata(null);
         },
     };

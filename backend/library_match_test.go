@@ -102,7 +102,7 @@ func TestCatalogMarksWhatIsMissing(t *testing.T) {
 		{ID: "guest", Name: "Some Soundtrack", Type: "appears_on", Date: "2016"},
 	}, time.Now().Unix())
 
-	cat, err := GetArtistCatalog("Bleachers", false)
+	cat, err := GetArtistCatalog("Bleachers", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestOldCatalogIsShownButMarkedStale(t *testing.T) {
 	openTestLibrary(t)
 	mustExec(t, libDB, "INSERT INTO artist_art(name, path, spotify_id) VALUES('Bleachers', '', 'sp-b')")
 	saveCatalog("sp-b", []catalogRelease{{ID: "a", Name: "Gone Now", Type: "album", Total: 12}}, time.Now().Add(-48*time.Hour).Unix())
-	cat, err := GetArtistCatalog("Bleachers", false)
+	cat, err := GetArtistCatalog("Bleachers", false, nil)
 	if err != nil || len(cat.Releases) != 1 || !cat.Stale {
 		t.Fatalf("got %+v, %v; want the saved release, marked stale", cat, err)
 	}
@@ -182,6 +182,21 @@ func TestExtrasAreNotMissingMusic(t *testing.T) {
 	for _, r := range list {
 		if r.Extra != want[r.ID] {
 			t.Errorf("%s: extra = %v, want %v", r.ID, r.Extra, want[r.ID])
+		}
+	}
+}
+
+func TestLinkOnlineArtist(t *testing.T) {
+	openTestLibrary(t)
+	addSong(t, "Dammit", "blink‐182", "Dude Ranch", 165)
+	for _, step := range []struct{ name, id, want string }{
+		{"blink-182", "sp-blink", "blink‐182"}, // the library's spelling, now linked
+		{"blink-182", "sp-blink", "blink‐182"}, // and again
+		{"blink-182", "sp-tribute", ""},        // a namesake doesn't take over the page
+		{"Not Owned", "sp-new", "Not Owned"},   // artists outside the library open too
+	} {
+		if got, err := LinkOnlineArtist(step.name, step.id); err != nil || got != step.want {
+			t.Errorf("LinkOnlineArtist(%q, %q) = %q, %v; want %q", step.name, step.id, got, err, step.want)
 		}
 	}
 }

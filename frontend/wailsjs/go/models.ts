@@ -103,9 +103,11 @@ export namespace backend {
 	    }
 	}
 	export class ArtistCatalog {
+	    spotifyId: string;
 	    releases: ArtistReleaseCheck[];
 	    checkedAt: number;
 	    stale: boolean;
+	    partial: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new ArtistCatalog(source);
@@ -113,9 +115,11 @@ export namespace backend {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.spotifyId = source["spotifyId"];
 	        this.releases = this.convertValues(source["releases"], ArtistReleaseCheck);
 	        this.checkedAt = source["checkedAt"];
 	        this.stale = source["stale"];
+	        this.partial = source["partial"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
