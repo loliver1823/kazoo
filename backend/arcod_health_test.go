@@ -13,7 +13,7 @@ func resetArcodHealth(t *testing.T) {
 	t.Helper()
 	reset := func() {
 		arcodHealth.Lock()
-		arcodHealth.failures, arcodHealth.last, arcodHealth.pause = 0, 0, 0
+		arcodHealth.failures, arcodHealth.blocked, arcodHealth.last, arcodHealth.good, arcodHealth.pause = 0, 0, 0, 0, 0
 		arcodHealth.Unlock()
 		arcodLimitUntil.Store(0)
 		changeLimits(func(l *serviceLimitState) { *l = serviceLimitState{} })
@@ -113,5 +113,47 @@ func TestABadSongAsksArcodOnlyWhereItCanHelp(t *testing.T) {
 func TestArcodsReasonIsNotedWithoutLinks(t *testing.T) {
 	if got := reAnyLink.ReplaceAllString(`probe failed: Get "https://cdn.example/x?sig=secret": EOF`, "(link)"); strings.Contains(got, "secret") {
 		t.Fatal(got)
+	}
+}
+
+// Seen on 2026-12-31: arcod answered "not available" for every song and
+// counted each one, so a queue used up the hour without a download.
+func TestArcodIsLeftAloneWhenEverySongIsNotAvailable(t *testing.T) {
+	resetArcodHealth(t)
+	asked := 0
+	useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	for id := int64(1); id <= 100; id++ {
+		_, _ = NewQobuzDownloader().arcodStream(id, "27")
+	}
+	if asked != arcodBlockedAllowed || !GetServiceLimits(time.Now()).ArcodDown {
+		t.Fatalf("asked %d times, want %d; %+v", asked, arcodBlockedAllowed, GetServiceLimits(time.Now()))
+	}
+}
+
+// One album that its label blocks is no reason to leave arcod alone.
+func TestABlockedAlbumDoesNotStopArcod(t *testing.T) {
+	resetArcodHealth(t)
+	useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/audio":
+			_, _ = w.Write([]byte("fLaC"))
+		case strings.HasSuffix(r.URL.Path, "/900"):
+			_ = json.NewEncoder(w).Encode(arcodStreamResponse{URL: srvURL(r) + "/audio", MimeType: "audio/flac"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	q := NewQobuzDownloader()
+	if _, err := q.arcodStream(900, "27"); err != nil {
+		t.Fatal(err)
+	}
+	for id := int64(1); id <= 20; id++ {
+		_, _ = q.arcodStream(id, "27")
+	}
+	if arcodLimitUntil.Load() != 0 {
+		t.Fatal("arcod was left alone although it still delivers")
 	}
 }
