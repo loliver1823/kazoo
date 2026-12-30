@@ -11,7 +11,7 @@ export function clockTime(unixSecs: number, nowSecs: number): string {
 
 export function arcodText(l: backend.ServiceLimits, nowSecs: number): string {
     const when = (at: number) => `${clockTime(at, nowSecs)} (in ${formatWait(at - nowSecs)})`;
-    if (l.blocked_to > nowSecs) return `limit reached, tries again at ${when(l.blocked_to)}`;
+    if (l.blocked_to > nowSecs) return `${l.arcod_down ? "not delivering songs right now" : "limit reached"}, tries again at ${when(l.blocked_to)}`;
     const used = `${l.hour_used} of ${l.hour_limit} songs used this hour`;
     if (l.hour_used >= l.hour_limit && l.frees_at > nowSecs) return `${used}, more from ${when(l.frees_at)}`;
     return l.hour_used > 0 && l.frees_at > nowSecs ? `${used}, first one frees up at ${clockTime(l.frees_at, nowSecs)}` : used;

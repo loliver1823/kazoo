@@ -36,6 +36,7 @@ type ServiceLimits struct {
 	DayLimit  int   `json:"day_limit"` // 0: the service never named one
 	FreesAt   int64 `json:"frees_at"`  // when the oldest song of this hour stops counting
 	BlockedTo int64 `json:"blocked_to"`
+	ArcodDown bool  `json:"arcod_down"` // blocked because it does not deliver
 
 	// Zarz: until when its pass is good, or until when it wants no check.
 	PassUntil    int64 `json:"pass_until"`
@@ -48,6 +49,7 @@ type serviceLimitState struct {
 	HourLimit    int     `json:"hour_limit,omitempty"`
 	DayLimit     int     `json:"day_limit,omitempty"`
 	BlockedToMs  int64   `json:"blocked_to_ms,omitempty"`
+	ArcodDown    bool    `json:"arcod_down,omitempty"`
 	RefusedUntil int64   `json:"refused_until,omitempty"`
 	PassRefused  bool    `json:"pass_refused,omitempty"`
 }
@@ -140,7 +142,7 @@ func noteArcodLimit(header http.Header, body []byte, now time.Time) time.Duratio
 	until := now.Add(pause)
 	arcodLimitUntil.Store(until.UnixMilli())
 	changeLimits(func(l *serviceLimitState) {
-		l.BlockedToMs = until.UnixMilli()
+		l.BlockedToMs, l.ArcodDown = until.UnixMilli(), false
 		// A refused request does not count.
 		if n := len(l.Uses); n > 0 {
 			l.Uses = l.Uses[:n-1]
@@ -204,7 +206,7 @@ func GetServiceLimits(now time.Time) ServiceLimits {
 		}
 	}
 	if until := arcodLimitUntil.Load(); until > now.UnixMilli() {
-		out.BlockedTo = (until + 999) / 1000
+		out.BlockedTo, out.ArcodDown = (until+999)/1000, limits.ArcodDown
 	}
 	if limitsPass > now.Unix() {
 		out.PassUntil = limitsPass

@@ -436,6 +436,7 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 	}
 
 	copiesTried := false
+	var arcodErr error // why arcod had nothing at the quality before
 	downloadFunc := func(qual string, skipZarz bool) (string, error) {
 		if q.noBrowser {
 			streamURL, err := q.getQobuzDABDownloadURL(trackID, qual)
@@ -452,17 +453,14 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 			}
 			Dbgf("DAB browserless stream failed: %v; trying Arcod\n", err)
 
-			streamURL, err = q.getQobuzArcodDownloadURL(trackID, qual)
-			if err == nil {
-				// The resolver can succeed while its shared upstream account
-				// pool returns 502. Probe the first audio bytes so Kazoo falls
-				// back immediately instead of accepting a tiny error body.
-				if probeErr := q.probeQobuzFLACStream(streamURL); probeErr == nil {
+			// Every request counts against arcod's allowance.
+			if err = arcodErr; arcodAgain(arcodErr, qual) {
+				streamURL, err = q.arcodStream(trackID, qual)
+				if err == nil {
 					Dbgln("Success (Arcod, no browser check)")
 					return streamURL, nil
-				} else {
-					err = probeErr
 				}
+				arcodErr = err
 			}
 			if IsDownloadCancelledError(err) {
 				return "", err
@@ -471,10 +469,7 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 			if errors.Is(err, errQobuzEditionBlocked) && !copiesTried {
 				copiesTried = true
 				for _, id := range q.sameRecording {
-					copyURL, copyErr := q.getQobuzArcodDownloadURL(id, qual)
-					if copyErr == nil {
-						copyErr = q.probeQobuzFLACStream(copyURL)
-					}
+					copyURL, copyErr := q.arcodStream(id, qual)
 					if copyErr == nil {
 						Dbgf("Success (Arcod, same recording on another edition: %d)\n", id)
 						return copyURL, nil

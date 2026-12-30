@@ -157,7 +157,7 @@ func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string
 	}
 
 	if time.Now().UnixMilli() < arcodLimitUntil.Load() {
-		return "", errors.New("arcod's hourly limit is reached")
+		return "", errArcodPaused
 	}
 	endpoint := fmt.Sprintf("%s/api/player/stream/%d?quality=%s", strings.TrimRight(arcodBaseURL, "/"), trackID, url.QueryEscape(quality))
 	req, err := NewRequestWithDefaultHeaders(http.MethodGet, endpoint, nil)
@@ -180,9 +180,13 @@ func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		noteArcodLimit(resp.Header, body, time.Now())
+		return "", fmt.Errorf("arcod: %w: %s", errArcodPaused, previewQobuzResponseBody(body, 200))
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return "", fmt.Errorf("arcod stream lookup: %w: %s", errQobuzEditionBlocked, previewQobuzResponseBody(body, 200))
+	}
+	if arcodStatusDependsOnQuality(resp.StatusCode) {
+		return "", fmt.Errorf("arcod stream lookup returned status %d (%w): %s", resp.StatusCode, errArcodQuality, previewQobuzResponseBody(body, 200))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("arcod stream lookup returned status %d: %s", resp.StatusCode, previewQobuzResponseBody(body, 200))
@@ -193,10 +197,10 @@ func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string
 		return "", fmt.Errorf("failed to decode arcod stream response: %w", err)
 	}
 	if !qobuzURLLooksStreamable(stream.URL) {
-		return "", fmt.Errorf("arcod returned no streamable URL")
+		return "", fmt.Errorf("arcod returned no streamable URL (%w)", errArcodQuality)
 	}
 	if quality != "5" && !strings.EqualFold(strings.TrimSpace(stream.MimeType), "audio/flac") {
-		return "", fmt.Errorf("arcod returned %q, not a FLAC stream", stream.MimeType)
+		return "", fmt.Errorf("arcod returned %q, not a FLAC stream (%w)", stream.MimeType, errArcodQuality)
 	}
 	return strings.TrimSpace(stream.URL), nil
 }

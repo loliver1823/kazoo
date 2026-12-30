@@ -101,4 +101,18 @@ describe('DownloadQueueView', () => {
             expect(screen.queryByText(/Preparing|resolving|tagging/i)).toBeNull()
         }
     })
+
+    it('offers the backup while everything waits for the fast source, unless it takes no checks', async () => {
+        const secs = Math.floor(T0 / 1000)
+        const limits = { hour_used: 120, hour_limit: 120, day_used: 120, day_limit: 0, frees_at: 0, blocked_to: secs + 600, arcod_down: false, pass_until: 0, refused_until: 0, pass_refused: false }
+        const waiting = { cooldown: true, cooldown_secs: 600, cooldown_message: 'The fast source has reached its hourly limit.' }
+        backend.GetDownloadQueue.mockResolvedValue(queueInfo({ ...waiting, limits }))
+        render(createElement(DownloadQueueView))
+        await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+        expect(screen.getByText('Use the backup now (needs a check)')).toBeInTheDocument()
+
+        backend.GetDownloadQueue.mockResolvedValue(queueInfo({ ...waiting, limits: { ...limits, refused_until: secs + 900 } }))
+        await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+        expect(screen.queryByText('Use the backup now (needs a check)')).toBeNull()
+    })
 })

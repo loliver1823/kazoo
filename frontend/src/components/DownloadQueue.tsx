@@ -268,6 +268,10 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         await refreshQueue();
     };
 
+    // Everything waits for the fast source: a check opens the backup meanwhile.
+    const backupCheckHelps = !!queueInfo.limits && queueInfo.limits.blocked_to > nowSecs
+        && queueInfo.limits.pass_until <= nowSecs && queueInfo.limits.refused_until <= nowSecs;
+
     const togglePause = async () => {
         await SetQueuePaused(!queueInfo.paused);
         await refreshQueue();
@@ -354,7 +358,9 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-300">
             <Timer className="h-4 w-4 shrink-0"/>
             <span>
-              {queueInfo.cooldown_message.includes("hourly limit")
+              {queueInfo.cooldown_message.includes("not delivering")
+                ? `The fast source isn't delivering songs right now. Kazoo tries it again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
+                : queueInfo.cooldown_message.includes("hourly limit")
                 ? `The fast source has reached its hourly limit. Kazoo goes on by itself in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : queueInfo.cooldown_message.includes("no more tries")
                 ? `The check service says there were too many tries. Kazoo goes on by itself in ${formatWait(queueInfo.cooldown_secs || 0)}.`
@@ -364,9 +370,9 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
                 ? `These tracks need a quick check in the browser. Kazoo asks again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : `No source can deliver these tracks right now. Kazoo tries again in ${formatWait(queueInfo.cooldown_secs || 0)}.`}
             </span>
-            {queueInfo.needs_check && (
+            {(queueInfo.needs_check || backupCheckHelps) && (
               <Button size="sm" variant="secondary" className="h-7 text-xs ml-auto shrink-0" onClick={() => { requestCheck(); StartVerification().catch(() => {}); toast.info("Opening the check…"); }}>
-                Do the check now
+                {queueInfo.needs_check ? "Do the check now" : "Use the backup now (needs a check)"}
               </Button>
             )}
           </div>

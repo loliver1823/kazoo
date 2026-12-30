@@ -29,6 +29,7 @@ const (
 	parkCheckMessage   = "The queued tracks need a quick check first."
 	parkPersonMessage  = "The queued tracks wait for someone to do a quick check."
 	parkLimitMessage   = "The fast source has reached its hourly limit."
+	parkDownMessage    = "The fast source is not delivering right now."
 	parkRefusedMessage = "The check service wants no more tries for now."
 )
 
@@ -255,6 +256,9 @@ func queueWaitLocked(nowMs int64) (untilMs int64, message string) {
 	}
 	if untilMs == 0 {
 		return 0, ""
+	}
+	if message == parkLimitMessage && arcodIsDown() {
+		message = parkDownMessage
 	}
 	if message == "" {
 		message = parkWaitingMessage

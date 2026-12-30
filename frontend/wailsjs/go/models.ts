@@ -590,6 +590,7 @@ export namespace backend {
 	    day_limit: number;
 	    frees_at: number;
 	    blocked_to: number;
+	    arcod_down: boolean;
 	    pass_until: number;
 	    refused_until: number;
 	    pass_refused: boolean;
@@ -606,6 +607,7 @@ export namespace backend {
 	        this.day_limit = source["day_limit"];
 	        this.frees_at = source["frees_at"];
 	        this.blocked_to = source["blocked_to"];
+	        this.arcod_down = source["arcod_down"];
 	        this.pass_until = source["pass_until"];
 	        this.refused_until = source["refused_until"];
 	        this.pass_refused = source["pass_refused"];
