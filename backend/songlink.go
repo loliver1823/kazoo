@@ -32,6 +32,9 @@ type SongLinkURLs struct {
 	TidalURL  string `json:"tidal_url"`
 	AmazonURL string `json:"amazon_url"`
 	ISRC      string `json:"isrc"`
+	// Problems says which lookups failed, so a missing link is not taken
+	// for a song the service does not have.
+	Problems string `json:"-"`
 }
 
 type TrackAvailability struct {
@@ -115,6 +118,7 @@ func (s *SongLinkClient) GetAllURLsFromSpotify(spotifyTrackID string, region str
 		urls.TidalURL = links.TidalURL
 		urls.AmazonURL = normalizeAmazonMusicURL(links.AmazonURL)
 		urls.ISRC = links.ISRC
+		urls.Problems = links.problems
 	}
 
 	if urls.TidalURL == "" && urls.AmazonURL == "" {

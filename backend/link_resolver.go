@@ -11,6 +11,8 @@ type resolvedTrackLinks struct {
 	AmazonURL string
 	DeezerURL string
 	ISRC      string
+	// problems says which lookups failed, also when another one answered.
+	problems string
 }
 
 const (
@@ -20,6 +22,7 @@ const (
 
 func (s *SongLinkClient) resolveSpotifyTrackLinks(spotifyTrackID string, region string) (*resolvedTrackLinks, error) {
 	links := &resolvedTrackLinks{}
+	applySavedTrackLinks(links, spotifyTrackID)
 	var attempts []string
 
 	isrc, err := s.lookupSpotifyISRC(spotifyTrackID)
@@ -53,6 +56,7 @@ func (s *SongLinkClient) resolveSpotifyTrackLinks(spotifyTrackID string, region 
 		}
 	}
 
+	links.problems = strings.Join(attempts, " | ")
 	if hasAnySongLinkData(links) {
 		return links, nil
 	}

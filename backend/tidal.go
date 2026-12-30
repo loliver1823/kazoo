@@ -164,6 +164,9 @@ func (t *TidalDownloader) GetTidalURLFromSpotify(spotifyTrackID string) (string,
 
 	tidalURL := urls.TidalURL
 	if tidalURL == "" {
+		if urls.Problems != "" {
+			return "", fmt.Errorf("tidal link not found (%s)", urls.Problems)
+		}
 		return "", fmt.Errorf("tidal link not found")
 	}
 	Dbgf("Found Tidal URL: %s\n", tidalURL)
