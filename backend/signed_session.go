@@ -121,7 +121,20 @@ type signedSession struct {
 	refusedUntil time.Time
 	// lastPreverify is when the last early replacement check started.
 	lastPreverify time.Time
+	// personPassedAt is when someone last completed a check. A pass refused
+	// soon after says the service won't have us, however often they try.
+	// One refusal may be a hiccup and is checked again (passRefusals); a
+	// second one is not worth asking anyone for a third time.
+	personPassedAt time.Time
+	passRefusals   int
+	passRefused    bool
 }
+
+const (
+	passFreshFor     = 10 * time.Minute
+	passRefusedText  = "the check was passed, but the service then refused"
+	passRefusedPause = 30 * time.Minute
+)
 
 // verifyCooldownLocked is how long the current run of unfinished
 // verifications keeps the next one from opening.
@@ -136,6 +149,10 @@ func (s *signedSession) verifyCooldownLocked() time.Duration {
 // verifySucceededLocked ends the cooldown.
 func (s *signedSession) verifySucceededLocked() {
 	s.verifyFailedAt, s.verifyFailures = time.Time{}, 0
+	s.passRefused = false
+	if s.verifyPrompted {
+		s.personPassedAt = time.Now()
+	}
 }
 
 type signedSessionRecord struct {
@@ -392,8 +409,12 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 		return nil, &signedSessionError{name: s.cfg.name, err: err, unprompted: true}
 	}
 	if wait := time.Until(s.refusedUntil); wait > 0 {
+		reason := checkRefusedText
+		if s.passRefused {
+			reason = passRefusedText
+		}
 		return nil, &signedSessionError{name: s.cfg.name, unprompted: true, err: fmt.Errorf(
-			"%s; asking again in %d min", checkRefusedText, int(math.Ceil(wait.Minutes())))}
+			"%s; asking again in %d min", reason, int(math.Ceil(wait.Minutes())))}
 	}
 	// After a verification that was not completed, the callers queued
 	// behind it (and the rest of the queue) fall back to other sources for
@@ -412,6 +433,7 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	s.verifyPrompted = false
 	if err := s.establishLocked(record); err != nil {
 		if !errors.Is(err, ErrDownloadCancelled) {
+			Notef("check for %s not completed: %v", s.cfg.name, err)
 			s.verifyFailedAt, s.verifyErr = time.Now(), err
 			s.verifyFailures++
 			cooldown := s.verifyCooldownLocked()
@@ -426,6 +448,7 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 		return nil, &signedSessionError{name: s.cfg.name, err: err, unprompted: !s.verifyPrompted}
 	}
 	s.verifySucceededLocked()
+	Notef("check for %s passed (by a person: %v), pass lasts until %s", s.cfg.name, s.verifyPrompted, record.ExpiresAt)
 	return record, nil
 }
 
@@ -508,6 +531,11 @@ func (s *signedSession) invalidate(used *signedSessionRecord) {
 		record.clearCredentials()
 		_ = s.saveLocked(record)
 		cleared = true
+		if s.personPassedAt.IsZero() || time.Since(s.personPassedAt) > passFreshFor {
+			s.passRefusals = 0
+		} else if s.passRefusals++; s.passRefusals >= 2 {
+			s.refusedUntil, s.passRefused, s.passRefusals = time.Now().Add(passRefusedPause), true, 0
+		}
 	}
 	s.mu.Unlock()
 	if cleared && s.cfg.onCleared != nil {

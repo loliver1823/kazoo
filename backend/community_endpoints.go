@@ -220,6 +220,7 @@ func doCommunityRequest(client *http.Client, service string, reqFn func() (*http
 		// Stale/revoked session: drop it and re-verify once, then retry.
 		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPreconditionRequired) && !verificationRetried {
 			resp.Body.Close()
+			Notef("community refused the pass for %s: status %d", service, resp.StatusCode)
 			clearCommunitySessionCredentials()
 			verificationRetried = true
 			attempt--

@@ -21,3 +21,10 @@ func Dbgf(format string, args ...any) {
 		fmt.Printf(format, args...)
 	}
 }
+
+// Notef records the few events that explain a waiting queue, such as a check
+// that was accepted or a pass that was refused, in a home server's journal.
+// Never pass it a URL or anything a session consists of.
+func Notef(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+}

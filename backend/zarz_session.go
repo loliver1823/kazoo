@@ -250,7 +250,7 @@ func (s *signedSession) send(client *http.Client, method, path string, body []by
 			return r, nil
 		}
 		renewed = true
-		Dbgf("zarz gateway asked to %s; verifying again\n", strings.ReplaceAll(action, "_", " "))
+		Notef("zarz refused the pass at %s: status %d, %s", path, r.Status, r.Contract.Code)
 		s.invalidate(record)
 		if _, ticketed := headers[zarzTicketHeader]; ticketed {
 			return nil, errZarzSessionRenewed

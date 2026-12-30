@@ -108,3 +108,41 @@ func TestAHomeServerAsksForTheCheckLast(t *testing.T) {
 		t.Fatalf("with nothing else left: %v, %d checks", err, browser.count())
 	}
 }
+
+// Someone passed the check, and the service refuses the pass at once: they
+// must not be asked again for every song, also not with "Do the check now".
+func TestAPassRefusedRightAfterTheCheckIsNotAskedForAgain(t *testing.T) {
+	resetVerificationState(t)
+	resetQueue(t)
+	f := newFakeZarz(t)
+	f.bootstrapSession = true
+	useFakeZarz(t, f)
+	t.Cleanup(func() { checkWanted.Store(false) })
+	if _, err := zarzSession.ensure(); err != nil {
+		t.Fatal(err)
+	}
+	asked := len(f.bootstrapQueries)
+
+	zarzSession.mu.Lock()
+	zarzSession.personPassedAt = time.Now()
+	zarzSession.mu.Unlock()
+	zarzSession.invalidate(nil)
+	if _, err := zarzSession.ensure(); err != nil {
+		t.Fatalf("one refusal is checked again: %v", err)
+	}
+	asked++
+	zarzSession.invalidate(nil)
+	for range 2 {
+		_, err := zarzSession.ensure()
+		if err == nil || !strings.Contains(err.Error(), passRefusedText) {
+			t.Fatalf("err = %v", err)
+		}
+		if wait, ok := SourceBreakWait("tidal", "zarz verification failed: "+err.Error()); !ok || wait != passRefusedPause {
+			t.Fatalf("wait %v %v", wait, ok)
+		}
+		StartVerification()
+	}
+	if len(f.bootstrapQueries) != asked {
+		t.Fatal("asked again")
+	}
+}

@@ -913,6 +913,9 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 			badgeErr = firstLine(lastErr)
 		}
 		attempts = append(attempts, svc+": "+firstLine(lastErr))
+		if backend.ChecksNeedAPerson.Load() {
+			backend.Notef("%s: %s could not deliver: %s", item.TrackName, svc, firstLine(lastErr))
+		}
 		noteBreak(svc, lastErr)
 	}
 	if tried == 0 {
