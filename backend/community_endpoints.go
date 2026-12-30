@@ -184,6 +184,10 @@ func newCommunityCooldownError(service string, resp *http.Response) *communityCo
 func doCommunityRequest(client *http.Client, service string, reqFn func() (*http.Request, error)) (*http.Response, error) {
 	var lastErr error
 	verificationRetried := false
+	// The server said when it will be back; asking earlier only repeats that.
+	if left := ServiceCooldownRemaining(service); left > 0 {
+		return nil, &communityCooldownError{service: service, seconds: int(left.Seconds()) + 1, message: serviceCooldownMessage(service)}
+	}
 	for attempt := 0; attempt <= communityRateLimitMaxRetries; attempt++ {
 		// Wait out the learned meter first. Asking early only earns a 429
 		// telling us to wait exactly this long anyway.
@@ -226,7 +230,7 @@ func doCommunityRequest(client *http.Client, service string, reqFn func() (*http
 			resp.StatusCode != http.StatusBadGateway &&
 			resp.StatusCode != http.StatusGatewayTimeout {
 			ClearRateLimitCooldown()
-			ClearCommunityCooldown()
+			ClearServiceCooldown(service)
 			noteCommunityAccepted(service)
 			return resp, nil
 		}

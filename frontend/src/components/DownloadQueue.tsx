@@ -1,3 +1,4 @@
+import { formatWait } from "@/lib/wait";
 import { useEffect, useRef, useState } from "react";
 import { X, Download, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -314,8 +315,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-300">
             <Timer className="h-4 w-4 shrink-0"/>
             <span>
-              Servers are on a scheduled break — downloads will resume automatically in
-              {" "}~{Math.max(1, Math.ceil((queueInfo.cooldown_secs || 0) / 60))} minute{Math.ceil((queueInfo.cooldown_secs || 0) / 60) === 1 ? "" : "s"}.
+              No source can deliver these tracks right now. Kazoo tries again in {formatWait(queueInfo.cooldown_secs || 0)}.
             </span>
           </div>
         )}

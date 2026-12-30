@@ -133,8 +133,6 @@ export function GetBrewPath():Promise<string>;
 
 export function GetCommonMetadata(arg1:Array<number>):Promise<backend.CommonMeta>;
 
-export function GetCommunityBreakStatuses():Promise<Record<string, main.CommunityBreakStatus>>;
-
 export function GetConfigPath():Promise<string>;
 
 export function GetCurrentIPInfo():Promise<string>;

@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { StopCircle, Clock } from "lucide-react";
+import { formatWait } from "@/lib/wait";
 import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 interface DownloadProgressProps {
     progress: number;
@@ -15,7 +16,6 @@ export function DownloadProgress({ progress, remainingCount = 0, currentTrack, o
     const liveProgress = useDownloadProgress();
     const isCooldown = Boolean(liveProgress.cooldown) && (liveProgress.cooldown_secs ?? 0) > 0;
     const cooldownSecs = liveProgress.cooldown_secs ?? 0;
-    const cooldownMessage = liveProgress.cooldown_message ?? "";
     const isRateLimited = Boolean(liveProgress.rate_limited) && (liveProgress.rate_limit_secs ?? 0) > 0;
     const rateLimitSecs = liveProgress.rate_limit_secs ?? 0;
     const clampedProgress = Math.min(100, Math.max(0, progress));
@@ -31,7 +31,7 @@ export function DownloadProgress({ progress, remainingCount = 0, currentTrack, o
       </div>
       {isCooldown ? (<p className="flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400">
           <Clock className="h-3.5 w-3.5 shrink-0"/>
-          {cooldownMessage || "The server is taking a scheduled short break."} (back in {cooldownSecs}s)
+          No source can deliver these tracks right now. Trying again in {formatWait(cooldownSecs)}.
         </p>) : isRateLimited ? (<p className="flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400">
           <Clock className="h-3.5 w-3.5 shrink-0"/>
           Rate limited, please wait. Retrying in {rateLimitSecs}s...

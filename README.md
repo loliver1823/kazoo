@@ -41,9 +41,9 @@ Linux.
 - You can point Tidal or Qobuz at your own gateway in Settings.
 - Artists whose music isn't on Spotify (or is only partially there) can be
   browsed and downloaded through the Qobuz catalog view.
-- The queue survives restarts, skips files you already have, and when a source
-  takes a scheduled break it waits and resumes on its own. Break clocks are
-  tracked per source, so one slow source doesn't hold up the rest.
+- The queue survives restarts and skips files you already have. When a source
+  takes a break, the other sources are used. A track only waits when no other
+  source has it, and the rest of the queue keeps going.
 - Synced lyrics (`.lrc`) can be saved next to each download. Cover art, M3U8
   export and failure reports are there too.
 

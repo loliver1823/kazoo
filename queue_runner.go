@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -216,35 +215,6 @@ func renderFolderTemplate(tpl string, values map[string]string) []string {
 	return segs
 }
 
-func isCooldownError(msg string) bool {
-	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "short break") || strings.Contains(lower, "scheduled") || strings.Contains(lower, "cooldown")
-}
-
-// ensureCooldownClock guarantees the shared cooldown timer is running when a
-// source reported a break only via its error text — otherwise the runner
-// would requeue and re-attempt the same item in a hot loop.
-func ensureCooldownClock(msg string) {
-	if backend.CooldownRemainingSecs() > 0 {
-		return
-	}
-	secs := 300
-	lower := strings.ToLower(msg)
-	if m := regexp.MustCompile(`(\d+)\s*minute`).FindStringSubmatch(lower); m != nil {
-		if n, err := strconv.Atoi(m[1]); err == nil {
-			secs = n*60 + 15
-		}
-	} else if m := regexp.MustCompile(`(\d+)\s*second`).FindStringSubmatch(lower); m != nil {
-		if n, err := strconv.Atoi(m[1]); err == nil {
-			secs = n + 15
-		}
-	}
-	if secs > 5400 {
-		secs = 5400
-	}
-	backend.SetCommunityCooldown(float64(secs), msg)
-}
-
 // backfillItemMetadata fills gaps from a single-track Spotify fetch so the
 // folder template and tags always have album artist / release date / number.
 func (a *App) backfillItemMetadata(parent context.Context, item *backend.DownloadItem) {
@@ -417,19 +387,24 @@ func resolveItemOutputDir(rs runnerSettings, item *backend.DownloadItem, display
 	return outputDir, trackForTemplate
 }
 
+// The two network lookups of the source walk. Variables so tests can run the
+// walk without the network.
+var (
+	probeTrackQuality = backend.GetBestTrackQuality
+	lookUpSourceURLs  = func(ctx context.Context, spotifyID string) *backend.SongLinkURLs {
+		u, err := backend.NewSongLinkClientContext(ctx).GetAllURLsFromSpotify(spotifyID, "")
+		if err != nil {
+			return nil
+		}
+		return u
+	}
+)
+
 // runDownloadQueue is the worker loop. Started once at app startup.
 func (a *App) runDownloadQueue() {
 	for {
 		if backend.IsQueuePaused() {
 			time.Sleep(1500 * time.Millisecond)
-			continue
-		}
-		if secs := backend.CooldownRemainingSecs(); secs > 0 {
-			sleep := secs
-			if sleep > 15 {
-				sleep = 15
-			}
-			time.Sleep(time.Duration(sleep) * time.Second)
 			continue
 		}
 		item, ctx, end, ok := backend.ClaimNextQueued()
@@ -661,6 +636,17 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		return resp
 	}
 
+	// Set when a source couldn't be asked because it is on a break. The other
+	// sources are still tried; the track only waits if none delivers.
+	onBreak := false
+	var breakWait time.Duration // until the first of those sources is back
+	noteBreak := func(svc, msg string) {
+		wait, ok := backend.SourceBreakWait(svc, msg)
+		if ok && (!onBreak || wait < breakWait) {
+			onBreak, breakWait = true, wait
+		}
+	}
+
 	finish := func(resp DownloadResponse, lastErr string, tried int) {
 		if resp.Success {
 			if rs.autoDownloadLyrics && resp.File != "" && item.SpotifyID != "" && !resp.AlreadyExists {
@@ -681,10 +667,11 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		if tried > 1 {
 			msg = fmt.Sprintf("%s (%d sources tried)", msg, tried)
 		}
-		if isCooldownError(msg) {
-			ensureCooldownClock(msg)
+		if onBreak {
+			// Another try is worth it once the source is back.
+			backend.ParkDownloadItem(item.ID, breakWait, msg)
+			return
 		}
-		// FailDownloadItem parks cooldown failures back to queued.
 		backend.FailDownloadItem(item.ID, msg)
 	}
 
@@ -693,6 +680,9 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		resp := tryService(service, "")
 		if resp.Success && !resp.AlreadyExists {
 			backend.SetItemDelivery(item.ID, strings.ToLower(service), "", "")
+		}
+		if !resp.Success {
+			noteBreak(service, resp.Error)
 		}
 		finish(resp, resp.Error, 1)
 		return
@@ -715,10 +705,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 			return
 		}
 		urlsFetched = true
-		client := backend.NewSongLinkClientContext(ctx) // stops if the row is removed
-		if u, err := client.GetAllURLsFromSpotify(item.SpotifyID, ""); err == nil {
-			urls = u
-		}
+		urls = lookUpSourceURLs(ctx, item.SpotifyID) // stops if the row is removed
 	}
 
 	// Auto downloads from the source the quality badge showed — what you see
@@ -736,7 +723,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 		}
 		probeCh := make(chan probeResult, 1)
 		go func() {
-			q, err := backend.GetBestTrackQuality(item.SpotifyID)
+			q, err := probeTrackQuality(item.SpotifyID)
 			probeCh <- probeResult{q, err}
 		}()
 		var probe probeResult
@@ -809,12 +796,7 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 			badgeErr = firstLine(lastErr)
 		}
 		attempts = append(attempts, svc+": "+firstLine(lastErr))
-		if isCooldownError(lastErr) {
-			// Park it and let the runner loop wait the break out.
-			ensureCooldownClock(lastErr)
-			backend.FailDownloadItem(item.ID, lastErr)
-			return
-		}
+		noteBreak(svc, lastErr)
 	}
 	if tried == 0 {
 		lastResp = DownloadResponse{Success: false}
