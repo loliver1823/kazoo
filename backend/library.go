@@ -1544,49 +1544,20 @@ func GetTracksByIDs(ids []int64) ([]LibraryTrack, error) {
 	return out, nil
 }
 
-// FindTrackByISRC returns the library track that carries this recording, or
-// nil. The cross-album dedup key: the same ISRC on two albums is the same
-// recording; remixes/live/re-records carry different ISRCs.
-func FindTrackByISRC(isrc string) *LibraryTrack {
-	isrc = strings.ToUpper(strings.TrimSpace(isrc))
-	if libDB == nil || isrc == "" || strings.HasPrefix(strings.ToLower(isrc), "qobuz_") {
-		return nil
+// AlbumFileByISRC is the file an album already has of a recording, or "".
+func AlbumFileByISRC(albumID, isrc string) string {
+	if libDB == nil || albumID == "" || strings.TrimSpace(isrc) == "" {
+		return ""
 	}
-	rows, err := libDB.Query("SELECT "+trackCols+" FROM tracks WHERE isrc=? LIMIT 1", isrc)
-	if err != nil {
-		return nil
+	var path string
+	if libDB.QueryRow("SELECT path FROM tracks WHERE album_id=? AND isrc=? LIMIT 1",
+		albumID, strings.ToUpper(strings.TrimSpace(isrc))).Scan(&path) != nil {
+		return ""
 	}
-	defer rows.Close()
-	if rows.Next() {
-		if t, err := scanTrack(rows); err == nil {
-			return &t
-		}
+	if _, err := os.Stat(path); err != nil {
+		return ""
 	}
-	return nil
-}
-
-// AddAlbumRef links an existing library track into another album's view —
-// the virtual membership behind cross-album dedup. Refs are keyed by the
-// library's own album key (not the store's album id) so they merge with the
-// album's real entry in the grid and track list even when the album is only
-// partly virtual. No-op when the track already belongs to that album.
-func AddAlbumRef(albumID, album, albumArtist, releaseDate string, trackNo, discNo int, trackID int64) {
-	if libDB == nil || trackID <= 0 {
-		return
-	}
-	key := albumKey(albumArtist, album)
-	if key == "" {
-		key = strings.TrimSpace(albumID)
-	}
-	if key == "" {
-		return
-	}
-	var own string
-	if libDB.QueryRow("SELECT album_id FROM tracks WHERE id=?", trackID).Scan(&own) == nil && own == key {
-		return
-	}
-	libDB.Exec(`INSERT OR REPLACE INTO album_refs(album_id, album, album_artist, year, release_date, track_no, disc_no, track_id)
-		VALUES(?,?,?,?,?,?,?,?)`, key, album, albumArtist, parseYear(releaseDate), strings.TrimSpace(releaseDate), trackNo, discNo, trackID)
+	return path
 }
 
 // DeleteAlbumRefs removes an album's virtual memberships (used when the

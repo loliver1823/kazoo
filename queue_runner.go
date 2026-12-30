@@ -496,8 +496,8 @@ func (a *App) prepareDownload(item backend.DownloadItem) (genre func()) {
 	if isrc == "" {
 		isrc = backend.ResolveTrackISRC(item.SpotifyID)
 	}
-	if !qobuzOnly && item.AlbumID != "" && backend.FindTrackByISRC(isrc) != nil {
-		return nil // copied from the library instead
+	if !qobuzOnly && item.AlbumID != "" && backend.AlbumFileByISRC(backend.AlbumKeyFor(item.AlbumArtist, item.AlbumName), isrc) != "" {
+		return nil // it will be skipped
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() { backend.PrepareCover(item.CoverURL, rs.embedMaxQualityCover) })
@@ -590,43 +590,22 @@ func (a *App) processQueueItem(ctx context.Context, item backend.DownloadItem) {
 	// Shown as the current song from here on, lookups included.
 	backend.StartDownloadItem(item.ID)
 
-	// Cross-album recording dedup: if this exact recording (same ISRC) is
-	// already in the library, copy that file into this album and retag the
-	// copy rather than downloading it a second time. The download is what's
-	// expensive (rate limits, scheduled breaks) — the bytes are already on
-	// disk. Copying keeps every album folder self-contained, so the library
-	// reads correctly in other players too, not just in Kazoo. Different
-	// versions (remix/live/re-record) carry different ISRCs and never dedupe.
+	// The same recording may already be in this album under a slightly different
+	// file name. On another album it doesn't count: every album gets its own.
 	if item.AlbumID != "" {
 		isrc := strings.TrimSpace(item.ISRC)
 		if !strings.HasPrefix(strings.ToLower(isrc), "qobuz_") {
 			if isrc == "" && item.SpotifyID != "" {
 				isrc = backend.ResolveTrackISRC(item.SpotifyID)
 			}
-			if t := backend.FindTrackByISRC(isrc); t != nil && ctx.Err() == nil {
-				// Record the membership first: it carries this album's
-				// track/disc position, which the copy is retagged from.
-				backend.AddAlbumRef(item.AlbumID, item.AlbumName, item.AlbumArtist, item.ReleaseDate, item.TrackNo, item.DiscNo, t.ID)
-				from := t.Album
-				if from == "" {
-					from = "another album"
-				}
-				if path, err := a.MaterializeAlbumRef(backend.AlbumKeyFor(item.AlbumArtist, item.AlbumName), t.ID); err == nil {
-					backend.SkipDownloadItemWithNote(item.ID, path,
-						"Already in library on “"+from+"” — copied here instead of downloading again")
-				} else {
-					// Copy failed (permissions, disk, name clash): the link
-					// still stands, so the track shows up in the album.
-					backend.Dbgf("dedup copy failed, keeping link: %v\n", err)
-					backend.SkipDownloadItemWithNote(item.ID, t.Path,
-						"Already in library on “"+from+"” — linked to this album")
-				}
-				a.emit("library:changed", map[string]any{"kind": "albumref"})
+			path := backend.AlbumFileByISRC(backend.AlbumKeyFor(item.AlbumArtist, item.AlbumName), isrc)
+			if path != "" && ctx.Err() == nil {
+				backend.SkipDownloadItemWithNote(item.ID, path, "Already in this album")
 				return
 			}
 		}
 	}
-	phase("dedup-check")
+	phase("album-check")
 	rs := a.loadRunnerSettings()
 	a.backfillItemMetadata(ctx, &item)
 	phase("metadata-backfill")
