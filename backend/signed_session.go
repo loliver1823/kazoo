@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -407,6 +408,24 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	return record, nil
 }
 
+// checkWanted is set when the user asked for the check: it is shown at once
+// instead of after the hidden browser had its try.
+var checkWanted atomic.Bool
+
+// StartVerification opens the browser check again, now, for the tracks that
+// wait for it.
+func StartVerification() {
+	for _, s := range []*signedSession{zarzSession, communitySession} {
+		if !s.mu.TryLock() {
+			continue // a check is open already
+		}
+		s.verifyFailedAt = time.Time{}
+		s.mu.Unlock()
+	}
+	checkWanted.Store(true)
+	ResumeAfterCheck()
+}
+
 // clearCredentials drops the stored session (keeping the install id).
 func (s *signedSession) clearCredentials() {
 	s.invalidate(nil)
@@ -505,6 +524,7 @@ func (s *signedSession) establishLocked(record *signedSessionRecord) error {
 
 	Dbgf("%s verification required — opening %s\n", s.cfg.name, challengeURL.Host)
 	s.verifyPrompted = true
+	SetCurrentItemNote("Waiting for a quick check that a person is asking")
 	openVerificationBrowser(challengeURL.String(), pending, openBrowser)
 	if s.cfg.grantFromPage {
 		stopPolling := s.pollChallengePage(challengeURL.String(), pending.grants)

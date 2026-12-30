@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { GetPendingVerification, SubmitVerificationGrant } from "../../wailsjs/go/main/App";
+import { GetPendingVerification, HomeStatus, SubmitVerificationGrant } from "../../wailsjs/go/main/App";
 import { BrowserOpenURL, EventsOff, EventsOn } from "../../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
+import { takeCheckRequest } from "@/lib/verification";
 
 // Community download verification. The backend opens the check in the
 // browser and collects the result itself (from the callback, or for zarz
@@ -27,6 +28,11 @@ export function VerificationPrompt() {
             setError("");
             setNotice("");
             setBusy(false);
+            // Kazoo opens the page itself on the PC it runs on. A home library
+            // runs elsewhere, so there the person who asked gets it here.
+            if (takeCheckRequest()) {
+                HomeStatus().then((home) => { if (home?.connected) BrowserOpenURL(url); }).catch(() => {});
+            }
         });
         EventsOn("community:verified", () => {
             setTarget(null);
@@ -73,7 +79,7 @@ export function VerificationPrompt() {
                 <DialogHeader>
                     <DialogTitle>One-time download verification</DialogTitle>
                     <DialogDescription>
-                        Kazoo is completing the quick check in a hidden browser. Downloads continue by themselves once it passes; a browser window opens only if the check needs your help. If it offers a link to copy, you can also paste it here.
+                        A download service wants to check that a person is asking. Kazoo tries it by itself; if this stays open, choose Open the check. Downloads continue once it passes. If the page gives you a link to copy, paste it here.
                     </DialogDescription>
                 </DialogHeader>
                 <form
@@ -96,7 +102,7 @@ export function VerificationPrompt() {
                 </form>
                 <DialogFooter>
                     <Button variant="outline" onClick={() => target && BrowserOpenURL(target)}>
-                        Open the check again
+                        Open the check
                     </Button>
                     <Button onClick={() => void submit()} disabled={!pasted.trim() || busy}>
                         {busy ? "Verifying…" : "Finish verification"}

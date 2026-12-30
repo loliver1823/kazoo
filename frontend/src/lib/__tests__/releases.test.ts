@@ -1,7 +1,7 @@
 // An artist page's single list: owned albums and missing releases, newest
 // first, with nothing counted twice.
 import { describe, it, expect } from 'vitest'
-import { mergeReleases } from '@/lib/releases'
+import { mergeReleases, releaseSection, releaseSections } from '@/lib/releases'
 
 const album = (id: string, year: number) => ({ id, title: id, year }) as never
 const online = (id: string, releaseDate: string, more = {}) => ({ id, name: id, type: 'album', releaseDate, inLibrary: false, albumId: '', extra: false, totalTracks: 10, haveTracks: 0, ...more }) as never
@@ -30,5 +30,28 @@ describe('mergeReleases', () => {
     it('keeps an owned edition of an unknown year at the end', () => {
         const { main } = mergeReleases([album('undated', 0), album('a', 1999)], [])
         expect(main.map((r) => r.key)).toEqual(['a', 'undated'])
+    })
+})
+
+describe('releaseSections', () => {
+    const own = (releaseType: string, more = {}, online?: object) => releaseSection({ kind: 'own', key: 'a', date: '', album: { id: 'a', title: 'a', releaseType, trackCount: 12, ...more }, online } as never)
+
+    it('uses the kind the library gives, folding the rare ones', () => {
+        expect(['EPs', 'Demos', 'Live', 'Broadcasts', 'DJ-Mixes', 'Soundtracks', 'Mixtapes'].map((t) => own(t))).toEqual(['EPs', 'Demos', 'Live', 'Live', 'Remixes', 'Albums', 'Albums'])
+    })
+    it('asks Spotify about untagged files only, and not when a single shares the album name', () => {
+        expect(own('Albums', {}, { section: 'EPs' })).toBe('EPs')
+        expect(own('Albums', { typeTagged: true }, { section: 'EPs' })).toBe('Albums')
+        expect(own('Albums', {}, { section: 'Singles' })).toBe('Albums')
+        expect(own('Albums', { trackCount: 1 }, { section: 'Singles' })).toBe('Singles')
+    })
+    it('orders the sections, and shows unowned live records only under Everything', () => {
+        const lists = mergeReleases([{ id: 'Kill It Live', year: 2012, releaseType: 'Live' }, { id: 'Dookie', year: 1994, releaseType: 'Albums' }] as never, [
+            online('Wembley (Live)', '2020', { extra: true, section: 'Live' }), online('Dookie (Deluxe)', '2023', { extra: true, section: 'Albums' }), online('Basket Case', '1994', { type: 'single', section: 'Singles' }),
+        ])
+        const names = (view: 'own' | 'missing' | 'all') => releaseSections(lists, view).map((s) => `${s.name}: ${s.items.map((i) => i.key).join(', ')}`)
+        expect(names('own')).toEqual(['Albums: Dookie', 'Live: Kill It Live'])
+        expect(names('missing')).toEqual(['Singles: Basket Case'])
+        expect(names('all')).toEqual(['Albums: Dookie', 'Singles: Basket Case', 'Live: Wembley (Live), Kill It Live'])
     })
 })

@@ -304,6 +304,10 @@ func initLibraryDBAt(path string) error {
 		db.Close()
 		return fmt.Errorf("library database people migration: %w", err)
 	}
+	if err := migrateReleaseTypes(db); err != nil {
+		db.Close()
+		return fmt.Errorf("library database release type migration: %w", err)
+	}
 	backfillFolders(db)
 	libDB = db
 	rekeyAlbumRefs()
@@ -716,8 +720,8 @@ func titleCaseWords(s string) string {
 }
 
 // releaseBucket maps a track's release-type tags to a section label. Secondary
-// types (live/compilation/demo/…) take priority over the primary, and an empty
-// or missing type is assumed to be an Album.
+// types (live/compilation/demo/…) take priority over the primary. Without any
+// type it is "".
 func releaseBucket(tags map[string][]string) string {
 	toks := releaseTokens(tags)
 	has := func(opts ...string) bool {
@@ -762,7 +766,7 @@ func releaseBucket(tags map[string][]string) string {
 	case len(toks) > 0:
 		return titleCaseWords(toks[0]) // unknown type → its own section
 	default:
-		return "Albums" // empty / missing → assume album
+		return ""
 	}
 }
 
@@ -1290,6 +1294,9 @@ type LibraryAlbum struct {
 	TrackCount  int    `json:"trackCount"`
 	CoverPath   string `json:"coverPath"`
 	ReleaseType string `json:"releaseType"`
+	// TypeTagged: the files say what kind of release this is. Otherwise
+	// ReleaseType is a guess from the title and size.
+	TypeTagged bool `json:"typeTagged"`
 	// Quality stamp, aggregated from the album's tracks at scan time
 	// ("Mixed" codec when tracks disagree).
 	Codec      string `json:"codec"`
@@ -1337,19 +1344,25 @@ type LibraryArtist struct {
 	CoverPath  string `json:"coverPath"`
 }
 
-const albumCols = `album_id, album, album_artist, MAX(year), COUNT(*), MIN(path), MAX(release_type), MIN(codec), MAX(codec), MAX(sample_rate), MAX(bitrate), MAX(total_tracks)`
+const albumCols = `album_id, album, album_artist, MAX(year), COUNT(*), MIN(path), MAX(release_type), MIN(codec), MAX(codec), MAX(sample_rate), MAX(bitrate), MAX(total_tracks), SUM(duration)`
 
 func scanAlbums(rows *sql.Rows) ([]LibraryAlbum, error) {
 	out := []LibraryAlbum{}
 	for rows.Next() {
 		var a LibraryAlbum
 		var rt, c1, c2 sql.NullString
-		if err := rows.Scan(&a.ID, &a.Title, &a.AlbumArtist, &a.Year, &a.TrackCount, &a.CoverPath, &rt, &c1, &c2, &a.SampleRate, &a.Bitrate, &a.TotalTracks); err != nil {
+		var seconds int
+		if err := rows.Scan(&a.ID, &a.Title, &a.AlbumArtist, &a.Year, &a.TrackCount, &a.CoverPath, &rt, &c1, &c2, &a.SampleRate, &a.Bitrate, &a.TotalTracks, &seconds); err != nil {
 			return nil, err
 		}
-		a.ReleaseType = rt.String
-		if a.ReleaseType == "" {
-			a.ReleaseType = "Albums"
+		a.ReleaseType, a.TypeTagged = rt.String, rt.String != ""
+		if !a.TypeTagged {
+			// Only a complete release says something by its size.
+			songs := 0
+			if a.TotalTracks > 0 && a.TrackCount >= a.TotalTracks {
+				songs = a.TrackCount
+			}
+			a.ReleaseType = releaseSection(a.Title, "", songs, seconds)
 		}
 		if c1.String == c2.String {
 			a.Codec = c1.String

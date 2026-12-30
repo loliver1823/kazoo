@@ -57,9 +57,9 @@ func connectVerificationBrowser(ctx context.Context, controlURL string) (*rod.Br
 	return browser, nil
 }
 
-// Cloudflare occasionally needs more than a minute in a fresh headless
-// profile. Give the automatic path time to finish before showing a window.
-var automaticVerificationFallbackDelay = 90 * time.Second
+// The hidden check keeps running after this; the user is only asked as well.
+// Every download waits for the check, so ask early.
+var automaticVerificationFallbackDelay = 25 * time.Second
 
 var (
 	verificationBrowserLookPath = launcher.LookPath
@@ -310,6 +310,9 @@ func openVerificationBrowser(target string, pending *pendingVerification, visibl
 	}
 	ctx, cancel := context.WithCancel(ActiveDownloadContext())
 	newPage, fallbackDelay := verificationBrowserNewPage, automaticVerificationFallbackDelay
+	if checkWanted.Swap(false) {
+		fallbackDelay = 0
+	}
 	go func() {
 		defer cancel()
 		defer func() { _ = os.RemoveAll(profile) }()

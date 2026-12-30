@@ -92,6 +92,7 @@ export namespace backend {
 	    id: string;
 	    name: string;
 	    type: string;
+	    section: string;
 	    releaseDate: string;
 	    cover: string;
 	    url: string;
@@ -111,6 +112,7 @@ export namespace backend {
 	        this.id = source["id"];
 	        this.name = source["name"];
 	        this.type = source["type"];
+	        this.section = source["section"];
 	        this.releaseDate = source["releaseDate"];
 	        this.cover = source["cover"];
 	        this.url = source["url"];
@@ -207,6 +209,7 @@ export namespace backend {
 	    trackCount: number;
 	    coverPath: string;
 	    releaseType: string;
+	    typeTagged: boolean;
 	    codec: string;
 	    sampleRate: number;
 	    bitrate: number;
@@ -225,6 +228,7 @@ export namespace backend {
 	        this.trackCount = source["trackCount"];
 	        this.coverPath = source["coverPath"];
 	        this.releaseType = source["releaseType"];
+	        this.typeTagged = source["typeTagged"];
 	        this.codec = source["codec"];
 	        this.sampleRate = source["sampleRate"];
 	        this.bitrate = source["bitrate"];
@@ -526,6 +530,7 @@ export namespace backend {
 	    source?: string;
 	    fallback_from?: string;
 	    fallback_reason?: string;
+	    note?: string;
 	    people?: number[];
 	
 	    static createFrom(source: any = {}) {
@@ -570,6 +575,7 @@ export namespace backend {
 	        this.source = source["source"];
 	        this.fallback_from = source["fallback_from"];
 	        this.fallback_reason = source["fallback_reason"];
+	        this.note = source["note"];
 	        this.people = source["people"];
 	    }
 	}
@@ -586,6 +592,7 @@ export namespace backend {
 	    cooldown: boolean;
 	    cooldown_secs: number;
 	    cooldown_message: string;
+	    needs_check: boolean;
 	    paused: boolean;
 	    persist_error?: string;
 	
@@ -607,6 +614,7 @@ export namespace backend {
 	        this.cooldown = source["cooldown"];
 	        this.cooldown_secs = source["cooldown_secs"];
 	        this.cooldown_message = source["cooldown_message"];
+	        this.needs_check = source["needs_check"];
 	        this.paused = source["paused"];
 	        this.persist_error = source["persist_error"];
 	    }

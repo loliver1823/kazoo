@@ -269,6 +269,7 @@ func notifyVerificationFailed(name string, err error, cooldown time.Duration) {
 // notifyVerified brings the app back and tells the frontend that downloads
 // are unlocked.
 func notifyVerified() {
+	ResumeAfterCheck()
 	communityBrowserMu.RLock()
 	foreground := communityWindowForeground
 	communityBrowserMu.RUnlock()

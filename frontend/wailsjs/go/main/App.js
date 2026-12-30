@@ -750,6 +750,10 @@ export function StartServe(arg1) {
   return window['go']['main']['App']['StartServe'](arg1);
 }
 
+export function StartVerification() {
+  return window['go']['main']['App']['StartVerification']();
+}
+
 export function SubmitVerificationGrant(arg1) {
   return window['go']['main']['App']['SubmitVerificationGrant'](arg1);
 }

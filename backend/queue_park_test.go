@@ -17,6 +17,8 @@ func TestSourceBreakWait(t *testing.T) {
 		{"on cooldown, 30 seconds left", 45 * time.Second, true},
 		{"The server is taking a scheduled short break.", 0, true},
 		{"track not found on Qobuz", 0, false},
+		{"zarz verification failed: browser check not completed; asking again in 9 min", 9 * time.Minute, true},
+		{"zarz verification failed: verification timed out", signedSessionVerifyCooldown, true},
 	}
 	for _, c := range cases {
 		if got, ok := SourceBreakWait("qobuz", c.msg); got != c.want || ok != c.ok {

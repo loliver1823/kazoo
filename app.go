@@ -483,6 +483,11 @@ func (a *App) SubmitVerificationGrant(input string) error {
 	return backend.SubmitVerificationGrant(input)
 }
 
+// StartVerification opens the browser check again for the tracks waiting for it.
+func (a *App) StartVerification() {
+	backend.StartVerification()
+}
+
 // GetPendingVerification is the verification check waiting for the user, or
 // "" (for a frontend that connected after it opened).
 func (a *App) GetPendingVerification() string {
@@ -1630,6 +1635,10 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 
 	if itemCtx.Err() != nil {
 		return discard()
+	}
+
+	if !alreadyExists {
+		backend.TagReleaseType(itemCtx, filename, req.SpotifyID)
 	}
 
 	message := "Download completed successfully"

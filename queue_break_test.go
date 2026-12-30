@@ -125,3 +125,24 @@ func TestTrackStopsWaitingEventually(t *testing.T) {
 		t.Fatalf("row is %s (%q), want failed with the reason", got.Status, got.ErrorMessage)
 	}
 }
+
+// A source that wants its browser check done first holds the songs only it has;
+// once the check passes they go on at once.
+func TestTracksWaitForTheCheckInsteadOfFailing(t *testing.T) {
+	answers := map[string]string{"qobuz": "zarz verification failed: browser check not completed; asking again in 10 min", "tidal": "no match", "amazon": "no match"}
+	a, _ := breakHarness(t, answers)
+	backend.AddToQueueEx(backend.DownloadItem{ID: "x", TrackName: "Song", ArtistName: "Artist", AlbumArtist: "Artist", ReleaseDate: "2020-01-01", Category: "Albums", TrackNo: 1, TotalDiscs: 1, SpotifyID: "sp1", ISRC: "QZTEST000001"})
+	runClaimed(t, a)
+	if got := queueRow(t, "x"); got.Status != backend.StatusQueued {
+		t.Fatalf("row is %s (%s), want queued", got.Status, got.ErrorMessage)
+	}
+	if info := backend.GetDownloadQueue(); !info.NeedsCheck || !info.Cooldown {
+		t.Fatalf("the queue does not say it waits for the check: %+v", info)
+	}
+	answers["qobuz"] = ""
+	backend.ResumeAfterCheck()
+	runClaimed(t, a)
+	if got := queueRow(t, "x"); got.Status != backend.StatusCompleted {
+		t.Fatalf("after the check the row is %s (%s), want completed", got.Status, got.ErrorMessage)
+	}
+}

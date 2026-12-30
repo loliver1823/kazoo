@@ -228,6 +228,24 @@ func pickUncensoredTwin(track QobuzTrack, items []QobuzTrack) *QobuzTrack {
 	return pickQobuzTextMatch(twins, qobuzFullTitle(track), qobuzPrimaryArtist(track), track.Album.Title, track.Duration)
 }
 
+// otherQobuzEditions returns the ids of the same recording on other releases:
+// the same ISRC, length, quality and explicit label.
+func otherQobuzEditions(track QobuzTrack, items []QobuzTrack) []int64 {
+	isrc := normalizeISRC(track.ISRC)
+	if isrc == "" || track.Duration <= 0 {
+		return nil
+	}
+	var ids []int64
+	for _, c := range items {
+		if c.ID != track.ID && normalizeISRC(c.ISRC) == isrc && max(c.Duration-track.Duration, track.Duration-c.Duration) <= 1 &&
+			c.MaximumBitDepth == track.MaximumBitDepth && c.MaximumSamplingRate == track.MaximumSamplingRate &&
+			c.ParentalWarning == track.ParentalWarning && len(ids) < 3 {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids
+}
+
 func qobuzPrimaryArtist(t QobuzTrack) string {
 	if a := strings.TrimSpace(t.Performer.Name); a != "" {
 		return a

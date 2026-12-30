@@ -74,6 +74,9 @@ type DownloadItem struct {
 	FallbackFrom   string `json:"fallback_from,omitempty"`
 	FallbackReason string `json:"fallback_reason,omitempty"`
 
+	// Note says what a song that is taking long is waiting for.
+	Note string `json:"note,omitempty"`
+
 	// People asked for this download on a home server; it goes into their
 	// "My library" when it is done.
 	People []PersonID `json:"people,omitempty"`
@@ -138,6 +141,8 @@ type DownloadQueueInfo struct {
 	Cooldown        bool   `json:"cooldown"`
 	CooldownSecs    int    `json:"cooldown_secs"`
 	CooldownMessage string `json:"cooldown_message"`
+	// NeedsCheck: the queue waits for a browser check, not for a break.
+	NeedsCheck bool `json:"needs_check"`
 	// Paused: downloads hold between tracks until resumed.
 	Paused bool `json:"paused"`
 	// PersistError: why queue.json may not match this view ("" when it
@@ -634,6 +639,7 @@ func StartDownloadItem(id string) {
 			downloadQueue[i].Status = StatusDownloading
 			downloadQueue[i].StartTime = time.Now().Unix()
 			downloadQueue[i].Progress = 0
+			downloadQueue[i].Note = ""
 			markQueueChangedLocked()
 			break
 		}
@@ -654,9 +660,28 @@ func UpdateItemProgressEx(id string, progress, speed, totalMB float64) {
 		if downloadQueue[i].ID == id {
 			downloadQueue[i].Progress = progress
 			downloadQueue[i].Speed = speed
+			downloadQueue[i].Note = ""
 			if totalMB > 0 {
 				downloadQueue[i].TotalSize = totalMB
 			}
+			break
+		}
+	}
+}
+
+// SetCurrentItemNote says what the current song is waiting for. The note goes
+// once its file starts to arrive.
+func SetCurrentItemNote(note string) {
+	id := GetCurrentItemID()
+	if id == "" {
+		return
+	}
+	downloadQueueLock.Lock()
+	defer downloadQueueLock.Unlock()
+	for i := range downloadQueue {
+		if downloadQueue[i].ID == id && downloadQueue[i].Status == StatusDownloading {
+			downloadQueue[i].Note = note
+			markQueueChangedLocked()
 			break
 		}
 	}
@@ -832,6 +857,7 @@ func GetDownloadQueue() DownloadQueueInfo {
 		Cooldown:         cd,
 		CooldownSecs:     cdSecs,
 		CooldownMessage:  cdMessage,
+		NeedsCheck:       cdMessage == parkCheckMessage,
 		Paused:           IsQueuePaused(),
 		PersistError:     QueuePersistError(),
 	}

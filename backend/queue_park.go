@@ -5,7 +5,8 @@ package backend
 // A source on a scheduled break is not a failed track, but it is no reason to
 // stop the queue either: the runner asks the other sources first, and only a
 // track nobody else could deliver is parked here until the break ends. The
-// other queued tracks keep going.
+// other queued tracks keep going. The same goes for a source that wants its
+// browser check done first: failing the whole queue for that helps no one.
 
 import (
 	"regexp"
@@ -25,11 +26,13 @@ const (
 	parkMaxRounds = 8
 
 	parkWaitingMessage = "Every source for the queued tracks is on a break."
+	parkCheckMessage   = "The queued tracks need a quick check first."
 )
 
 type parkedItem struct {
 	untilMs int64
 	rounds  int
+	check   bool // waits for a browser check rather than a break
 }
 
 var (
@@ -40,7 +43,15 @@ var (
 var (
 	reBreakMinutes = regexp.MustCompile(`(\d+)\s*minute`)
 	reBreakSeconds = regexp.MustCompile(`(\d+)\s*second`)
+	reCheckMinutes = regexp.MustCompile(`asking again in (\d+) min`)
 )
+
+// isCheckMessage reports whether an error text says a source is waiting for
+// its browser check (signedSession.ensure).
+func isCheckMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "browser check not completed") || strings.Contains(lower, "verification timed out")
+}
 
 // IsBreakMessage reports whether an error text describes a source's break.
 func IsBreakMessage(msg string) bool {
@@ -75,12 +86,19 @@ func SourceBreakWait(service, msg string) (wait time.Duration, ok bool) {
 	if IsBreakMessage(msg) {
 		return breakWait(msg), true
 	}
+	if isCheckMessage(msg) {
+		if m := reCheckMinutes.FindStringSubmatch(msg); m != nil {
+			n, _ := strconv.Atoi(m[1])
+			return time.Duration(n) * time.Minute, true
+		}
+		return signedSessionVerifyCooldown, true
+	}
 	return 0, false
 }
 
 // parkItem schedules the next try. It reports false once the track has waited
 // often enough.
-func parkItem(id string, wait time.Duration) bool {
+func parkItem(id string, wait time.Duration, check bool) bool {
 	parkedMu.Lock()
 	defer parkedMu.Unlock()
 	p := parkedItems[id]
@@ -90,9 +108,24 @@ func parkItem(id string, wait time.Duration) bool {
 	}
 	wait = min(max(wait, parkFirstWait<<p.rounds), parkMaxWait)
 	p.rounds++
+	p.check = check
 	p.untilMs = getCurrentTimeMillis() + wait.Milliseconds()
 	parkedItems[id] = p
 	return true
+}
+
+// ResumeAfterCheck lets the tracks that wait for a check go on now.
+func ResumeAfterCheck() {
+	parkedMu.Lock()
+	for id, p := range parkedItems {
+		if p.check {
+			delete(parkedItems, id)
+		}
+	}
+	parkedMu.Unlock()
+	downloadQueueLock.Lock()
+	markQueueChangedLocked()
+	downloadQueueLock.Unlock()
 }
 
 func unparkItem(id string) {
@@ -111,10 +144,16 @@ func parkedUntil(id string, nowMs int64) int64 {
 	return 0
 }
 
+func parkedForCheck(id string) bool {
+	parkedMu.Lock()
+	defer parkedMu.Unlock()
+	return parkedItems[id].check
+}
+
 // ParkDownloadItem puts an item back in the queue until a break ends. After
 // too many waits it fails with errorMsg instead.
 func ParkDownloadItem(id string, wait time.Duration, errorMsg string) {
-	parked := parkItem(id, wait)
+	parked := parkItem(id, wait, isCheckMessage(errorMsg))
 	downloadQueueLock.Lock()
 	for i := range downloadQueue {
 		if downloadQueue[i].ID != id {
@@ -153,10 +192,16 @@ func queueWaitLocked(nowMs int64) (untilMs int64, message string) {
 			if untilMs == 0 || until < untilMs {
 				untilMs = until
 			}
+			if parkedForCheck(downloadQueue[i].ID) {
+				message = parkCheckMessage
+			}
 		}
 	}
 	if untilMs == 0 {
 		return 0, ""
 	}
-	return untilMs, parkWaitingMessage
+	if message == "" {
+		message = parkWaitingMessage
+	}
+	return untilMs, message
 }

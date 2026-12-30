@@ -4,7 +4,8 @@ import { X, Download, Loader2, CheckCircle2, XCircle, Clock, FileCheck, Trash2, 
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
-import { GetDownloadQueue, ClearCompletedDownloads, ClearAllDownloads, ExportFailedDownloads, SetQueuePaused, RemoveDownloadItems, RequeueDownloadItems, ForceStopDownloads } from "../../wailsjs/go/main/App";
+import { requestCheck } from "@/lib/verification";
+import { GetDownloadQueue, ClearCompletedDownloads, ClearAllDownloads, ExportFailedDownloads, SetQueuePaused, StartVerification, RemoveDownloadItems, RequeueDownloadItems, ForceStopDownloads } from "../../wailsjs/go/main/App";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { backend } from "../../wailsjs/go/models";
 
@@ -298,8 +299,15 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-300">
             <Timer className="h-4 w-4 shrink-0"/>
             <span>
-              No source can deliver these tracks right now. Kazoo tries again in {formatWait(queueInfo.cooldown_secs || 0)}.
+              {queueInfo.needs_check
+                ? `These tracks need a quick check in the browser. Kazoo asks again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
+                : `No source can deliver these tracks right now. Kazoo tries again in ${formatWait(queueInfo.cooldown_secs || 0)}.`}
             </span>
+            {queueInfo.needs_check && (
+              <Button size="sm" variant="secondary" className="h-7 text-xs ml-auto shrink-0" onClick={() => { requestCheck(); StartVerification().catch(() => {}); toast.info("Opening the check…"); }}>
+                Do the check now
+              </Button>
+            )}
           </div>
         )}
 
@@ -379,6 +387,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
                           <div className="queue-bar-shimmer absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent"/>
                         </div>
                       </div>
+                      {item.note && <p className="mt-1 text-xs text-muted-foreground">{item.note}</p>}
                     </div>);
                 })()}
 
