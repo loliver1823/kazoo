@@ -760,6 +760,13 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			}
 			return a.GetDownloadQueue(), nil
 		}),
+		"GetDownloadQueueChanges": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var known string
+			if err := strictUnmarshal(args, &known); err != nil {
+				return nil, err
+			}
+			return a.GetDownloadQueueChanges(known), nil
+		}),
 		"GetDownloadQueueCounts": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			if err := strictArity(args, 0); err != nil {
 				return nil, err

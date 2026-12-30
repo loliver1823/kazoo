@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
-import { GetDownloadQueue } from "../../wailsjs/go/main/App";
+import { useSyncExternalStore } from "react";
+import { fetchDownloadQueue } from "@/lib/queue-changes";
 import { backend } from "../../wailsjs/go/models";
-export function useDownloadQueueData() {
-    const [queueInfo, setQueueInfo] = useState<backend.DownloadQueueInfo>(new backend.DownloadQueueInfo({
+import { createPollFeed } from "@/lib/poll-feed";
+
+const feed = createPollFeed<backend.DownloadQueueInfo>({
+    initial: new backend.DownloadQueueInfo({
         is_downloading: false,
         queue: [],
         current_speed: 0,
@@ -12,20 +14,15 @@ export function useDownloadQueueData() {
         completed_count: 0,
         failed_count: 0,
         skipped_count: 0,
-    }));
-    useEffect(() => {
-        const fetchQueue = async () => {
-            try {
-                const info = await GetDownloadQueue();
-                setQueueInfo(info);
-            }
-            catch (error) {
-                console.error("Failed to get download queue:", error);
-            }
-        };
-        fetchQueue();
-        const interval = setInterval(fetchQueue, 200);
-        return () => clearInterval(interval);
-    }, []);
-    return queueInfo;
+    }),
+    fetch: fetchDownloadQueue,
+    delay: (info) => (info.is_downloading ? 500 : 1000),
+    label: "download queue",
+});
+
+/** Ask for the queue now, after changing it. */
+export const refreshDownloadQueue = feed.refresh;
+
+export function useDownloadQueueData() {
+    return useSyncExternalStore(feed.subscribe, feed.get);
 }

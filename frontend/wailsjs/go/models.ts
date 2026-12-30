@@ -626,6 +626,9 @@ export namespace backend {
 	    cooldown_message: string;
 	    needs_check: boolean;
 	    limits: ServiceLimits;
+	    version?: string;
+	    unchanged?: boolean;
+	    active?: DownloadItem[];
 	    paused: boolean;
 	    persist_error?: string;
 	
@@ -649,6 +652,9 @@ export namespace backend {
 	        this.cooldown_message = source["cooldown_message"];
 	        this.needs_check = source["needs_check"];
 	        this.limits = this.convertValues(source["limits"], ServiceLimits);
+	        this.version = source["version"];
+	        this.unchanged = source["unchanged"];
+	        this.active = this.convertValues(source["active"], DownloadItem);
 	        this.paused = source["paused"];
 	        this.persist_error = source["persist_error"];
 	    }

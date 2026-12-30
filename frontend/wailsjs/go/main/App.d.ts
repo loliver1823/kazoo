@@ -145,6 +145,8 @@ export function GetDownloadProgress():Promise<backend.ProgressInfo>;
 
 export function GetDownloadQueue():Promise<backend.DownloadQueueInfo>;
 
+export function GetDownloadQueueChanges(arg1:string):Promise<backend.DownloadQueueInfo>;
+
 export function GetDownloadQueueCounts():Promise<Record<string, number>>;
 
 export function GetEditableMetadata(arg1:string):Promise<backend.TrackMeta>;

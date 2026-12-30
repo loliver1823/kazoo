@@ -78,7 +78,6 @@ function AppContent() {
     const cover = useCover();
     const availability = useAvailability();
     const downloadQueue = useDownloadQueueDialog();
-    const downloadProgress = useDownloadProgress();
     const serveCaps = useServeCapabilities();
 
     // Auto-update: startup check against GitHub Releases.
@@ -640,10 +639,7 @@ function AppContent() {
                                     <div className="flex justify-between text-[11px] font-bold">
                                         <div className="flex flex-col gap-0.5">
                                             <span className="text-muted-foreground uppercase tracking-wider">Downloading...</span>
-                                            {downloadProgress.is_downloading && downloadProgress.mb_downloaded > 0 && (<span className="text-primary font-mono tabular-nums">
-                                                    {downloadProgress.mb_downloaded.toFixed(1)}MB
-                                                    {downloadProgress.speed_mbps > 0 && ` @ ${downloadProgress.speed_mbps.toFixed(1)}MB/s`}
-                                                </span>)}
+                                            <LiveDownloadSpeed/>
                                         </div>
                                         <span className="text-xl font-bold tracking-tighter text-primary">{ffmpegInstallProgress}%</span>
                                     </div>
@@ -665,6 +661,16 @@ function AppContent() {
             </Dialog>
         </div>
     </TooltipProvider>);
+}
+
+// On its own, so the changing numbers do not redraw the whole app.
+function LiveDownloadSpeed() {
+    const progress = useDownloadProgress();
+    if (!progress.is_downloading || progress.mb_downloaded <= 0) return null;
+    return (<span className="text-primary font-mono tabular-nums">
+        {progress.mb_downloaded.toFixed(1)}MB
+        {progress.speed_mbps > 0 && ` @ ${progress.speed_mbps.toFixed(1)}MB/s`}
+    </span>);
 }
 
 function App() {

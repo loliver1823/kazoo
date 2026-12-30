@@ -286,6 +286,10 @@ export function GetDownloadQueue() {
   return window['go']['main']['App']['GetDownloadQueue']();
 }
 
+export function GetDownloadQueueChanges(arg1) {
+  return window['go']['main']['App']['GetDownloadQueueChanges'](arg1);
+}
+
 export function GetDownloadQueueCounts() {
   return window['go']['main']['App']['GetDownloadQueueCounts']();
 }

@@ -1884,6 +1884,12 @@ func (a *App) GetDownloadQueue() backend.DownloadQueueInfo {
 	return backend.GetDownloadQueue()
 }
 
+// GetDownloadQueueChanges leaves the list out when the page already has the
+// version it names.
+func (a *App) GetDownloadQueueChanges(known string) backend.DownloadQueueInfo {
+	return backend.GetDownloadQueueChanges(known)
+}
+
 // GetDownloadQueueCounts is a lightweight poll target for the sidebar badge.
 func (a *App) GetDownloadQueueCounts() map[string]int {
 	queued, downloading := backend.GetDownloadQueueCounts()

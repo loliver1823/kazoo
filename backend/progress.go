@@ -150,6 +150,10 @@ type DownloadQueueInfo struct {
 	NeedsCheck bool `json:"needs_check"`
 	// Limits: what the services still allow (service_limits.go).
 	Limits ServiceLimits `json:"limits"`
+	// Set by GetDownloadQueueChanges only (queue_changes.go).
+	Version   string         `json:"version,omitempty"`
+	Unchanged bool           `json:"unchanged,omitempty"`
+	Active    []DownloadItem `json:"active,omitempty"`
 	// Paused: downloads hold between tracks until resumed.
 	Paused bool `json:"paused"`
 	// PersistError: why queue.json may not match this view ("" when it

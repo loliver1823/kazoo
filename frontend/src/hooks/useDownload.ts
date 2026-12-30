@@ -4,6 +4,8 @@ import { getCachedQuality, getCachedAlbumQuality } from "@/lib/quality";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { getFirstArtist } from "@/lib/utils";
 import { logger } from "@/lib/logger";
+import { keepSet, keepUnchanged } from "@/lib/poll-feed";
+import { fetchDownloadQueue } from "@/lib/queue-changes";
 import { useServeCapabilities } from "@/lib/serve-mode";
 import { buildPlaylistFolderName, type PlaylistContext } from "@/lib/playlist";
 import type { TrackMetadata } from "@/types/api";
@@ -177,7 +179,7 @@ export function useDownload() {
             const tracked = trackedRef.current;
             if (tracked.size === 0) { stopPolling(); return; }
             let info: backend.DownloadQueueInfo;
-            try { info = await GetDownloadQueue(); } catch { return; }
+            try { info = await fetchDownloadQueue(); } catch { return; }
             const states = new Map<string, ItemState>();
             for (const q of info?.queue || []) {
                 if (tracked.has(q.id)) states.set(q.id, { status: q.status, file: q.file_path || "", error: q.error_message || "" });
@@ -202,11 +204,12 @@ export function useDownload() {
                     }
                 }
             }
-            setDownloadedTracks(nextDownloaded);
-            setFailedTracks(nextFailed);
-            setSkippedTracks(nextSkipped);
+            // Same songs as last time: keep the old value, so nothing redraws.
+            setDownloadedTracks((before) => keepSet(before, nextDownloaded));
+            setFailedTracks((before) => keepSet(before, nextFailed));
+            setSkippedTracks((before) => keepSet(before, nextSkipped));
             setDownloadingTrack(downloading);
-            setCurrentDownloadInfo(current);
+            setCurrentDownloadInfo((before) => keepUnchanged(before, current));
             const total = tracked.size;
             const terminal = done + failed + skipped;
             setDownloadProgress(total > 0 ? Math.round((terminal / total) * 100) : 0);

@@ -6,6 +6,7 @@ import { createElement } from 'react'
 
 const backend = vi.hoisted(() => ({
     GetDownloadQueue: vi.fn(),
+    GetDownloadQueueChanges: vi.fn(async () => { throw new Error("older home library") }),
     ClearCompletedDownloads: vi.fn(),
     ClearAllDownloads: vi.fn(),
     ExportFailedDownloads: vi.fn(),

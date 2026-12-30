@@ -1,12 +1,13 @@
 import { formatRetry, formatWait } from "@/lib/wait";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { X, Download, Loader2, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { requestCheck } from "@/lib/verification";
 import { ServiceLimitsLine } from "@/components/ServiceLimitsLine";
-import { GetDownloadQueue, ClearCompletedDownloads, ClearAllDownloads, ExportFailedDownloads, SetQueuePaused, StartVerification, RemoveDownloadItems, RequeueDownloadItems, ForceStopDownloads } from "../../wailsjs/go/main/App";
+import { refreshDownloadQueue as refreshQueue, useDownloadQueueData } from "@/hooks/useDownloadQueueData";
+import { ClearCompletedDownloads, ClearAllDownloads, ExportFailedDownloads, SetQueuePaused, StartVerification, RemoveDownloadItems, RequeueDownloadItems, ForceStopDownloads } from "../../wailsjs/go/main/App";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { backend } from "../../wailsjs/go/models";
 
@@ -18,45 +19,117 @@ function sourceLabel(source: string): string {
     return SOURCE_LABELS[key] || (key ? key[0].toUpperCase() + key.slice(1) : "another source");
 }
 
+const getStatusIcon = (status: string) => {
+    switch (status) {
+        case "downloading":
+            return <Loader2 className="h-4 w-4 text-primary animate-spin"/>;
+        case "completed":
+            return <CheckCircle2 className="h-4 w-4 text-green-500"/>;
+        case "failed":
+            return <XCircle className="h-4 w-4 text-red-500"/>;
+        case "skipped":
+            return <FileCheck className="h-4 w-4 text-yellow-500"/>;
+        case "queued":
+            return <Clock className="h-4 w-4 text-muted-foreground"/>;
+        default:
+            return null;
+    }
+};
+// Only what needs attention gets a badge: the icon says the rest.
+const getStatusBadge = (status: string) => status === "failed"
+    ? <Badge variant="destructive" className="text-xs">Failed</Badge>
+    : null;
+
+interface QueueRowProps {
+    item: backend.DownloadItem;
+    selected: boolean;
+    retryText: string;
+    onRowClick: (id: string, e: React.MouseEvent) => void;
+}
+// One song. Memoised: a long queue redraws only the songs that changed.
+const QueueRow = memo(function QueueRow({ item, selected, retryText, onRowClick }: QueueRowProps) {
+    return (<div onClick={(e) => onRowClick(item.id, e)}
+            className={`border rounded-lg p-3 transition-colors cursor-pointer select-none ${selected ? "bg-accent ring-1 ring-primary" : "hover:bg-muted/30"}`}>
+            <div className="flex items-start gap-3">
+              <div className="mt-1">{getStatusIcon(item.status)}</div>
+
+              <div className="flex-1 min-w-0">
+                <div className="flex items-start justify-between gap-2 mb-1">
+                  <div className="flex-1 min-w-0">
+                    <p className="font-medium truncate">{item.track_name}</p>
+                    <p className="text-sm text-muted-foreground truncate">
+                      {item.artist_name}
+                      {item.album_name && ` • ${item.album_name}`}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {item.status === "downloading" && (
+                      <button type="button" title="Cancel this download (no partial file is left behind)"
+                        className="text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
+                        onClick={(e) => { e.stopPropagation(); ForceStopDownloads(); toast.info("Cancelling download…"); }}>
+                        <XCircle className="h-4 w-4"/>
+                      </button>
+                    )}
+                    {getStatusBadge(item.status)}
+                  </div>
+                </div>
+
+
+                {item.status === "downloading" && (() => {
+                    // One bar from start to finish. Looking the song up and tagging
+                    // it are part of downloading it, not steps to follow.
+                    const pct = item.total_size > 0 && item.progress > 0 ? Math.min(100, (item.progress / item.total_size) * 100) : 0;
+                    return (<div className="mt-2">
+                      <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                        <div role="progressbar" aria-label={`Downloading ${item.track_name}`} aria-valuenow={Math.round(pct)}
+                          className="queue-bar-fill h-full rounded-full bg-primary relative overflow-hidden" style={{ width: `${Math.max(4, pct)}%` }}>
+                          <div className="queue-bar-shimmer absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent"/>
+                        </div>
+                      </div>
+                      {item.note && <p className="mt-1 text-xs text-muted-foreground">{item.note}</p>}
+                    </div>);
+                })()}
+
+
+                {item.status === "completed" && (<div className="mt-1 text-xs text-muted-foreground" title={item.file_path || undefined}>
+                  {item.progress.toFixed(1)} MB{item.source && ` from ${sourceLabel(item.source)}`}
+                </div>)}
+
+                {item.status === "completed" && item.fallback_from && (<div className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" title={item.fallback_reason || undefined}>
+                  {sourceLabel(item.fallback_from)} (the quality badge's source) couldn't deliver
+                  {item.fallback_reason ? `: ${item.fallback_reason}` : ""}. Downloaded from {sourceLabel(item.source || "")} instead.
+                </div>)}
+
+
+                {item.status === "skipped" && (<div className="mt-1 text-xs text-muted-foreground" title={item.file_path || undefined}>
+                  {item.error_message || "Already in your library"}
+                </div>)}
+
+
+                {item.status === "failed" && item.error_message && (<div className="mt-1.5 text-xs text-red-500 bg-red-50 dark:bg-red-950/20 rounded px-2 py-1">
+                  {item.error_message}
+                </div>)}
+
+                {retryText && (<div className="mt-1 text-xs text-muted-foreground">
+                  {retryText}
+                </div>)}
+
+
+              </div>
+            </div>
+          </div>);
+});
+
 // Shared queue view — rendered both as the Queue page (sidebar) and inside
 // the legacy dialog. Polls while mounted.
 export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
-    const [queueInfo, setQueueInfo] = useState<backend.DownloadQueueInfo>(new backend.DownloadQueueInfo({
-        is_downloading: false,
-        queue: [],
-        current_speed: 0,
-        total_downloaded: 0,
-        session_start_time: 0,
-        queued_count: 0,
-        completed_count: 0,
-        failed_count: 0,
-        skipped_count: 0,
-    }));
-    // Wall clock for the session timer, refreshed by each poll.
+    const queueInfo = useDownloadQueueData();
+    // Wall clock for the session timer and the waiting times.
     const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
     useEffect(() => {
-        const fetchQueue = async () => {
-            try {
-                const info = await GetDownloadQueue();
-                setQueueInfo(info);
-                setNowSecs(Math.floor(Date.now() / 1000));
-            }
-            catch (error) {
-                console.error("Failed to get download queue:", error);
-            }
-        };
-        fetchQueue();
-        const interval = setInterval(fetchQueue, 400);
-        return () => clearInterval(interval);
+        const tick = setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
+        return () => clearInterval(tick);
     }, []);
-    const refreshQueue = async () => {
-        try {
-            setQueueInfo(await GetDownloadQueue());
-        }
-        catch (error) {
-            console.error("Failed to get download queue:", error);
-        }
-    };
     const handleClearHistory = async () => {
         try {
             await ClearCompletedDownloads();
@@ -91,26 +164,6 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
             toast.error(`Failed to export: ${error}`);
         }
     };
-    const getStatusIcon = (status: string) => {
-        switch (status) {
-            case "downloading":
-                return <Loader2 className="h-4 w-4 text-primary animate-spin"/>;
-            case "completed":
-                return <CheckCircle2 className="h-4 w-4 text-green-500"/>;
-            case "failed":
-                return <XCircle className="h-4 w-4 text-red-500"/>;
-            case "skipped":
-                return <FileCheck className="h-4 w-4 text-yellow-500"/>;
-            case "queued":
-                return <Clock className="h-4 w-4 text-muted-foreground"/>;
-            default:
-                return null;
-        }
-    };
-    // Only what needs attention gets a badge: the icon says the rest.
-    const getStatusBadge = (status: string) => status === "failed"
-        ? <Badge variant="destructive" className="text-xs">Failed</Badge>
-        : null;
     const formatDuration = (startTimestamp: number) => {
         if (startTimestamp === 0)
             return "—";
@@ -159,25 +212,27 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     // Multi-select (ctrl toggles, shift ranges over the visible list).
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const lastClickIdx = useRef(-1);
-    const rowClick = (index: number, e: React.MouseEvent) => {
-        const ids = filteredQueue.map((i) => i.id);
-        const id = ids[index];
+    const visibleIDs = useRef<string[]>([]);
+    useEffect(() => { visibleIDs.current = filteredQueue.map((i) => i.id); });
+    const onRowClick = useCallback((id: string, e: React.MouseEvent) => {
+        const ids = visibleIDs.current;
+        const index = ids.indexOf(id);
+        const last = lastClickIdx.current;
+        if (!e.shiftKey) lastClickIdx.current = index;
+        const { shiftKey } = e;
+        const toggle = e.ctrlKey || e.metaKey;
         setSelected((prev) => {
-            if (e.shiftKey && lastClickIdx.current >= 0) {
-                const next = new Set(prev);
-                const [a, b] = lastClickIdx.current < index ? [lastClickIdx.current, index] : [index, lastClickIdx.current];
-                for (let i = a; i <= b; i++) next.add(ids[i]);
-                return next;
+            if (shiftKey && last >= 0) {
+                return new Set([...prev, ...ids.slice(Math.min(last, index), Math.max(last, index) + 1)]);
             }
-            if (e.ctrlKey || e.metaKey) {
+            if (toggle) {
                 const next = new Set(prev);
                 if (next.has(id)) next.delete(id); else next.add(id);
                 return next;
             }
             return prev.has(id) && prev.size === 1 ? new Set<string>() : new Set([id]);
         });
-        if (!e.shiftKey) lastClickIdx.current = index;
-    };
+    }, []);
 
     const [retrying, setRetrying] = useState(false);
     const selectedItems = queueInfo.queue.filter((i) => selected.has(i.id));
@@ -215,8 +270,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
     const togglePause = async () => {
         await SetQueuePaused(!queueInfo.paused);
-        const info = await GetDownloadQueue();
-        setQueueInfo(info);
+        await refreshQueue();
     };
     return (<div className="flex flex-col h-full min-h-0">
       <div className="px-6 pt-6 pb-4 border-b">
@@ -357,77 +411,8 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           </div>) : filteredQueue.length === 0 ? (<div className="text-center py-12 text-muted-foreground">
              <p>No downloads with status "{filterStatus}"</p>
              <Button variant="link" onClick={() => setFilterStatus("all")}>Clear filter</Button>
-            </div>) : (filteredQueue.map((item, idx: number) => (<div key={item.id}
-            onClick={(e) => rowClick(idx, e)}
-            className={`border rounded-lg p-3 transition-colors cursor-pointer select-none ${selected.has(item.id) ? "bg-accent ring-1 ring-primary" : "hover:bg-muted/30"}`}>
-            <div className="flex items-start gap-3">
-              <div className="mt-1">{getStatusIcon(item.status)}</div>
-
-              <div className="flex-1 min-w-0">
-                <div className="flex items-start justify-between gap-2 mb-1">
-                  <div className="flex-1 min-w-0">
-                    <p className="font-medium truncate">{item.track_name}</p>
-                    <p className="text-sm text-muted-foreground truncate">
-                      {item.artist_name}
-                      {item.album_name && ` • ${item.album_name}`}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {item.status === "downloading" && (
-                      <button type="button" title="Cancel this download (no partial file is left behind)"
-                        className="text-muted-foreground hover:text-destructive transition-colors cursor-pointer"
-                        onClick={(e) => { e.stopPropagation(); ForceStopDownloads(); toast.info("Cancelling download…"); }}>
-                        <XCircle className="h-4 w-4"/>
-                      </button>
-                    )}
-                    {getStatusBadge(item.status)}
-                  </div>
-                </div>
-
-
-                {item.status === "downloading" && (() => {
-                    // One bar from start to finish. Looking the song up and tagging
-                    // it are part of downloading it, not steps to follow.
-                    const pct = item.total_size > 0 && item.progress > 0 ? Math.min(100, (item.progress / item.total_size) * 100) : 0;
-                    return (<div className="mt-2">
-                      <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                        <div role="progressbar" aria-label={`Downloading ${item.track_name}`} aria-valuenow={Math.round(pct)}
-                          className="queue-bar-fill h-full rounded-full bg-primary relative overflow-hidden" style={{ width: `${Math.max(4, pct)}%` }}>
-                          <div className="queue-bar-shimmer absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent"/>
-                        </div>
-                      </div>
-                      {item.note && <p className="mt-1 text-xs text-muted-foreground">{item.note}</p>}
-                    </div>);
-                })()}
-
-
-                {item.status === "completed" && (<div className="mt-1 text-xs text-muted-foreground" title={item.file_path || undefined}>
-                  {item.progress.toFixed(1)} MB{item.source && ` from ${sourceLabel(item.source)}`}
-                </div>)}
-
-                {item.status === "completed" && item.fallback_from && (<div className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" title={item.fallback_reason || undefined}>
-                  {sourceLabel(item.fallback_from)} (the quality badge's source) couldn't deliver
-                  {item.fallback_reason ? `: ${item.fallback_reason}` : ""}. Downloaded from {sourceLabel(item.source || "")} instead.
-                </div>)}
-
-
-                {item.status === "skipped" && (<div className="mt-1 text-xs text-muted-foreground" title={item.file_path || undefined}>
-                  {item.error_message || "Already in your library"}
-                </div>)}
-
-
-                {item.status === "failed" && item.error_message && (<div className="mt-1.5 text-xs text-red-500 bg-red-50 dark:bg-red-950/20 rounded px-2 py-1">
-                  {item.error_message}
-                </div>)}
-
-                {item.status === "failed" && !!item.retry_at && (<div className="mt-1 text-xs text-muted-foreground">
-                  {item.retry_at > nowSecs ? `Tries again by itself in ${formatRetry(item.retry_at - nowSecs)}` : "Tries again by itself with your next downloads"}
-                </div>)}
-
-
-              </div>
-            </div>
-          </div>)))}
+            </div>) : (filteredQueue.map((item) => (<QueueRow key={item.id} item={item} selected={selected.has(item.id)} onRowClick={onRowClick}
+            retryText={item.status !== "failed" || !item.retry_at ? "" : item.retry_at > nowSecs ? `Tries again by itself in ${formatRetry(item.retry_at - nowSecs)}` : "Tries again by itself with your next downloads"}/>)))}
           {hiddenDone > 0 && (
             <button type="button" onClick={() => setShowAllDone(true)}
               className="w-full text-center text-sm text-muted-foreground hover:text-foreground py-2 rounded-lg border border-dashed cursor-pointer transition-colors">

@@ -28,6 +28,7 @@ beforeEach(() => {
                     return `item-${enqueued.length}`
                 }),
                 GetDownloadQueue: vi.fn(async () => ({ queue: [] })),
+                GetDownloadQueueChanges: vi.fn(async () => ({ queue: [] })),
             },
         },
     }

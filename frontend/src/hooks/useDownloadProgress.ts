@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef } from "react";
+import { useSyncExternalStore } from "react";
 import { GetDownloadProgress } from "../../wailsjs/go/main/App";
+import { createPollFeed } from "@/lib/poll-feed";
 export interface DownloadProgressInfo {
     is_downloading: boolean;
     mb_downloaded: number;
@@ -11,8 +12,8 @@ export interface DownloadProgressInfo {
     cooldown_message?: string;
     cooldown_event_id?: number;
 }
-export function useDownloadProgress() {
-    const [progress, setProgress] = useState<DownloadProgressInfo>({
+const feed = createPollFeed<DownloadProgressInfo>({
+    initial: {
         is_downloading: false,
         mb_downloaded: 0,
         speed_mbps: 0,
@@ -21,25 +22,11 @@ export function useDownloadProgress() {
         cooldown: false,
         cooldown_secs: 0,
         cooldown_message: "",
-    });
-    const intervalRef = useRef<number | null>(null);
-    useEffect(() => {
-        const pollProgress = async () => {
-            try {
-                const progressInfo = await GetDownloadProgress();
-                setProgress(progressInfo);
-            }
-            catch (error) {
-                console.error("Failed to get download progress:", error);
-            }
-        };
-        intervalRef.current = window.setInterval(pollProgress, 200);
-        pollProgress();
-        return () => {
-            if (intervalRef.current) {
-                clearInterval(intervalRef.current);
-            }
-        };
-    }, []);
-    return progress;
+    },
+    fetch: () => GetDownloadProgress(),
+    delay: () => 500,
+    label: "download progress",
+});
+export function useDownloadProgress() {
+    return useSyncExternalStore(feed.subscribe, feed.get);
 }
