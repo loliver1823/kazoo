@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func useFakeArcod(t *testing.T, handler http.Handler) *httptest.Server {
@@ -16,7 +17,9 @@ func useFakeArcod(t *testing.T, handler http.Handler) *httptest.Server {
 	srv := httptest.NewServer(handler)
 	oldBase := arcodBaseURL
 	arcodBaseURL = srv.URL
+	arcodLimitUntil.Store(0)
 	t.Cleanup(func() {
+		arcodLimitUntil.Store(0)
 		arcodBaseURL = oldBase
 		srv.Close()
 	})
@@ -141,5 +144,87 @@ func TestGetDownloadURLFallsBackToZarzAfterArcodAudio502(t *testing.T) {
 	}
 	if browser.count() != 1 || len(f.tickets) != 1 {
 		t.Fatalf("browser checks %d, Zarz tickets %d", browser.count(), len(f.tickets))
+	}
+}
+
+// A label can block a recording on one release and leave it on another. The
+// other one is used before the source that needs a check.
+func TestABlockedEditionUsesTheSameRecordingElsewhere(t *testing.T) {
+	f := newFakeZarz(t)
+	f.dl = qobuzOK
+	browser, _ := useFakeZarz(t, f)
+	srv := useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/audio":
+			_, _ = w.Write([]byte("fLaC"))
+		case strings.HasSuffix(r.URL.Path, "/3"):
+			_ = json.NewEncoder(w).Encode(arcodStreamResponse{URL: srvURL(r) + "/audio", MimeType: "audio/flac", Quality: 27})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	q := NewQobuzDownloader()
+	q.sameRecording = []int64{2, 3}
+	got, err := q.GetDownloadURL(1, "27", true)
+	if err != nil || got != srv.URL+"/audio" {
+		t.Fatalf("URL = %q, %v", got, err)
+	}
+	if browser.count() != 0 || len(f.tickets) != 0 {
+		t.Fatal("asked for a check although another release has the song")
+	}
+}
+
+func TestOtherEditionsAreTheSameRecordingOnly(t *testing.T) {
+	mk := func(id int64, isrc string, sec, bits int, explicit bool) QobuzTrack {
+		return QobuzTrack{ID: id, ISRC: isrc, Duration: sec, MaximumBitDepth: bits, ParentalWarning: explicit}
+	}
+	got := otherQobuzEditions(mk(1, "USABC1", 200, 24, true), []QobuzTrack{
+		mk(1, "USABC1", 200, 24, true), mk(2, "USABC1", 201, 24, true), mk(3, "USABC2", 200, 24, true),
+		mk(4, "USABC1", 230, 24, true), mk(5, "USABC1", 200, 16, true), mk(6, "USABC1", 200, 24, false),
+	})
+	if len(got) != 1 || got[0] != 2 {
+		t.Fatalf("got %v, want [2]", got)
+	}
+}
+
+func TestArcodIsLeftAloneOnceItsHourlyLimitIsReached(t *testing.T) {
+	asked := 0
+	useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	for range 3 {
+		if _, err := NewQobuzDownloader().getQobuzArcodDownloadURL(1, "27"); err == nil {
+			t.Fatal("no error")
+		}
+	}
+	if asked != 1 {
+		t.Fatalf("asked %d times, want 1", asked)
+	}
+}
+
+// A home server has nobody in front of it: it waits for the hourly limit to
+// end rather than asking for a check, unless someone asks for the check.
+func TestAHomeServerWaitsForTheHourlyLimitBeforeAskingForACheck(t *testing.T) {
+	f := newFakeZarz(t)
+	f.dl = qobuzOK
+	browser, _ := useFakeZarz(t, f)
+	useFakeArcod(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	ChecksNeedAPerson.Store(true)
+	t.Cleanup(func() { ChecksNeedAPerson.Store(false); checkWanted.Store(false) })
+
+	_, err := NewQobuzDownloader().GetDownloadURL(1, "27", true)
+	if err == nil || browser.count() != 0 {
+		t.Fatalf("err %v, checks %d", err, browser.count())
+	}
+	if wait, ok := SourceBreakWait("qobuz", err.Error()); !ok || wait < 9*time.Minute || wait > 11*time.Minute {
+		t.Fatalf("%v: wait %v %v, want about 10 minutes", err, wait, ok)
+	}
+	StartVerification()
+	if _, err := NewQobuzDownloader().GetDownloadURL(1, "27", true); err != nil || browser.count() != 1 {
+		t.Fatalf("after asking for the check: %v, checks %d", err, browser.count())
 	}
 }

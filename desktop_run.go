@@ -11,6 +11,7 @@ import (
 
 // runDesktop opens the Wails window.
 func runDesktop(app *App) {
+	app.homeKnown = make(chan struct{})
 	err := wails.Run(&options.App{
 		Title:     "Kazoo Music Manager",
 		Width:     1024,

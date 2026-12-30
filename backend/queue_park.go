@@ -5,7 +5,8 @@ package backend
 // A source on a scheduled break is not a failed track, but it is no reason to
 // stop the queue either: the runner asks the other sources first, and only a
 // track nobody else could deliver is parked here until the break ends. The
-// other queued tracks keep going.
+// other queued tracks keep going. The same goes for a source that wants its
+// browser check done first: failing the whole queue for that helps no one.
 
 import (
 	"regexp"
@@ -25,11 +26,18 @@ const (
 	parkMaxRounds = 8
 
 	parkWaitingMessage = "Every source for the queued tracks is on a break."
+	parkCheckMessage   = "The queued tracks need a quick check first."
+	parkLimitMessage   = "The fast source has reached its hourly limit."
+	parkRefusedMessage = "The check service wants no more tries for now."
 )
 
 type parkedItem struct {
 	untilMs int64
 	rounds  int
+	// check: a browser check lets it go on; limit: it waits for the hourly
+	// limit of the source without one; refused: the server wants no more
+	// checks for a while.
+	check, limit, refused bool
 }
 
 var (
@@ -40,7 +48,19 @@ var (
 var (
 	reBreakMinutes = regexp.MustCompile(`(\d+)\s*minute`)
 	reBreakSeconds = regexp.MustCompile(`(\d+)\s*second`)
+	reCheckMinutes = regexp.MustCompile(`asking again in (\d+) min`)
 )
+
+// isCheckMessage reports whether an error text says a source is waiting for
+// its browser check (signedSession.ensure).
+func isCheckMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "browser check not completed") || strings.Contains(lower, "verification timed out")
+}
+
+func isRefusedMessage(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), checkRefusedText)
+}
 
 // IsBreakMessage reports whether an error text describes a source's break.
 func IsBreakMessage(msg string) bool {
@@ -75,24 +95,58 @@ func SourceBreakWait(service, msg string) (wait time.Duration, ok bool) {
 	if IsBreakMessage(msg) {
 		return breakWait(msg), true
 	}
+	// Whatever went wrong with a check, it says nothing about the song.
+	if isCheckMessage(msg) || isRefusedMessage(msg) || strings.Contains(msg, "verification failed: ") {
+		if m := reCheckMinutes.FindStringSubmatch(msg); m != nil {
+			n, _ := strconv.Atoi(m[1])
+			return time.Duration(n) * time.Minute, true
+		}
+		if isRefusedMessage(msg) {
+			return checkRefusedWait, true
+		}
+		return signedSessionVerifyCooldown, true
+	}
 	return 0, false
 }
 
 // parkItem schedules the next try. It reports false once the track has waited
-// often enough.
-func parkItem(id string, wait time.Duration) bool {
+// often enough. Waits for the hourly limit or after a refusal have an end and
+// ask nobody for anything, so they don't count.
+func parkItem(id string, wait time.Duration, reason string) bool {
 	parkedMu.Lock()
 	defer parkedMu.Unlock()
 	p := parkedItems[id]
-	if p.rounds >= parkMaxRounds {
+	p.limit = strings.Contains(reason, hourlyLimitText)
+	p.refused = isRefusedMessage(reason)
+	p.check = p.limit || p.refused || isCheckMessage(reason)
+	counts := !p.limit && !p.refused
+	if counts && p.rounds >= parkMaxRounds {
 		delete(parkedItems, id)
 		return false
 	}
-	wait = min(max(wait, parkFirstWait<<p.rounds), parkMaxWait)
-	p.rounds++
+	if counts {
+		wait = min(max(wait, parkFirstWait<<p.rounds), parkMaxWait)
+		p.rounds++
+	} else {
+		wait = max(wait, parkFirstWait)
+	}
 	p.untilMs = getCurrentTimeMillis() + wait.Milliseconds()
 	parkedItems[id] = p
 	return true
+}
+
+// ResumeAfterCheck lets the tracks that wait for a check go on now.
+func ResumeAfterCheck() {
+	parkedMu.Lock()
+	for id, p := range parkedItems {
+		if p.check {
+			delete(parkedItems, id)
+		}
+	}
+	parkedMu.Unlock()
+	downloadQueueLock.Lock()
+	markQueueChangedLocked()
+	downloadQueueLock.Unlock()
 }
 
 func unparkItem(id string) {
@@ -111,16 +165,64 @@ func parkedUntil(id string, nowMs int64) int64 {
 	return 0
 }
 
-// ParkDownloadItem puts an item back in the queue until a break ends. After
-// too many waits it fails with errorMsg instead.
-func ParkDownloadItem(id string, wait time.Duration, errorMsg string) {
-	parked := parkItem(id, wait)
+// parkRestLocked lets every queued track wait along with one that waits for the
+// hourly limit: trying them one by one would only find the same limit. The
+// caller holds downloadQueueLock.
+func parkRestLocked(id string) {
+	parkedMu.Lock()
+	defer parkedMu.Unlock()
+	first := parkedItems[id]
+	if !first.limit {
+		return
+	}
+	for i := range downloadQueue {
+		other := downloadQueue[i].ID
+		if other == id || downloadQueue[i].Status != StatusQueued {
+			continue
+		}
+		p := parkedItems[other]
+		if p.untilMs < first.untilMs {
+			p.untilMs, p.check, p.limit = first.untilMs, true, true
+			parkedItems[other] = p
+		}
+	}
+}
+
+func parkedReason(id string) parkedItem {
+	parkedMu.Lock()
+	defer parkedMu.Unlock()
+	return parkedItems[id]
+}
+
+// otherTracksCanGo reports whether a queued track may still download without
+// the check that others wait for.
+func otherTracksCanGo() bool {
+	now := getCurrentTimeMillis()
+	downloadQueueLock.RLock()
+	defer downloadQueueLock.RUnlock()
+	for i := range downloadQueue {
+		if downloadQueue[i].Status != StatusQueued {
+			continue
+		}
+		if p := parkedReason(downloadQueue[i].ID); !p.check && p.untilMs <= now {
+			return true
+		}
+	}
+	return false
+}
+
+// ParkDownloadItem puts an item back in the queue until a break ends. reason
+// is the source's message about the break. After too many waits the item fails
+// with errorMsg instead.
+func ParkDownloadItem(id string, wait time.Duration, reason, errorMsg string) {
+	parked := parkItem(id, wait, reason)
 	downloadQueueLock.Lock()
 	for i := range downloadQueue {
 		if downloadQueue[i].ID != id {
 			continue
 		}
 		if parked {
+			parkRestLocked(id)
 			downloadQueue[i].Status = StatusQueued
 			downloadQueue[i].ErrorMessage = ""
 			downloadQueue[i].Progress = 0
@@ -153,10 +255,22 @@ func queueWaitLocked(nowMs int64) (untilMs int64, message string) {
 			if untilMs == 0 || until < untilMs {
 				untilMs = until
 			}
+			switch p := parkedReason(downloadQueue[i].ID); {
+			case p.limit:
+				message = parkLimitMessage
+			case message == parkLimitMessage:
+			case p.refused:
+				message = parkRefusedMessage
+			case p.check && message == "":
+				message = parkCheckMessage
+			}
 		}
 	}
 	if untilMs == 0 {
 		return 0, ""
 	}
-	return untilMs, parkWaitingMessage
+	if message == "" {
+		message = parkWaitingMessage
+	}
+	return untilMs, message
 }

@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,9 @@ type QobuzDownloader struct {
 	// seconds; 0 = unknown). A text-search candidate further off than
 	// RecordingDurationTolerance is a different recording.
 	ExpectedDurationSec int
+	// sameRecording are other Qobuz ids of the track being downloaded, for
+	// when its own release is blocked.
+	sameRecording []int64
 }
 
 func (q *QobuzDownloader) SetCustomAPIURL(apiURL string) {
@@ -431,6 +435,7 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 
 	}
 
+	copiesTried := false
 	downloadFunc := func(qual string, skipZarz bool) (string, error) {
 		if q.noBrowser {
 			streamURL, err := q.getQobuzDABDownloadURL(trackID, qual)
@@ -459,16 +464,33 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 					err = probeErr
 				}
 			}
-			if !IsDownloadCancelledError(err) {
-				Dbgf("Arcod browserless stream failed: %v; trying zarz\n", err)
-			} else {
+			if IsDownloadCancelledError(err) {
 				return "", err
 			}
+			// Labels block some editions of a recording and not others.
+			if errors.Is(err, errQobuzEditionBlocked) && !copiesTried {
+				copiesTried = true
+				for _, id := range q.sameRecording {
+					copyURL, copyErr := q.getQobuzArcodDownloadURL(id, qual)
+					if copyErr == nil {
+						copyErr = q.probeQobuzFLACStream(copyURL)
+					}
+					if copyErr == nil {
+						Dbgf("Success (Arcod, same recording on another edition: %d)\n", id)
+						return copyURL, nil
+					}
+					if IsDownloadCancelledError(copyErr) {
+						return "", copyErr
+					}
+				}
+			}
+			Dbgf("Arcod browserless stream failed: %v; trying zarz\n", err)
 		}
 
 		if skipZarz {
 			return "", fmt.Errorf("browserless gateways unavailable at quality %s", qual)
 		}
+		SetCurrentItemNote("Only a slower source has this song, so it takes a little longer")
 		streamURL, err := q.getQobuzZarzDownloadURL(trackID, qual)
 		if err == nil {
 			Dbgln("Success (zarz qbz fallback)")
@@ -707,6 +729,10 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 	if clamped := clampQobuzQuality(quality, *track); clamped != quality {
 		Dbgf("Quality %s unavailable for this track — requesting %s directly\n", quality, clamped)
 		quality = clamped
+	}
+	q.sameRecording = nil
+	if copies, err := searchQobuzTracks(isrc); err == nil {
+		q.sameRecording = otherQobuzEditions(*track, copies)
 	}
 	downloadURL, err := q.GetDownloadURL(track.ID, quality, allowFallback)
 	if err != nil {

@@ -3,12 +3,15 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -131,6 +134,15 @@ func (q *QobuzDownloader) resolveQobuzDABDownloadURL(trackID int64, quality stri
 	return streamURL, nil
 }
 
+// errQobuzEditionBlocked: this track can't be streamed from this release.
+var errQobuzEditionBlocked = errors.New("not available from this release")
+
+// Arcod allows so many songs an hour. Once it says that is reached, it is left
+// alone for a while and the next source is asked at once.
+const arcodLimitPause = 10 * time.Minute
+
+var arcodLimitUntil atomic.Int64 // unix milliseconds
+
 type arcodStreamResponse struct {
 	URL      string `json:"url"`
 	MimeType string `json:"mimeType"`
@@ -145,6 +157,9 @@ func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string
 		quality = "27"
 	}
 
+	if time.Now().UnixMilli() < arcodLimitUntil.Load() {
+		return "", errors.New("arcod's hourly limit is reached")
+	}
 	endpoint := fmt.Sprintf("%s/api/player/stream/%d?quality=%s", strings.TrimRight(arcodBaseURL, "/"), trackID, url.QueryEscape(quality))
 	req, err := NewRequestWithDefaultHeaders(http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -162,6 +177,16 @@ func (q *QobuzDownloader) getQobuzArcodDownloadURL(trackID int64, quality string
 	body, err := io.ReadAll(io.LimitReader(resp.Body, zarzMaxResponseBody))
 	if err != nil {
 		return "", fmt.Errorf("failed to read arcod stream response: %w", err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		pause := arcodLimitPause
+		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
+			pause = min(time.Duration(s)*time.Second, time.Hour)
+		}
+		arcodLimitUntil.Store(time.Now().Add(pause).UnixMilli())
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("arcod stream lookup: %w: %s", errQobuzEditionBlocked, previewQobuzResponseBody(body, 200))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("arcod stream lookup returned status %d: %s", resp.StatusCode, previewQobuzResponseBody(body, 200))

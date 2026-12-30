@@ -210,6 +210,9 @@ type apiTrackResponse struct {
 		Tracks   int    `json:"tracks"`
 		Artists  string `json:"artists"`
 		Label    string `json:"label"`
+		Type     string `json:"type,omitempty"`
+		// Songs: the title of every song on the album.
+		Songs []string `json:"songs,omitempty"`
 	} `json:"album"`
 	Cover struct {
 		Small  string `json:"small"`
@@ -222,6 +225,7 @@ type apiTrackResponse struct {
 type apiAlbumResponse struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"` // ALBUM, EP, SINGLE or COMPILATION
 	Artists     string `json:"artists"`
 	Cover       string `json:"cover"`
 	ReleaseDate string `json:"releaseDate"`
@@ -480,6 +484,7 @@ func (c *SpotifyMetadataClient) askTrack(ctx context.Context, trackID string) (*
 	}
 
 	var albumFetchData map[string]interface{}
+	albumType, albumSongs := "", []string(nil)
 	if trackData, ok := data["data"].(map[string]interface{}); ok {
 		if trackUnion, ok := trackData["trackUnion"].(map[string]interface{}); ok {
 			if albumOfTrack, ok := trackUnion["albumOfTrack"].(map[string]interface{}); ok {
@@ -499,6 +504,10 @@ func (c *SpotifyMetadataClient) askTrack(ctx context.Context, trackID string) (*
 
 					albumResponse, err := c.fetchAlbumWithClient(ctx, client, albumID, nil)
 					if err == nil && albumResponse != nil {
+						albumType = albumResponse.Type
+						for _, t := range albumResponse.Tracks {
+							albumSongs = append(albumSongs, t.Name)
+						}
 
 						albumJSON, _ := json.Marshal(albumResponse)
 						var albumMap map[string]interface{}
@@ -557,6 +566,7 @@ func (c *SpotifyMetadataClient) askTrack(ctx context.Context, trackID string) (*
 	if err := json.Unmarshal(jsonData, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal to apiTrackResponse: %w", err)
 	}
+	result.Album.Type, result.Album.Songs = albumType, albumSongs
 
 	if result.ID != "" {
 		if identifiers, err := GetSpotifyTrackIdentifiersDirect(result.ID); err == nil || identifiers.UPC != "" {

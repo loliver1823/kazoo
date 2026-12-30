@@ -14,9 +14,12 @@ import (
 )
 
 type ArtistReleaseCheck struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Type        string `json:"type"` // album, single, ep, compilation, appears_on
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"` // album, single, ep, compilation, appears_on
+	// Section is the heading it goes under: Albums, EPs, Singles, Demos,
+	// Compilations, Live or Remixes. Empty for appears_on.
+	Section     string `json:"section"`
 	ReleaseDate string `json:"releaseDate"`
 	Cover       string `json:"cover"`
 	URL         string `json:"url"`
@@ -337,6 +340,11 @@ func checkReleases(idx *ownedIndex, artist string, list []catalogRelease) []Arti
 			continue
 		}
 		c := ArtistReleaseCheck{ID: r.ID, Name: r.Name, Type: r.Type, ReleaseDate: r.Date, Cover: r.Cover, URL: r.URL, TotalTracks: max(r.Total, len(r.Tracks))}
+		songs := make([]string, len(r.Tracks))
+		for i, t := range r.Tracks {
+			songs[i] = t.Name
+		}
+		c.Section = onlineSection(r.Name, r.Type, c.TotalTracks, songs)
 		onAlbum := 0
 		if al := idx.albumByTitle([]string{page}, r.Name); al != nil {
 			c.AlbumID, onAlbum = al.album.ID, len(al.tracks)

@@ -377,6 +377,8 @@ export function SkipDownloadItem(arg1:string,arg2:string):Promise<void>;
 
 export function StartServe(arg1:string):Promise<void>;
 
+export function StartVerification():Promise<void>;
+
 export function SubmitVerificationGrant(arg1:string):Promise<void>;
 
 export function SyncSpotifyPlaylist(arg1:string):Promise<backend.SyncedPlaylist>;

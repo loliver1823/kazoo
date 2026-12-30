@@ -399,6 +399,30 @@ func TestHomeFindsTheAddressThatWorks(t *testing.T) {
 
 // Music that was there first belongs to the owner, and `kazoo home-code` lets
 // them back in without a connected device.
+func TestHomeStatusWaitsForStartup(t *testing.T) {
+	_, address, _ := startTestHome(t)
+	host, port, err := splitHomeAddress(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveHomeConfig(homeConfig{Name: "Home", Port: port, Addresses: []string{host}, Fingerprint: "x", Token: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{homeKnown: make(chan struct{})}
+	got := make(chan HomeStatus, 1)
+	go func() { got <- a.HomeStatus() }()
+	select {
+	case <-got:
+		t.Fatal("answered before the home library was known")
+	case <-time.After(50 * time.Millisecond):
+	}
+	a.startHome()
+	t.Cleanup(func() { a.home.Load().stop() })
+	if s := <-got; !s.Connected || s.Name != "Home" {
+		t.Fatalf("got %+v", s)
+	}
+}
+
 func TestHomeFirstMusicAndOwnerCode(t *testing.T) {
 	h, address, home := startTestHome(t)
 	if err := os.WriteFile(filepath.Join(home, "Music", "song.flac"), []byte("not really audio"), 0644); err != nil {

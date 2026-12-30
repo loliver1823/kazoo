@@ -42,6 +42,9 @@ type App struct {
 
 	// home is the home library this desktop app is connected to, or nil.
 	home atomic.Pointer[homeClient]
+	// homeKnown closes once startup has set home. Only the desktop window,
+	// which loads while startup runs, needs it.
+	homeKnown chan struct{}
 
 	// Test seams for DownloadTrack; nil in production. sourceDownloader
 	// replaces the network sources, stageHook observes post-transfer stages.
@@ -342,6 +345,9 @@ func (a *App) GetCurrentIPInfo() (string, error) {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	if !a.serveMode {
+		a.startHome() // first: the window waits for it
+	}
 
 	// Community downloads need a one-time browser verification (v7.2.0
 	// protocol). Desktop opens the system browser directly; serve mode
@@ -350,7 +356,7 @@ func (a *App) startup(ctx context.Context) {
 		func(target string) {
 			// On Windows the backend owns an isolated Edge fallback, so this
 			// callback notifies the UI without opening a second browser.
-			if goruntime.GOOS != "windows" {
+			if goruntime.GOOS != "windows" && !backend.ChecksNeedAPerson.Load() {
 				if !a.serveMode && a.ctx != nil {
 					runtime.BrowserOpenURL(a.ctx, target)
 				} else {
@@ -385,9 +391,6 @@ func (a *App) startup(ctx context.Context) {
 	// no longer depend on the frontend staying open on any particular page.
 	if err := backend.LoadDownloadQueue(); err != nil {
 		backend.Dbgf("Failed to restore download queue: %v\n", err)
-	}
-	if !a.serveMode {
-		a.startHome()
 	}
 	go a.runDownloadQueue()
 	// Real-time library watching: OS file events → targeted scans → UI event.
@@ -478,6 +481,11 @@ func (a *App) MaterializeAlbumRef(albumID string, trackID int64) (string, error)
 // verification page shows when it cannot return to Kazoo by itself.
 func (a *App) SubmitVerificationGrant(input string) error {
 	return backend.SubmitVerificationGrant(input)
+}
+
+// StartVerification opens the browser check again for the tracks waiting for it.
+func (a *App) StartVerification() {
+	backend.StartVerification()
 }
 
 // GetPendingVerification is the verification check waiting for the user, or
@@ -1627,6 +1635,10 @@ func (a *App) DownloadTrack(req DownloadRequest) (DownloadResponse, error) {
 
 	if itemCtx.Err() != nil {
 		return discard()
+	}
+
+	if !alreadyExists {
+		backend.TagReleaseType(itemCtx, filename, req.SpotifyID)
 	}
 
 	message := "Download completed successfully"
@@ -3138,7 +3150,7 @@ type CheckFileExistenceResult struct {
 }
 
 type existingFileLookupIndex struct {
-	byFilename map[string]string
+	byFilename map[string][]backend.ExistingFileRow
 	byISRC     map[string]string
 }
 
@@ -3161,7 +3173,7 @@ func normalizeExistingFileIdentifier(value string) string {
 // queued item — ~900ms each here, and 12s when the folder is cloud-synced.
 func buildExistingFileLookupIndex(scanRoot string, mode string) existingFileLookupIndex {
 	index := existingFileLookupIndex{
-		byFilename: make(map[string]string),
+		byFilename: make(map[string][]backend.ExistingFileRow),
 		byISRC:     make(map[string]string),
 	}
 
@@ -3179,9 +3191,7 @@ func buildExistingFileLookupIndex(scanRoot string, mode string) existingFileLook
 			continue
 		}
 		if base := filepath.Base(row.Path); base != "" {
-			if _, exists := index.byFilename[base]; !exists {
-				index.byFilename[base] = row.Path
-			}
+			index.byFilename[base] = append(index.byFilename[base], row)
 		}
 		if mode == "filename" {
 			continue
@@ -3321,9 +3331,13 @@ func (a *App) CheckFilesExistence(outputDir string, rootDir string, tracks []Che
 				if fileInfo, err := os.Stat(expectedPath); err == nil && fileInfo.Size() > 100*1024 {
 					res.Exists = true
 					res.FilePath = expectedPath
-				} else if path, ok := getLookupIndex().byFilename[filepath.Base(expectedPath)]; ok {
-					res.Exists = true
-					res.FilePath = path
+				} else {
+					for _, row := range getLookupIndex().byFilename[filepath.Base(expectedPath)] {
+						if row.SameRelease(t.AlbumName, t.ArtistName, t.Artists, t.AlbumArtist) {
+							res.Exists, res.FilePath = true, row.Path
+							break
+						}
+					}
 				}
 			}
 

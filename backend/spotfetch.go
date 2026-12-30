@@ -1010,6 +1010,7 @@ func FilterAlbum(data map[string]interface{}, separator string) map[string]inter
 	filtered := map[string]interface{}{
 		"id":          albumID,
 		"name":        getString(albumData, "name"),
+		"type":        getString(albumData, "type"),
 		"artists":     albumArtistsString,
 		"cover":       cover,
 		"releaseDate": releaseDate,

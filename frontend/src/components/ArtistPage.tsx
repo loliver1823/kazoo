@@ -3,7 +3,7 @@ import { Disc3, Download, Link2, ListEnd, ListMusic, Pencil, Play } from "lucide
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "@/components/ui/context-menu";
-import { AlbumCard, AlbumGrid } from "@/components/AlbumGrid";
+import { AlbumCard } from "@/components/AlbumGrid";
 import { ArtistCover, OnlineCover, QualityStamp } from "@/components/LibraryArt";
 import { FixTrackMatchDialog } from "@/components/FixTrackMatchDialog";
 import { GetButton } from "@/components/GetButton";
@@ -20,13 +20,29 @@ import { fetchSpotifyMetadata } from "@/lib/api";
 import { enrichAttempted } from "@/lib/art";
 import { openOnlineItem, openSpotifyPlaylistView } from "@/lib/page-links";
 import { addToQueue, playQueue, toPlayerTrack } from "@/lib/player";
-import { mergeReleases, onlineTypeLabel, ownTypeLabel } from "@/lib/releases";
+import { isSpareEdition, mergeReleases, onlineTypeLabel, releaseSections, type ReleaseItem } from "@/lib/releases";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { plural } from "@/lib/utils";
 
 type Album = backend.LibraryAlbum;
 
 const GRID = "repeat(auto-fill,minmax(min(160px,45%),1fr))";
+
+// One kind of release under its own heading. A short one starts with the first
+// few and offers the rest: some artists have a hundred singles.
+const SHORT_COUNT = 12;
+function ReleaseSection({ title, cards, short }: { title: string; cards: ReactNode[]; short: boolean }) {
+    const [all, setAll] = useState(false);
+    if (cards.length === 0) return null;
+    const cut = short && !all && cards.length > SHORT_COUNT;
+    return (
+        <section className="mb-7" aria-label={title}>
+            <h3 className="mb-3 text-lg font-bold">{title} <span className="text-sm font-normal text-muted-foreground">{cards.length.toLocaleString()}</span></h3>
+            <div className="grid gap-4" style={{ gridTemplateColumns: GRID }}>{cut ? cards.slice(0, SHORT_COUNT) : cards}</div>
+            {cut && <Button size="sm" variant="secondary" className="mt-3 rounded-full" onClick={() => setAll(true)}>Show all {cards.length.toLocaleString()}</Button>}
+        </section>
+    );
+}
 
 // Bio with a character cap and Show more/Show less. When expanded inside the
 // fixed-height banner it scrolls instead of overflowing.
@@ -200,7 +216,7 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
     const songCount = own.reduce((n, a) => n + a.trackCount, 0);
     const toGet = lists.missing.filter((r) => stateOf(r.id) === "idle");
     const releaseTotal = own.length + lists.main.filter((r) => r.kind === "online").length;
-    const shown = lists.main.filter((r) => show === "all" || (show === "own" ? r.kind === "own" : !!r.online && !r.online.inLibrary && !r.online.extra));
+    const sections = useMemo(() => releaseSections(lists, show), [lists, show]);
     const cover = own[0]?.coverPath || releases.appearsOn?.[0]?.coverPath || "";
     const appearsOn = releases.appearsOn || [];
 
@@ -246,17 +262,19 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
     );
     // A record by someone else is only here for the songs named on its card.
     const newSongs = (r: backend.ArtistReleaseCheck) => (r.missing?.length === 1 ? r.missing[0].name : plural(r.missing?.length || 0, "song"));
-    const onlineCard = (r: backend.ArtistReleaseCheck) => (
+    const onlineCard = (r: backend.ArtistReleaseCheck, type = "") => (
         <ReleaseCard key={r.id} dim={r.haveTracks === 0} cover={<OnlineCover url={r.cover} />} title={r.name}
-            sub={[r.releaseDate.slice(0, 4), onlineTypeLabel(r.type), r.type === "appears_on" ? newSongs(r) : r.totalTracks > 0 ? plural(r.totalTracks, "song") : ""].filter(Boolean).join(" · ")}
+            sub={[r.releaseDate.slice(0, 4), type, r.type === "appears_on" ? newSongs(r) : r.totalTracks > 0 ? plural(r.totalTracks, "song") : ""].filter(Boolean).join(" · ")}
             footer={getButton(r)} onOpen={() => openOnlineItem(r.url)} />
     );
-    const more = (title: string, list: backend.ArtistReleaseCheck[]): ReactNode => list.length > 0 && (
-        <details className="mb-7">
-            <summary className="mb-3 cursor-pointer text-xl font-bold">{title} <span className="text-sm font-normal text-muted-foreground">{list.length.toLocaleString()}</span></summary>
-            <div className="grid gap-4" style={{ gridTemplateColumns: GRID }}>{list.map(onlineCard)}</div>
-        </details>
+    const albumCard = (a: Album, extra?: ReactNode, sub?: string) => (
+        <AlbumCard key={a.id} album={a} onOpen={onOpenAlbum} onArtist={onArtist} onEdit={onEdit} selectedKeys={selectedKeys} onToggle={onToggle} sub={sub} extra={extra} />
     );
+    const releaseCard = (r: ReleaseItem) => (r.kind === "online" ? onlineCard(r.online)
+        : albumCard(r.album, r.online && !r.online.inLibrary && !r.online.extra ? getButton(r.online) : undefined,
+            [r.album.year || "", plural(r.album.trackCount, "song")].filter(Boolean).join(" · ")));
+    const guestCards = [...(show === "missing" ? [] : appearsOn.map((a) => albumCard(a))), ...(settled && show !== "own" ? lists.appearsOn.map((r) => onlineCard(r)) : [])];
+    const spare = settled && show !== "own" ? lists.other.filter(isSpareEdition) : [];
 
     return (
         <div>
@@ -392,24 +410,17 @@ export function ArtistPage({ releases, name, bust, onOpenAlbum, onAllSongs, onAr
                 )}
             </div>
             {catalog.error && <p className="mb-4 text-sm text-muted-foreground">Couldn't check for missing releases: {catalog.error}</p>}
-            {shown.length === 0 && !checking && (
+            {sections.length === 0 && !checking && (
                 <p className="mb-7 text-sm text-muted-foreground">{show === "missing" ? "You have every release." : show === "own" ? "Nothing in your library yet." : "No releases."}</p>
             )}
-            <div className="mb-7 grid gap-4" style={{ gridTemplateColumns: GRID }}>
-                {shown.map((r) => (r.kind === "online" ? onlineCard(r.online) : (
-                    <AlbumCard key={r.key} album={r.album} onOpen={onOpenAlbum} onArtist={onArtist} onEdit={onEdit} selectedKeys={selectedKeys} onToggle={onToggle}
-                        sub={[r.album.year || "", ownTypeLabel(r.album.releaseType), plural(r.album.trackCount, "song")].filter(Boolean).join(" · ")}
-                        extra={r.online && !r.online.inLibrary && !r.online.extra ? getButton(r.online) : undefined} />
-                )))}
-            </div>
-            {appearsOn.length > 0 && show !== "missing" && (
-                <div className="mb-7">
-                    <h2 className="text-xl font-bold mb-3">Appears on</h2>
-                    <AlbumGrid albums={appearsOn} onOpen={onOpenAlbum} onArtist={onArtist} onEdit={onEdit} selectedKeys={selectedKeys} onToggle={onToggle} />
-                </div>
+            {sections.map((s) => <ReleaseSection key={`${name} ${show} ${s.name}`} title={s.name} cards={s.items.map(releaseCard)} short={show !== "own" && s.name !== "Albums"} />)}
+            <ReleaseSection key={`${name} ${show} guests`} title="Appears on" cards={guestCards} short={show !== "own"} />
+            {spare.length > 0 && (
+                <details className="mb-7">
+                    <summary className="mb-3 cursor-pointer text-lg font-bold">Other editions <span className="text-sm font-normal text-muted-foreground">{spare.length.toLocaleString()}</span></summary>
+                    <div className="grid gap-4" style={{ gridTemplateColumns: GRID }}>{spare.map((r) => onlineCard(r, onlineTypeLabel(r.type)))}</div>
+                </details>
             )}
-            {settled && show !== "own" && more("Remixes, live and other versions", lists.other)}
-            {settled && show !== "own" && more("Also appears on", lists.appearsOn)}
             {spotifyPlaylists.length > 0 && (
                 <div className="mb-7">
                     <div className="text-xl font-bold mb-3">On Spotify</div>

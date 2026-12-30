@@ -34,7 +34,7 @@ var redeliverGrantPattern = regexp.MustCompile(`var redeliverGrant = "([^"\\]*)"
 
 // pollChallengePage watches the challenge page for the grant until it
 // appears or stop is called (the verification ended).
-func (s *signedSession) pollChallengePage(pageURL string, grants chan<- string) (stop func()) {
+func (s *signedSession) pollChallengePage(pageURL string, pending *pendingVerification) (stop func()) {
 	ctx, cancel := context.WithCancel(ActiveDownloadContext())
 	done := make(chan struct{})
 	go func() {
@@ -47,10 +47,15 @@ func (s *signedSession) pollChallengePage(pageURL string, grants chan<- string) 
 				return
 			case <-ticker.C:
 			}
-			if grant := s.grantFromChallengePage(ctx, pageURL); grant != "" {
+			grant, refused := s.grantFromChallengePage(ctx, pageURL)
+			if refused != nil {
+				pending.refuse(refused)
+				return
+			}
+			if grant != "" {
 				Dbgf("%s verification: check passed, grant collected from the page\n", s.cfg.name)
 				select {
-				case grants <- grant:
+				case pending.grants <- grant:
 				default:
 				}
 				return
@@ -65,27 +70,31 @@ func (s *signedSession) pollChallengePage(pageURL string, grants chan<- string) 
 
 // grantFromChallengePage returns the grant a solved challenge's page
 // embeds, or "" while the check is still open (or the page is unreachable).
-func (s *signedSession) grantFromChallengePage(ctx context.Context, pageURL string) string {
+// refused is set when the server wants no more checks for a while.
+func (s *signedSession) grantFromChallengePage(ctx context.Context, pageURL string) (grant string, refused *checkRefusedError) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	req.Header.Set("Accept", "text/html")
 	req.Header.Set("User-Agent", communityUserAgent())
 	resp, err := s.httpClient().Do(req)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", newCheckRefused(resp.Header)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	m := redeliverGrantPattern.FindSubmatch(body)
 	if m == nil || !grantTokenPattern.Match(m[1]) {
-		return ""
+		return "", nil
 	}
-	return string(m[1])
+	return string(m[1]), nil
 }
 
 // A pasted grant is exchanged even after the verification that asked for it
@@ -101,6 +110,7 @@ type pendingVerification struct {
 	state   string
 	url     string
 	grants  chan string
+	refused chan *checkRefusedError
 
 	done    chan struct{}
 	outcome error
@@ -116,12 +126,20 @@ var (
 )
 
 func beginPendingVerification(s *signedSession, state, challengeURL string) *pendingVerification {
-	p := &pendingVerification{session: s, state: state, url: challengeURL, grants: make(chan string, 1), done: make(chan struct{})}
+	p := &pendingVerification{session: s, state: state, url: challengeURL, grants: make(chan string, 1), refused: make(chan *checkRefusedError, 1), done: make(chan struct{})}
 	verifyMu.Lock()
 	verifyPending = p
 	verifyLast, verifyLastAt = s, time.Now()
 	verifyMu.Unlock()
 	return p
+}
+
+// refuse ends the wait because the server wants no more checks for a while.
+func (p *pendingVerification) refuse(err *checkRefusedError) {
+	select {
+	case p.refused <- err:
+	default:
+	}
 }
 
 // finish records how the verification ended and releases a waiting paste.
@@ -269,6 +287,7 @@ func notifyVerificationFailed(name string, err error, cooldown time.Duration) {
 // notifyVerified brings the app back and tells the frontend that downloads
 // are unlocked.
 func notifyVerified() {
+	ResumeAfterCheck()
 	communityBrowserMu.RLock()
 	foreground := communityWindowForeground
 	communityBrowserMu.RUnlock()

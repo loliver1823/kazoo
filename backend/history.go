@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -25,7 +26,12 @@ type HistoryItem struct {
 	Timestamp   int64  `json:"timestamp"`
 }
 
-var historyDB *bolt.DB
+// The database opens on first use. historyMu keeps two songs that finish
+// together from both opening it: the second would fail on the file's lock.
+var (
+	historyMu sync.Mutex
+	historyDB *bolt.DB
+)
 
 const (
 	historyBucket = "DownloadHistory"
@@ -33,12 +39,32 @@ const (
 )
 
 func InitHistoryDB(appName string) error {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	return initHistoryLocked()
+}
 
+// openHistory returns the database, opening it if need be.
+func openHistory() (*bolt.DB, error) {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	if historyDB == nil {
+		if err := initHistoryLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return historyDB, nil
+}
+
+func initHistoryLocked() error {
 	appDir, err := EnsureAppDir()
 	if err != nil {
 		return err
 	}
 	dbPath := filepath.Join(appDir, "history.db")
+	if historyDB != nil && historyDB.Path() == dbPath {
+		return nil
+	}
 
 	db, err := bolt.Open(dbPath, 0600, &bolt.Options{Timeout: 1 * time.Second})
 	if err != nil {
@@ -60,6 +86,8 @@ func InitHistoryDB(appName string) error {
 }
 
 func CloseHistoryDB() {
+	historyMu.Lock()
+	defer historyMu.Unlock()
 	if historyDB != nil {
 		historyDB.Close()
 		historyDB = nil
@@ -67,12 +95,11 @@ func CloseHistoryDB() {
 }
 
 func AddHistoryItem(item HistoryItem, appName string) error {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return err
 	}
-	return historyDB.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(historyBucket))
 		if err != nil {
 			return err
@@ -109,13 +136,12 @@ func AddHistoryItem(item HistoryItem, appName string) error {
 }
 
 func GetHistoryItems(appName string) ([]HistoryItem, error) {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return nil, err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return nil, err
 	}
 	var items []HistoryItem
-	err := historyDB.View(func(tx *bolt.Tx) error {
+	err = db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(historyBucket))
 		if b == nil {
 			return nil
@@ -139,12 +165,11 @@ func GetHistoryItems(appName string) ([]HistoryItem, error) {
 }
 
 func ClearHistory(appName string) error {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return err
 	}
-	return historyDB.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		return tx.DeleteBucket([]byte(historyBucket))
 	})
 }
@@ -166,12 +191,11 @@ const (
 )
 
 func AddFetchHistoryItem(item FetchHistoryItem, appName string) error {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return err
 	}
-	return historyDB.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(fetchHistoryBucket))
 		if err != nil {
 			return err
@@ -220,13 +244,12 @@ func AddFetchHistoryItem(item FetchHistoryItem, appName string) error {
 }
 
 func GetFetchHistoryItems(appName string) ([]FetchHistoryItem, error) {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return nil, err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return nil, err
 	}
 	var items []FetchHistoryItem
-	err := historyDB.View(func(tx *bolt.Tx) error {
+	err = db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(fetchHistoryBucket))
 		if b == nil {
 			return nil
@@ -250,23 +273,21 @@ func GetFetchHistoryItems(appName string) ([]FetchHistoryItem, error) {
 }
 
 func ClearFetchHistory(appName string) error {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return err
 	}
-	return historyDB.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		return tx.DeleteBucket([]byte(fetchHistoryBucket))
 	})
 }
 
 func ClearFetchHistoryByType(itemType string, appName string) error {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return err
 	}
-	return historyDB.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(fetchHistoryBucket))
 		if b == nil {
 			return nil
@@ -294,12 +315,11 @@ func ClearFetchHistoryByType(itemType string, appName string) error {
 }
 
 func DeleteHistoryItem(id string, appName string) error {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return err
 	}
-	return historyDB.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(historyBucket))
 		if b == nil {
 			return nil
@@ -310,12 +330,11 @@ func DeleteHistoryItem(id string, appName string) error {
 }
 
 func DeleteFetchHistoryItem(id string, appName string) error {
-	if historyDB == nil {
-		if err := InitHistoryDB(appName); err != nil {
-			return err
-		}
+	db, err := openHistory()
+	if err != nil {
+		return err
 	}
-	return historyDB.Update(func(tx *bolt.Tx) error {
+	return db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(fetchHistoryBucket))
 		if b == nil {
 			return nil
