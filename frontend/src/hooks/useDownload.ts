@@ -258,7 +258,8 @@ export function useDownload() {
         playlist,
     });
 
-    const queueSingle = async (key: string, meta: EnqueueMeta) => {
+    // The queueing functions report whether anything reached the queue.
+    const queueSingle = async (key: string, meta: EnqueueMeta): Promise<boolean> => {
         const settings = getSettings();
         const displayArtist = settings.useFirstArtistOnly && meta.artistName ? getFirstArtist(meta.artistName) : meta.artistName;
         logger.info(`queued download: ${meta.trackName} - ${displayArtist}`);
@@ -267,8 +268,10 @@ export function useDownload() {
             trackedRef.current.set(itemID, key);
             setIsDownloading(true);
             ensurePolling();
+            return true;
         } catch (err) {
             toast.error(`Failed to queue download: ${err}`);
+            return false;
         }
     };
 
@@ -278,9 +281,9 @@ export function useDownload() {
     const handleDownloadTrack = async (id: string, trackName?: string, artistName?: string, albumName?: string, spotifyId?: string, _folderName?: string, durationMs?: number, position?: number, albumArtist?: string, releaseDate?: string, coverUrl?: string, spotifyTrackNumber?: number, spotifyDiscNumber?: number, spotifyTotalTracks?: number, spotifyTotalDiscs?: number, copyright?: string, publisher?: string, albumTypeHint?: string, upcHint?: string, albumIdHint?: string, isrcHint?: string, playlist?: PlaylistContext) => {
         if (!id) {
             toast.error("No ID found for this track");
-            return;
+            return false;
         }
-        await queueSingle(id, {
+        return queueSingle(id, {
             id, trackName, artistName, albumName, spotifyId, durationMs, position,
             albumArtist, releaseDate, coverUrl,
             trackNumber: spotifyTrackNumber, discNumber: spotifyDiscNumber,
@@ -315,7 +318,7 @@ export function useDownload() {
         const withIds = tracks.filter((t) => t.spotify_id);
         if (withIds.length === 0) {
             toast.error("No tracks available for download");
-            return;
+            return false;
         }
         logger.info(`queueing batch: ${withIds.length} tracks`);
         setBulkDownloadType(kind);
@@ -355,10 +358,11 @@ export function useDownload() {
             failed > 0 ? `${failed} could not be queued` : "",
         ].filter(Boolean).join(", ");
         toast.info(`${added} track${added === 1 ? "" : "s"} added to the queue${extra ? ` (${extra})` : ""}`);
+        return added > 0;
     };
 
     const handleDownloadAll = async (tracks: TrackMetadata[], folderName?: string, _isAlbum?: boolean, playlist?: PlaylistContext) => {
-        await enqueueBatch(tracks, folderName, "all", playlist);
+        return enqueueBatch(tracks, folderName, "all", playlist);
     };
 
     const handleDownloadSelected = async (selectedTracks: string[], allTracks: TrackMetadata[], folderName?: string, _isAlbum?: boolean, playlist?: PlaylistContext) => {

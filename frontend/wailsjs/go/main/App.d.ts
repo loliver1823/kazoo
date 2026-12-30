@@ -109,13 +109,13 @@ export function GetArtistArtCandidates(arg1:string):Promise<backend.ArtistArtCan
 
 export function GetArtistBanner(arg1:string):Promise<string>;
 
+export function GetArtistCatalog(arg1:string,arg2:boolean):Promise<backend.ArtistCatalog>;
+
 export function GetArtistImage(arg1:string):Promise<string>;
 
 export function GetArtistLocks(arg1:string):Promise<Array<string>>;
 
 export function GetArtistMeta(arg1:string):Promise<backend.ArtistMeta>;
-
-export function GetArtistNewReleases(arg1:string):Promise<Array<backend.ArtistReleaseCheck>>;
 
 export function GetArtistReleases(arg1:string,arg2:string,arg3:boolean):Promise<backend.ArtistReleases>;
 
@@ -217,6 +217,8 @@ export function IsFFmpegInstalled():Promise<boolean>;
 
 export function IsFFprobeInstalled():Promise<boolean>;
 
+export function LinkOnlineArtist(arg1:string,arg2:string):Promise<string>;
+
 export function ListArtistsNeedingEnrichment():Promise<Array<string>>;
 
 export function ListAudioFilesInDir(arg1:string):Promise<Array<backend.FileInfo>>;
@@ -234,6 +236,8 @@ export function LockArtistFields(arg1:string,arg2:Array<string>):Promise<void>;
 export function LogStatusConsole(arg1:string,arg2:string):Promise<void>;
 
 export function MarkDownloadItemFailed(arg1:string,arg2:string):Promise<void>;
+
+export function MatchOnline(arg1:backend.OnlineMatchRequest):Promise<backend.OnlineMatches>;
 
 export function MatchSpotifyPlaylist(arg1:string):Promise<backend.PlaylistMatchResult>;
 

@@ -757,10 +757,24 @@ func (a *App) GetArtistSpotifyPlaylists(name string) ([]backend.ProfilePlaylist,
 	return backend.GetArtistSpotifyPlaylists(name)
 }
 
-// GetArtistNewReleases returns the artist's Spotify discography with
-// in-library flags, so the artist page can show what's missing.
-func (a *App) GetArtistNewReleases(name string) ([]backend.ArtistReleaseCheck, error) {
-	return backend.GetArtistNewReleases(name)
+// GetArtistCatalog returns every release Spotify lists for the artist with
+// what the library has of each. refresh fetches the list again; the first
+// fetch sends the bare list ahead as an "artist:catalog" event.
+func (a *App) GetArtistCatalog(name string, refresh bool) (backend.ArtistCatalog, error) {
+	return backend.GetArtistCatalog(name, refresh, func(partial backend.ArtistCatalog) {
+		a.emit("artist:catalog", map[string]interface{}{"name": name, "catalog": partial})
+	})
+}
+
+// LinkOnlineArtist returns the name to open an online artist's page under
+// ("" when that name belongs to a different artist in the library).
+func (a *App) LinkOnlineArtist(name, spotifyID string) (string, error) {
+	return backend.LinkOnlineArtist(name, spotifyID)
+}
+
+// MatchOnline reports which online search results the library already has.
+func (a *App) MatchOnline(req backend.OnlineMatchRequest) (backend.OnlineMatches, error) {
+	return backend.MatchOnline(req)
 }
 
 // GetQobuzArtistDiscography assembles an artist's full discography from

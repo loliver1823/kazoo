@@ -12,6 +12,7 @@ import (
 	neturl "net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -299,30 +300,41 @@ func fetchArtistOverview(artistID string) (*apiArtistResponse, []ArtistTopTrack,
 	// The overview's release lists don't cover every album a top track can
 	// come from (compilations, soundtracks) — resolve leftovers with a direct
 	// track fetch so the album is stored, not blank.
+	// A few at a time: one by one they took most of the wait for a new
+	// artist's page.
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
 	for i := range top {
 		if top[i].Album != "" || top[i].SpotifyID == "" {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		td, terr := GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+top[i].SpotifyID, false, time.Second, ArtistFieldSeparator, nil)
-		cancel()
-		if terr != nil {
-			continue
-		}
-		var tm TrackMetadata
-		switch p := td.(type) {
-		case TrackResponse:
-			tm = p.Track
-		case *TrackResponse:
-			tm = p.Track
-		default:
-			continue
-		}
-		top[i].Album = tm.AlbumName
-		if top[i].Artist == "" && tm.Artists != "" {
-			top[i].Artist = tm.Artists
-		}
+		wg.Add(1)
+		go func(t *ArtistTopTrack) {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			td, terr := GetFilteredSpotifyData(ctx, "https://open.spotify.com/track/"+t.SpotifyID, false, time.Second, ArtistFieldSeparator, nil)
+			if terr != nil {
+				return
+			}
+			var tm TrackMetadata
+			switch p := td.(type) {
+			case TrackResponse:
+				tm = p.Track
+			case *TrackResponse:
+				tm = p.Track
+			default:
+				return
+			}
+			t.Album = tm.AlbumName
+			if t.Artist == "" {
+				t.Artist = tm.Artists
+			}
+		}(&top[i])
 	}
+	wg.Wait()
 	return &overview, top, nil
 }
 

@@ -297,7 +297,7 @@ export function PlayerBar() {
     // Spotify-style three-zone layout: now-playing left, transport stacked
     // over the seek bar centered, queue/volume right.
     return (
-        <div className="fixed bottom-0 left-14 right-0 z-40 h-[88px] border-t bg-background/95 backdrop-blur grid items-center px-4"
+        <div className="fixed bottom-0 left-(--sidebar-w) right-0 z-40 h-[88px] border-t bg-background/95 backdrop-blur grid items-center px-4"
             style={{ gridTemplateColumns: "minmax(180px, 30%) 1fr minmax(180px, 30%)" }}>
             <div className="flex items-center gap-3 min-w-0 pr-4">
                 <div className="h-14 w-14 rounded-md overflow-hidden bg-muted shrink-0 shadow">

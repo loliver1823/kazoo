@@ -1328,12 +1328,27 @@ func (a *App) buildAPIAllowlist(validatePath pathValidatorFunc) map[string]apiHa
 			}
 			return a.GetArtistTopTracks(a0)
 		}),
-		"GetArtistNewReleases": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+		"GetArtistCatalog": apiWrap(func(args []json.RawMessage) (interface{}, error) {
 			var a0 string
+			var a1 bool
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.GetArtistCatalog(a0, a1)
+		}),
+		"LinkOnlineArtist": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0, a1 string
+			if err := strictUnmarshal(args, &a0, &a1); err != nil {
+				return nil, err
+			}
+			return a.LinkOnlineArtist(a0, a1)
+		}),
+		"MatchOnline": apiWrap(func(args []json.RawMessage) (interface{}, error) {
+			var a0 backend.OnlineMatchRequest
 			if err := strictUnmarshal(args, &a0); err != nil {
 				return nil, err
 			}
-			return a.GetArtistNewReleases(a0)
+			return a.MatchOnline(a0)
 		}),
 
 		// ── PLAYLISTS ───────────────────────────────────────────────────

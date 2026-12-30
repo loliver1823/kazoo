@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { SettingsIcon } from "@/components/ui/settings";
 import { ActivityIcon, type ActivityIconHandle } from "@/components/ui/activity";
 import { TerminalIcon } from "@/components/ui/terminal";
@@ -7,7 +7,7 @@ import { FilePenIcon, type FilePenIconHandle } from "@/components/ui/file-pen";
 import { FileTextIcon, type FileTextIconHandle } from "@/components/ui/file-text";
 import { AudioLinesIcon, type AudioLinesIconHandle } from "@/components/ui/audio-lines";
 import { ToolCaseIcon } from "@/components/ui/tool-case";
-import { Library, Download, ListOrdered } from "lucide-react";
+import { Download, Library, Search } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger, } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,25 @@ interface AnimatedIconHandle {
 function animateIcon(iconRef: RefObject<AnimatedIconHandle | null>, on: boolean) {
     if (on) iconRef.current?.startAnimation();
     else iconRef.current?.stopAnimation();
+}
+const TOOL_PAGES: PageType[] = ["audio-analysis", "audio-converter", "audio-resampler", "file-manager", "lyrics-manager", "debug"];
+// One entry: an icon with its name beside it, or in a tooltip when the window
+// is too narrow for names. Passes on what a menu trigger adds to it.
+function NavButton({ label, icon, active, count = 0, ...rest }: { label: string; icon: ReactNode; active: boolean; count?: number } & ComponentProps<typeof Button>) {
+    return (<Tooltip delayDuration={0}>
+            <TooltipTrigger asChild>
+                <Button variant="ghost" aria-label={count > 0 ? `${label}, ${count} in progress` : label} aria-current={active ? "page" : undefined} {...rest} className={`relative h-10 w-full justify-center gap-3 px-0 min-[1000px]:justify-start min-[1000px]:px-3 hover:bg-primary/10 hover:text-primary ${active ? "bg-primary/10 text-primary" : ""}`}>
+                    {icon}
+                    <span className="hidden min-[1000px]:inline">{label}</span>
+                    {count > 0 && (<span className="absolute right-0 top-0 h-4 min-w-4 rounded-full bg-primary px-1 text-center text-[10px] font-semibold leading-4 text-primary-foreground min-[1000px]:static min-[1000px]:ml-auto">
+                        {count > 99 ? "99+" : count}
+                    </span>)}
+                </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right" className="min-[1000px]:hidden">
+                <p>{label}</p>
+            </TooltipContent>
+        </Tooltip>);
 }
 export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
     const caps = useServeCapabilities();
@@ -50,68 +69,17 @@ export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
     const converterIconRef = useRef<FileMusicIconHandle>(null);
     const fileManagerIconRef = useRef<FilePenIconHandle>(null);
     const lyricsManagerIconRef = useRef<FileTextIconHandle>(null);
-    return (<div className="fixed left-0 top-0 h-full w-14 bg-card border-r border-border flex flex-col items-center py-14 z-30">
-            <div className="flex flex-col gap-2 flex-1">
-                <Tooltip delayDuration={0}>
-                    <TooltipTrigger asChild>
-                        <Button variant={currentPage === "library" ? "secondary" : "ghost"} size="icon" className={`h-10 w-10 ${currentPage === "library" ? "bg-primary/10 text-primary hover:bg-primary/20" : "hover:bg-primary/10 hover:text-primary"}`} onClick={() => onPageChange("library")}>
-                            <Library size={20}/>
-                        </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="right">
-                        <p>Library</p>
-                    </TooltipContent>
-                </Tooltip>
-
-                <Tooltip delayDuration={0}>
-                    <TooltipTrigger asChild>
-                        <Button variant={currentPage === "main" ? "secondary" : "ghost"} size="icon" className={`h-10 w-10 ${currentPage === "main" ? "bg-primary/10 text-primary hover:bg-primary/20" : "hover:bg-primary/10 hover:text-primary"}`} onClick={() => onPageChange("main")}>
-                            <Download size={20}/>
-                        </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="right">
-                        <p>Download</p>
-                    </TooltipContent>
-                </Tooltip>
-
-                <Tooltip delayDuration={0}>
-                    <TooltipTrigger asChild>
-                        <Button variant={currentPage === "queue" ? "secondary" : "ghost"} size="icon" className={`relative h-10 w-10 ${currentPage === "queue" ? "bg-primary/10 text-primary hover:bg-primary/20" : "hover:bg-primary/10 hover:text-primary"}`} onClick={() => onPageChange("queue")}>
-                            <ListOrdered size={20}/>
-                            {activeQueueCount > 0 && (<span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-primary text-primary-foreground text-[10px] font-semibold leading-4 text-center">
-                                {activeQueueCount > 99 ? "99+" : activeQueueCount}
-                            </span>)}
-                        </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="right">
-                        <p>Queue</p>
-                    </TooltipContent>
-                </Tooltip>
-
-                <Tooltip delayDuration={0}>
-                    <TooltipTrigger asChild>
-                        <Button variant={currentPage === "settings" ? "secondary" : "ghost"} size="icon" className={`h-10 w-10 ${currentPage === "settings" ? "bg-primary/10 text-primary hover:bg-primary/20" : "hover:bg-primary/10 hover:text-primary"}`} onClick={() => onPageChange("settings")}>
-                            <SettingsIcon size={20}/>
-                        </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="right">
-                        <p>Settings</p>
-                    </TooltipContent>
-                </Tooltip>
-
+    return (<nav aria-label="Main" className="fixed left-0 top-0 z-30 flex h-full w-(--sidebar-w) flex-col gap-1 border-r border-border bg-card px-2 pb-3 pt-3">
+            <div className="mb-3 hidden h-8 items-center px-3 text-lg font-bold min-[1000px]:flex">Kazoo</div>
+            <div className="h-9 min-[1000px]:hidden"/>
+            <NavButton label="Search" icon={<Search size={20}/>} active={currentPage === "main"} onClick={() => onPageChange("main")}/>
+            <NavButton label="Library" icon={<Library size={20}/>} active={currentPage === "library"} onClick={() => onPageChange("library")}/>
+            <NavButton label="Downloads" icon={<Download size={20}/>} active={currentPage === "queue"} count={activeQueueCount} onClick={() => onPageChange("queue")}/>
+            <div className="mx-2 my-2 border-t border-border"/>
                 <DropdownMenu>
-                    <Tooltip delayDuration={0}>
-                        <DropdownMenuTrigger asChild>
-                            <TooltipTrigger asChild>
-                                <Button variant={["audio-analysis", "audio-converter", "audio-resampler", "file-manager", "lyrics-manager", "debug"].includes(currentPage) ? "secondary" : "ghost"} size="icon" className={`h-10 w-10 ${["audio-analysis", "audio-converter", "audio-resampler", "file-manager", "lyrics-manager", "debug"].includes(currentPage) ? "bg-primary/10 text-primary hover:bg-primary/20" : "hover:bg-primary/10 hover:text-primary"}`}>
-                                    <ToolCaseIcon size={20}/>
-                                </Button>
-                            </TooltipTrigger>
-                        </DropdownMenuTrigger>
-                        <TooltipContent side="right">
-                            <p>Tools</p>
-                        </TooltipContent>
-                    </Tooltip>
+                    <DropdownMenuTrigger asChild>
+                        <NavButton label="Tools" icon={<ToolCaseIcon size={20}/>} active={TOOL_PAGES.includes(currentPage)}/>
+                    </DropdownMenuTrigger>
                     <DropdownMenuContent side="right" sideOffset={14} className="min-w-50 ml-2">
                         {caps.audioAnalysis && (
                         <DropdownMenuItem onClick={() => onPageChange("audio-analysis")} className="gap-3 cursor-pointer py-2 px-3" onMouseEnter={() => animateIcon(analyzerIconRef, true)} onMouseLeave={() => animateIcon(analyzerIconRef, false)} onFocus={() => animateIcon(analyzerIconRef, true)} onBlur={() => animateIcon(analyzerIconRef, false)}>
@@ -149,7 +117,6 @@ export function Sidebar({ currentPage, onPageChange }: SidebarProps) {
                         </DropdownMenuItem>
                     </DropdownMenuContent>
                 </DropdownMenu>
-            </div>
-
-        </div>);
+            <NavButton label="Settings" icon={<SettingsIcon size={20}/>} active={currentPage === "settings"} onClick={() => onPageChange("settings")}/>
+        </nav>);
 }

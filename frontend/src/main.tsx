@@ -7,6 +7,6 @@ import { Toaster } from "@/components/ui/sonner";
 createRoot(document.getElementById("root")!).render(<StrictMode>
     <MotionConfig reducedMotion="user">
       <App />
-      <Toaster position="bottom-left" duration={1000}/>
+      <Toaster position="bottom-left" offset={{ left: "calc(var(--sidebar-w) + 1rem)" }} duration={1000}/>
     </MotionConfig>
   </StrictMode>);

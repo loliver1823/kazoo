@@ -308,3 +308,7 @@
 .queue-bar-indeterminate {
   animation: queue-indeterminate 1.2s ease-in-out infinite;
 }
+
+/* The sidebar shows names beside its icons when there's room for them. */
+:root { --sidebar-w: 3.5rem; }
+@media (min-width: 1000px) { :root { --sidebar-w: 10.5rem; } }
