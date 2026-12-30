@@ -33,8 +33,8 @@ const (
 type parkedItem struct {
 	untilMs int64
 	rounds  int
-	// check: a browser check would let it go on; limit: so would waiting for
-	// the source without one.
+	// check: a browser check lets it go on; limit: it waits for the hourly
+	// limit of the source without one.
 	check, limit bool
 }
 

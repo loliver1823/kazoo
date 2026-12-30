@@ -157,7 +157,7 @@ func TestTheHourlyLimitHoldsTheWholeQueue(t *testing.T) {
 	if _, _, _, ok := backend.ClaimNextQueued(); ok || len(*asked) != 1 {
 		t.Fatalf("another song was tried during the limit (asked %v)", *asked)
 	}
-	if info := backend.GetDownloadQueue(); !info.Cooldown || !info.NeedsCheck || info.QueuedCount != 3 || info.CooldownSecs > 11*60 {
+	if info := backend.GetDownloadQueue(); !info.Cooldown || info.NeedsCheck || info.QueuedCount != 3 || info.CooldownSecs > 11*60 {
 		t.Fatalf("the queue does not show the wait: %+v", info)
 	}
 	backend.ResumeAfterCheck()
