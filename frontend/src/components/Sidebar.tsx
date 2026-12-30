@@ -36,7 +36,7 @@ function NavButton({ label, icon, active, count = 0, ...rest }: { label: string;
                 <Button variant="ghost" aria-label={count > 0 ? `${label}, ${count} in progress` : label} aria-current={active ? "page" : undefined} {...rest} className={`relative h-10 w-full justify-center gap-3 px-0 min-[1000px]:justify-start min-[1000px]:px-3 hover:bg-primary/10 hover:text-primary ${active ? "bg-primary/10 text-primary" : ""}`}>
                     {icon}
                     <span className="hidden min-[1000px]:inline">{label}</span>
-                    {count > 0 && (<span className="absolute right-0 top-0 h-4 min-w-4 rounded-full bg-primary px-1 text-center text-[10px] font-semibold leading-4 text-primary-foreground min-[1000px]:static min-[1000px]:ml-auto">
+                    {count > 0 && (<span className="absolute right-0 top-0 h-4 min-w-4 shrink-0 rounded-full bg-primary px-1 text-center text-[10px] font-semibold leading-4 text-primary-foreground min-[1000px]:static min-[1000px]:ml-auto">
                         {count > 99 ? "99+" : count}
                     </span>)}
                 </Button>
