@@ -585,7 +585,7 @@ export function SearchBar({ url, loading, onUrlChange, onFetch, onFetchUrl, sear
                       title="Download from Qobuz"
                       onClick={() => {
                         if (downloadingTrack === qid || downloadedTracks.has(qid)) return;
-                        handleDownloadTrack(qid, t.title, t.artist, t.album, undefined, undefined, t.durationMs, undefined, undefined, t.releaseDate);
+                        handleDownloadTrack(qid, t.title, t.artist, t.album, undefined, undefined, t.durationMs, undefined, t.albumArtist, t.releaseDate, t.coverLarge, t.trackNumber, t.discNumber, t.totalTracks, t.totalDiscs, t.copyright, t.publisher);
                       }}>
                       {t.cover ? (<img src={t.cover} alt="" className="w-12 h-12 rounded object-cover shrink-0"/>) : (<div className="w-12 h-12 rounded bg-muted shrink-0"/>)}
                       <div className="flex-1 min-w-0">

@@ -23,6 +23,16 @@ type QobuzSearchTrack struct {
 	BitDepth    int     `json:"bitDepth"`
 	SampleRate  float64 `json:"sampleRate"`
 	ReleaseDate string  `json:"releaseDate"`
+	// The rest is not shown in the results: the download files and tags the
+	// track with it.
+	AlbumArtist string `json:"albumArtist"`
+	CoverLarge  string `json:"coverLarge"`
+	TrackNumber int    `json:"trackNumber"`
+	DiscNumber  int    `json:"discNumber"`
+	TotalTracks int    `json:"totalTracks"`
+	TotalDiscs  int    `json:"totalDiscs"`
+	Copyright   string `json:"copyright"`
+	Publisher   string `json:"publisher"`
 }
 
 // SearchQobuzTracks searches Qobuz's public catalog by free-text query.
@@ -40,27 +50,24 @@ func SearchQobuzTracks(query string) ([]QobuzSearchTrack, error) {
 		return out, fmt.Errorf("Qobuz search failed: %w", err)
 	}
 	for _, t := range resp.Tracks.Items {
-		if t.ID == 0 {
-			continue
+		if t.ID != 0 {
+			out = append(out, qobuzSearchResult(t))
 		}
-		title := strings.TrimSpace(t.Title)
-		if v := strings.TrimSpace(t.Version); v != "" {
-			title = title + " (" + v + ")"
-		}
-		artist := strings.TrimSpace(t.Performer.Name)
-		if artist == "" {
-			artist = strings.TrimSpace(t.Album.Artist.Name)
-		}
-		cover := t.Album.Image.Small
-		if cover == "" {
-			cover = t.Album.Image.Thumbnail
-		}
-		out = append(out, QobuzSearchTrack{
-			ID: t.ID, Title: title, Artist: artist, Album: strings.TrimSpace(t.Album.Title),
-			Cover: cover, DurationMs: int64(t.Duration) * 1000, ISRC: t.ISRC,
-			Hires: t.HiresStreamable || t.Hires, BitDepth: t.MaximumBitDepth,
-			SampleRate: t.MaximumSamplingRate, ReleaseDate: t.ReleaseDateOriginal,
-		})
 	}
 	return out, nil
+}
+
+func qobuzSearchResult(t QobuzTrack) QobuzSearchTrack {
+	cover := firstNonEmptyQobuzValue(t.Album.Image.Small, t.Album.Image.Thumbnail)
+	return QobuzSearchTrack{
+		ID: t.ID, Title: qobuzFullTitle(t), Artist: qobuzTrackDisplayArtist(t), Album: strings.TrimSpace(t.Album.Title),
+		Cover: cover, DurationMs: int64(t.Duration) * 1000, ISRC: t.ISRC,
+		Hires: t.HiresStreamable || t.Hires, BitDepth: t.MaximumBitDepth,
+		SampleRate: t.MaximumSamplingRate, ReleaseDate: t.ReleaseDateOriginal,
+		AlbumArtist: strings.TrimSpace(t.Album.Artist.Name),
+		CoverLarge:  firstNonEmptyQobuzValue(t.Album.Image.Large, cover),
+		TrackNumber: t.TrackNumber, DiscNumber: t.MediaNumber,
+		TotalTracks: t.Album.TracksCount, TotalDiscs: t.Album.MediaCount,
+		Copyright: t.Copyright, Publisher: t.Album.Label.Name,
+	}
 }

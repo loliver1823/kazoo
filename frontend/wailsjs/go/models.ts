@@ -1266,6 +1266,14 @@ export namespace backend {
 	    bitDepth: number;
 	    sampleRate: number;
 	    releaseDate: string;
+	    albumArtist: string;
+	    coverLarge: string;
+	    trackNumber: number;
+	    discNumber: number;
+	    totalTracks: number;
+	    totalDiscs: number;
+	    copyright: string;
+	    publisher: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new QobuzSearchTrack(source);
@@ -1284,6 +1292,14 @@ export namespace backend {
 	        this.bitDepth = source["bitDepth"];
 	        this.sampleRate = source["sampleRate"];
 	        this.releaseDate = source["releaseDate"];
+	        this.albumArtist = source["albumArtist"];
+	        this.coverLarge = source["coverLarge"];
+	        this.trackNumber = source["trackNumber"];
+	        this.discNumber = source["discNumber"];
+	        this.totalTracks = source["totalTracks"];
+	        this.totalDiscs = source["totalDiscs"];
+	        this.copyright = source["copyright"];
+	        this.publisher = source["publisher"];
 	    }
 	}
 	export class QualityRequest {

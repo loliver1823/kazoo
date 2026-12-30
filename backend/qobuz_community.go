@@ -1,12 +1,15 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 )
 
 // mapQobuzQualityToZarz maps Kazoo's Qobuz format ids to the zarz quality
@@ -35,6 +38,88 @@ const arcodDefaultBaseURL = "https://arcod.xyz"
 // Its shared account pool is still operated by someone else, so a temporary
 // server limit or outage can never be guaranteed away.
 var arcodBaseURL = arcodDefaultBaseURL
+
+// dabBaseURL is replaceable by tests. DAB serves Qobuz FLACs using the same
+// public track ID; neither its stream endpoint nor the audio ticket requires
+// a Kazoo login or browser challenge.
+const dabDefaultBaseURL = "https://dabmusic.xyz"
+
+var dabBaseURL = dabDefaultBaseURL
+
+const (
+	dabLookupTimeout  = 10 * time.Second
+	dabBreakerTimeout = 5 * time.Minute
+)
+
+var dabCircuit = struct {
+	sync.Mutex
+	until time.Time
+}{}
+
+// The browserless gateways should fail quickly without becoming a queue-wide
+// cooldown. One unhealthy DAB response buys five minutes for Arcod and Zarz,
+// then a single new lookup tests whether DAB has recovered.
+func (q *QobuzDownloader) getQobuzDABDownloadURL(trackID int64, quality string) (string, error) {
+	dabCircuit.Lock()
+	if time.Now().Before(dabCircuit.until) {
+		dabCircuit.Unlock()
+		return "", fmt.Errorf("DAB gateway health breaker open")
+	}
+	dabCircuit.Unlock()
+	streamURL, err := q.resolveQobuzDABDownloadURL(trackID, quality)
+	if err != nil && !IsDownloadCancelledError(err) {
+		dabCircuit.Lock()
+		dabCircuit.until = time.Now().Add(dabBreakerTimeout)
+		dabCircuit.Unlock()
+	}
+	return streamURL, err
+}
+
+type dabStreamResponse struct {
+	URL       string `json:"url"`
+	StreamURL string `json:"streamUrl"`
+}
+
+func (q *QobuzDownloader) resolveQobuzDABDownloadURL(trackID int64, quality string) (string, error) {
+	switch quality {
+	case "5", "6", "7", "27":
+	default:
+		quality = "27"
+	}
+	endpoint := fmt.Sprintf("%s/api/stream?trackId=%d&quality=%s", strings.TrimRight(dabBaseURL, "/"), trackID, url.QueryEscape(quality))
+	req, err := NewRequestWithDefaultHeaders(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ActiveDownloadContext(), dabLookupTimeout)
+	defer cancel()
+	req = req.WithContext(ctx)
+	req.Header.Set("Accept", "application/json")
+	resp, err := q.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("DAB stream lookup failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, zarzMaxResponseBody))
+	if err != nil {
+		return "", fmt.Errorf("failed to read DAB stream response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("DAB stream lookup returned status %d: %s", resp.StatusCode, previewQobuzResponseBody(body, 200))
+	}
+	var stream dabStreamResponse
+	if err := json.Unmarshal(body, &stream); err != nil {
+		return "", fmt.Errorf("failed to decode DAB stream response: %w", err)
+	}
+	streamURL := strings.TrimSpace(stream.StreamURL)
+	if streamURL == "" {
+		streamURL = strings.TrimSpace(stream.URL)
+	}
+	if !qobuzURLLooksStreamable(streamURL) {
+		return "", fmt.Errorf("DAB returned no streamable URL")
+	}
+	return streamURL, nil
+}
 
 type arcodStreamResponse struct {
 	URL      string `json:"url"`

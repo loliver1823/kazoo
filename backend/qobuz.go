@@ -48,9 +48,11 @@ type QobuzTrack struct {
 		ID   int64  `json:"id"`
 	} `json:"performer"`
 	Album struct {
-		Title string `json:"title"`
-		ID    string `json:"id"`
-		Image struct {
+		Title       string `json:"title"`
+		ID          string `json:"id"`
+		TracksCount int    `json:"tracks_count"`
+		MediaCount  int    `json:"media_count"`
+		Image       struct {
 			Small     string `json:"small"`
 			Thumbnail string `json:"thumbnail"`
 			Large     string `json:"large"`
@@ -411,9 +413,23 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 
 	}
 
-	downloadFunc := func(qual string) (string, error) {
+	downloadFunc := func(qual string, skipZarz bool) (string, error) {
 		if q.noBrowser {
-			streamURL, err := q.getQobuzArcodDownloadURL(trackID, qual)
+			streamURL, err := q.getQobuzDABDownloadURL(trackID, qual)
+			if err == nil {
+				if probeErr := q.probeQobuzFLACStream(streamURL); probeErr == nil {
+					Dbgln("Success (DAB, no browser check)")
+					return streamURL, nil
+				} else {
+					err = probeErr
+				}
+			}
+			if IsDownloadCancelledError(err) {
+				return "", err
+			}
+			Dbgf("DAB browserless stream failed: %v; trying Arcod\n", err)
+
+			streamURL, err = q.getQobuzArcodDownloadURL(trackID, qual)
 			if err == nil {
 				// The resolver can succeed while its shared upstream account
 				// pool returns 502. Probe the first audio bytes so Kazoo falls
@@ -432,6 +448,9 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 			}
 		}
 
+		if skipZarz {
+			return "", fmt.Errorf("browserless gateways unavailable at quality %s", qual)
+		}
 		streamURL, err := q.getQobuzZarzDownloadURL(trackID, qual)
 		if err == nil {
 			Dbgln("Success (zarz qbz fallback)")
@@ -452,25 +471,31 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 		return isZarzTerminal(err) || IsCommunityCooldownError(err)
 	}
 
-	url, err := downloadFunc(qualityCode)
+	url, err := downloadFunc(qualityCode, false)
 	if err == nil {
 		return url, nil
 	}
-	if fatal(err) {
+	if IsDownloadCancelledError(err) {
 		return "", err
 	}
+	skipZarz, terminalErr := fatal(err), err
 
 	currentQuality := qualityCode
 
 	if currentQuality == "27" && allowFallback {
 		Dbgf("Download with quality 27 failed, trying fallback to 7 (24-bit Standard)...\n")
-		url, err := downloadFunc("7")
+		url, err = downloadFunc("7", skipZarz)
 		if err == nil {
 			Dbgln("Success with fallback quality 7")
 			return url, nil
 		}
-		if fatal(err) {
+		if IsDownloadCancelledError(err) {
 			return "", err
+		}
+		// Keep the first terminal reason: later tiers only add that the
+		// browserless gateways failed too.
+		if !skipZarz && fatal(err) {
+			skipZarz, terminalErr = true, err
 		}
 
 		currentQuality = "7"
@@ -478,14 +503,22 @@ func (q *QobuzDownloader) GetDownloadURL(trackID int64, quality string, allowFal
 
 	if currentQuality == "7" && allowFallback {
 		Dbgf("Download with quality 7 failed, trying fallback to 6 (16-bit Lossless)...\n")
-		url, err := downloadFunc("6")
+		url, err = downloadFunc("6", skipZarz)
 		if err == nil {
 			Dbgln("Success with fallback quality 6")
 			return url, nil
 		}
-		if fatal(err) {
+		if IsDownloadCancelledError(err) {
 			return "", err
 		}
+		// Keep the first terminal reason: later tiers only add that the
+		// browserless gateways failed too.
+		if !skipZarz && fatal(err) {
+			skipZarz, terminalErr = true, err
+		}
+	}
+	if skipZarz {
+		return "", terminalErr
 	}
 
 	return "", fmt.Errorf("all APIs and fallbacks failed. Last error: %v", err)
@@ -574,8 +607,30 @@ func buildQobuzFilename(title, artist, album, albumArtist, releaseDate string, t
 	return buildSourceFilename(title, artist, album, albumArtist, releaseDate, trackNumber, discNumber, totalDiscs, format, includeTrackNumber, position, useAlbumTrackNumber, isrc)
 }
 
+// qobuzRealISRC swaps the "qobuz_<id>" pseudo-ISRC of a Qobuz-native item for
+// the recording's own, which is what belongs in tags, filenames and the
+// MusicBrainz lookup. A track Qobuz lists without one gets none.
+func qobuzRealISRC(isrc string, track QobuzTrack) string {
+	if strings.HasPrefix(strings.ToLower(isrc), "qobuz_") {
+		return strings.ToUpper(strings.TrimSpace(track.ISRC))
+	}
+	return isrc
+}
+
 func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filenameFormat string, includeTrackNumber bool, position int, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate string, useAlbumTrackNumber bool, spotifyCoverURL string, embedMaxQualityCover bool, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalTracks int, spotifyTotalDiscs int, spotifyCopyright, spotifyPublisher, spotifyComposer, metadataSeparator, spotifyURL string, allowFallback bool, useFirstArtistOnly bool, useSingleGenre bool, embedGenre bool) (string, error) {
 	Dbgf("Fetching track info for ISRC: %s\n", isrc)
+
+	if outputDir != "." {
+		if err := os.MkdirAll(outputDir, 0755); err != nil {
+			return "", fmt.Errorf("failed to create output directory: %w", err)
+		}
+	}
+
+	track, err := q.searchByISRC(isrc, spotifyTrackName, spotifyArtistName, spotifyAlbumName)
+	if err != nil {
+		return "", err
+	}
+	isrc = qobuzRealISRC(isrc, *track)
 
 	metaChan := make(chan Metadata, 1)
 	if embedGenre && isrc != "" {
@@ -596,17 +651,6 @@ func (q *QobuzDownloader) DownloadTrackWithISRC(isrc, outputDir, quality, filena
 		}()
 	} else {
 		close(metaChan)
-	}
-
-	if outputDir != "." {
-		if err := os.MkdirAll(outputDir, 0755); err != nil {
-			return "", fmt.Errorf("failed to create output directory: %w", err)
-		}
-	}
-
-	track, err := q.searchByISRC(isrc, spotifyTrackName, spotifyArtistName, spotifyAlbumName)
-	if err != nil {
-		return "", err
 	}
 
 	matchedTitle := qobuzFullTitle(*track)
