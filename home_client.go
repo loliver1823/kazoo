@@ -654,6 +654,9 @@ func splitHomeAddress(address string) (string, int, error) {
 
 // startHome connects to the paired home library, if there is one.
 func (a *App) startHome() {
+	if a.homeKnown != nil {
+		defer close(a.homeKnown)
+	}
 	conf, ok, err := loadHomeConfig()
 	if err != nil {
 		backend.Dbgf("home library: %v\n", err)
@@ -674,6 +677,11 @@ func (a *App) useHome(conf homeConfig) {
 }
 
 func (a *App) HomeStatus() HomeStatus {
+	// The window asks this once, and can do so before startup has run. An
+	// early "not connected" would leave it showing this PC's own library.
+	if a.homeKnown != nil {
+		<-a.homeKnown
+	}
 	c := a.home.Load()
 	if c == nil {
 		return HomeStatus{LocalMethods: []string{}}

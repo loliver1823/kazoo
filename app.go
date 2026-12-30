@@ -42,6 +42,9 @@ type App struct {
 
 	// home is the home library this desktop app is connected to, or nil.
 	home atomic.Pointer[homeClient]
+	// homeKnown closes once startup has set home. Only the desktop window,
+	// which loads while startup runs, needs it.
+	homeKnown chan struct{}
 
 	// Test seams for DownloadTrack; nil in production. sourceDownloader
 	// replaces the network sources, stageHook observes post-transfer stages.
@@ -342,6 +345,9 @@ func (a *App) GetCurrentIPInfo() (string, error) {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	if !a.serveMode {
+		a.startHome() // first: the window waits for it
+	}
 
 	// Community downloads need a one-time browser verification (v7.2.0
 	// protocol). Desktop opens the system browser directly; serve mode
@@ -385,9 +391,6 @@ func (a *App) startup(ctx context.Context) {
 	// no longer depend on the frontend staying open on any particular page.
 	if err := backend.LoadDownloadQueue(); err != nil {
 		backend.Dbgf("Failed to restore download queue: %v\n", err)
-	}
-	if !a.serveMode {
-		a.startHome()
 	}
 	go a.runDownloadQueue()
 	// Real-time library watching: OS file events → targeted scans → UI event.
