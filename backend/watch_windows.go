@@ -66,6 +66,7 @@ type rootWatch struct {
 	wake   windows.Handle // signalled to stop the reader
 	stop   chan struct{}
 	done   chan struct{}
+	armed  chan struct{} // closed once the first read has been issued
 	once   sync.Once
 	// The kernel writes ov and buf while a read is pending. They live in
 	// this heap object, which stays referenced until the reader has
@@ -111,6 +112,9 @@ func (w *recursiveWatcher) Add(root string) error {
 	}
 	w.roots[key] = rw
 	go w.read(rw)
+	// Windows records changes from the first read on. Waiting for it means a
+	// file created right after Add returns is reported.
+	<-rw.armed
 	return nil
 }
 
@@ -180,6 +184,7 @@ func openRootWatch(root string) (*rootWatch, error) {
 		wake:   wake,
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
+		armed:  make(chan struct{}),
 		buf:    make([]byte, recursiveWatchBufSize),
 	}, nil
 }
@@ -200,11 +205,15 @@ func (rw *rootWatch) shutdown() {
 // read is the reader goroutine for one library folder.
 func (w *recursiveWatcher) read(rw *rootWatch) {
 	defer close(rw.done)
-	for {
+	for first := true; ; first = false {
 		rw.ov = windows.Overlapped{HEvent: rw.ioDone}
 		windows.ResetEvent(rw.ioDone)
-		if err := windows.ReadDirectoryChanges(rw.handle, &rw.buf[0], uint32(len(rw.buf)),
-			true, recursiveWatchMask, nil, &rw.ov, 0); err != nil {
+		err := windows.ReadDirectoryChanges(rw.handle, &rw.buf[0], uint32(len(rw.buf)),
+			true, recursiveWatchMask, nil, &rw.ov, 0)
+		if first {
+			close(rw.armed) // before lost, which needs the lock Add holds
+		}
+		if err != nil {
 			// ERROR_ACCESS_DENIED: the folder itself was deleted (it is
 			// delete-pending until this handle closes). Other errors: its
 			// drive or share went away.
@@ -221,7 +230,7 @@ func (w *recursiveWatcher) read(rw *rootWatch) {
 			return
 		}
 		var n uint32
-		err := windows.GetOverlappedResult(rw.handle, &rw.ov, &n, false)
+		err = windows.GetOverlappedResult(rw.handle, &rw.ov, &n, false)
 		switch {
 		case err == windows.ERROR_NOTIFY_ENUM_DIR || (err == nil && n == 0):
 			// More changes than the buffer holds: they were dropped.
