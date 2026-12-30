@@ -313,3 +313,29 @@ func TestRecursiveWatcherAddRemoveClose(t *testing.T) {
 		t.Fatalf("folders still held after Close: %v", err)
 	}
 }
+
+// A library folder configured through an 8.3 short name keeps that spelling
+// in every event, so renamed folders stay inside the library.
+func TestRecursiveWatchShortNameRoot(t *testing.T) {
+	long := filepath.Join(t.TempDir(), "Long Library Folder")
+	writeFakeTrack(t, filepath.Join(long, "Artist", "01.flac"))
+	u, err := windows.UTF16FromString(long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetShortPathName(&u[0], &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || int(n) > len(buf) {
+		t.Skipf("no short name for %s: %v", long, err)
+	}
+	root := windows.UTF16ToString(buf[:n])
+	if !strings.Contains(filepath.Base(root), "~") {
+		t.Skip("8.3 short names are off on this drive")
+	}
+	w := startRecursiveWatch(t, root)
+	if err := os.Rename(filepath.Join(root, "Artist"), filepath.Join(root, "Artist Renamed")); err != nil {
+		t.Fatal(err)
+	}
+	expectEvents(t, "rename under a short-name root", collectEvents(t, w, 500*time.Millisecond),
+		"RENAME "+filepath.Join(root, "Artist"), "CREATE "+filepath.Join(root, "Artist Renamed"))
+}

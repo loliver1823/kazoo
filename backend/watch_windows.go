@@ -245,7 +245,7 @@ func (w *recursiveWatcher) read(rw *rootWatch) {
 		}
 		ok := parseDirectoryChanges(rw.path, rw.buf[:n], func(ev fsnotify.Event) bool {
 			if ev.Op&(fsnotify.Create|fsnotify.Write) != 0 {
-				ev.Name = longPath(ev.Name)
+				ev.Name = longPathUnder(rw.path, ev.Name)
 			}
 			return w.send(rw, ev)
 		})
@@ -323,6 +323,18 @@ func parseDirectoryChanges(root string, buf []byte, emit func(fsnotify.Event) bo
 		off += int(info.NextEntryOffset)
 	}
 	return true
+}
+
+// longPathUnder expands 8.3 short components of p below root and keeps root
+// spelled as it was configured. A library folder can itself be configured
+// through a short name (C:\Users\RUNNER~1\Music); expanding that part too
+// would give the event a path outside the library folder.
+func longPathUnder(root, p string) string {
+	longRoot, long := longPath(root), longPath(p)
+	if len(long) <= len(longRoot) || !strings.EqualFold(long[:len(longRoot)], longRoot) {
+		return p
+	}
+	return root + long[len(longRoot):]
 }
 
 // longPath expands 8.3 short components (ALBUM~1) of an existing path, which
