@@ -43,6 +43,14 @@ Periodically check with `pnpm audit --prod`.
 Re-checked 2026-11-03 after updating to vite 8.2.4: still `esbuild@0.27.7`,
 and this is the only advisory `pnpm audit --prod` reports.
 
+### Closed 2026-12-30 (release/v1.3.0)
+
+- **Go standard library advisories against go1.26.10** (called: GO-2026-6859,
+  fixed in go1.26.11; GO-2026-7037, -7049, -7051, -7052, fixed in go1.26.12).
+  Closed by requiring go 1.26.12 in go.mod and the workflow's `GO_VERSION`.
+- **vite 8.2.4** (critical: GHSA-p4f5-76q4-ffq7). Closed by the lockfile
+  update to vite 8.2.6.
+
 ### Closed 2026-11-03 (aud/quality)
 
 - **Go standard library advisories against go1.26.6** (called: GO-2026-6603,
