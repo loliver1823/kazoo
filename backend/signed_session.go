@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -392,7 +393,7 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	}
 	if wait := time.Until(s.refusedUntil); wait > 0 {
 		return nil, &signedSessionError{name: s.cfg.name, unprompted: true, err: fmt.Errorf(
-			"%s; asking again in %d min", checkRefusedText, int(wait.Minutes())+1)}
+			"%s; asking again in %d min", checkRefusedText, int(math.Ceil(wait.Minutes())))}
 	}
 	// After a verification that was not completed, the callers queued
 	// behind it (and the rest of the queue) fall back to other sources for
