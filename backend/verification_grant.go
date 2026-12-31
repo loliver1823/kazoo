@@ -26,9 +26,15 @@ import (
 	"time"
 )
 
-// How often a waiting verification looks at its challenge page. The page's
-// own script polls the server every 1.5 s while it waits.
-var challengePagePollInterval = 4 * time.Second
+// When a waiting verification looks at its challenge page: soon at first, then
+// less and less often. Every look loads the page from the address the person's
+// browser uses, and the server limits that: looking every 4 seconds brought
+// "too many attempts" within a minute (2026-12-31), before a slower person had
+// finished.
+var (
+	challengePagePollInterval = 5 * time.Second
+	challengePagePollMax      = 30 * time.Second
+)
 
 var redeliverGrantPattern = regexp.MustCompile(`var redeliverGrant = "([^"\\]*)"`)
 
@@ -39,16 +45,17 @@ func (s *signedSession) pollChallengePage(pageURL string, pending *pendingVerifi
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(challengePagePollInterval)
-		defer ticker.Stop()
-		for {
+		wait := challengePagePollInterval
+		for looks := 1; ; looks++ {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-time.After(wait):
 			}
+			wait = min(wait*3/2, challengePagePollMax)
 			grant, refused := s.grantFromChallengePage(ctx, pageURL)
 			if refused != nil {
+				Notef("the %s check page was refused at look %d, to be left alone for %v", s.cfg.name, looks, refused.wait)
 				pending.refuse(refused)
 				return
 			}

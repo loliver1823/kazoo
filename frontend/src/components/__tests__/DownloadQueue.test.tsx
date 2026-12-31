@@ -16,6 +16,8 @@ const backend = vi.hoisted(() => ({
     ForceStopDownloads: vi.fn(),
 }))
 vi.mock('../../../wailsjs/go/main/App', () => backend)
+const progress = vi.hoisted(() => ({ needs_person: false }))
+vi.mock('@/hooks/useDownloadProgress', () => ({ useDownloadProgress: () => progress }))
 
 import { DownloadQueueView } from '@/components/DownloadQueue'
 
@@ -70,6 +72,15 @@ describe('DownloadQueueView', () => {
         expect(screen.getByText('Queue paused — downloads hold until you resume.')).toBeInTheDocument()
         expect(screen.getByText('Resume')).toBeInTheDocument()
         expect(screen.getByText(/No source can deliver these tracks right now/).textContent).toContain('tries again in 3m.')
+    })
+
+    it('offers the check while other songs are still being tried', async () => {
+        progress.needs_person = true
+        backend.GetDownloadQueue.mockResolvedValue(queueInfo())
+        render(createElement(DownloadQueueView))
+        await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+        expect(screen.getByText('Do the check now')).toBeInTheDocument()
+        progress.needs_person = false
     })
 
     it('hides both banners when the queue runs normally', async () => {

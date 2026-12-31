@@ -6,6 +6,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, } from "@/components/
 import { Badge } from "@/components/ui/badge";
 import { requestCheck } from "@/lib/verification";
 import { ServiceLimitsLine } from "@/components/ServiceLimitsLine";
+import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 import { refreshDownloadQueue as refreshQueue, useDownloadQueueData } from "@/hooks/useDownloadQueueData";
 import { ClearCompletedDownloads, ClearAllDownloads, ExportFailedDownloads, SetQueuePaused, StartVerification, RemoveDownloadItems, RequeueDownloadItems, ForceStopDownloads } from "../../wailsjs/go/main/App";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
@@ -124,6 +125,8 @@ const QueueRow = memo(function QueueRow({ item, selected, retryText, onRowClick 
 // the legacy dialog. Polls while mounted.
 export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
     const queueInfo = useDownloadQueueData();
+    // Also while other songs are still being tried, not only once all wait.
+    const needsPerson = useDownloadProgress().needs_person === true;
     // Wall clock for the session timer and the waiting times.
     const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
     useEffect(() => {
@@ -354,11 +357,13 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           </div>
         )}
 
-        {queueInfo.cooldown && (
+        {(queueInfo.cooldown || needsPerson) && (
           <div className="flex items-center gap-2 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-300">
             <Timer className="h-4 w-4 shrink-0"/>
             <span>
-              {queueInfo.cooldown_message.includes("not delivering")
+              {needsPerson
+                ? "Some songs need a quick check that a person is asking. It opens once by itself while you use Kazoo, or when you press the button."
+                : queueInfo.cooldown_message.includes("not delivering")
                 ? `The fast source isn't delivering songs right now. Kazoo tries it again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : queueInfo.cooldown_message.includes("hourly limit")
                 ? `The fast source has reached its hourly limit. Kazoo goes on by itself in ${formatWait(queueInfo.cooldown_secs || 0)}.`
@@ -370,9 +375,9 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
                 ? `These tracks need a quick check in the browser. Kazoo asks again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : `No source can deliver these tracks right now. Kazoo tries again in ${formatWait(queueInfo.cooldown_secs || 0)}.`}
             </span>
-            {(queueInfo.needs_check || backupCheckHelps) && (
+            {(needsPerson || queueInfo.needs_check || backupCheckHelps) && (
               <Button size="sm" variant="secondary" className="h-7 text-xs ml-auto shrink-0" onClick={() => { requestCheck(); StartVerification().catch(() => {}); toast.info("Opening the check…"); }}>
-                {queueInfo.needs_check ? "Do the check now" : "Use the backup now (needs a check)"}
+                {needsPerson || queueInfo.needs_check ? "Do the check now" : "Use the backup now (needs a check)"}
               </Button>
             )}
           </div>

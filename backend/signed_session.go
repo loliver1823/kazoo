@@ -724,7 +724,9 @@ func (s *signedSession) bootstrap(record *signedSessionRecord) (*signedSessionBo
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, signedSessionMaxBody))
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, newCheckRefused(resp.Header)
+		refused := newCheckRefused(resp.Header)
+		Notef("%s refused to start a check, to be left alone for %v", s.cfg.name, refused.wait)
+		return nil, refused
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("verification bootstrap returned HTTP %d%s", resp.StatusCode, signedSessionErrorDetail(resp, body))
@@ -813,6 +815,7 @@ func (s *signedSession) exchange(record *signedSessionRecord, grant string) (*si
 		if resp.StatusCode == http.StatusTooManyRequests {
 			wait := time.Duration(max(retryAfterSeconds(resp.Header), 1)) * time.Second
 			if attempt >= 2 || wait > checkRetryInline {
+				Notef("%s took the check but refused to exchange it, to be left alone for %v", s.cfg.name, wait)
 				return nil, newCheckRefused(resp.Header)
 			}
 			if err := SleepWithDownloadContext(wait); err != nil {

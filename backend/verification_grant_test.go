@@ -125,14 +125,35 @@ func TestPastedGrantFinishesAWaitingVerification(t *testing.T) {
 	}
 }
 
+func pollFast(t *testing.T) {
+	t.Helper()
+	first, longest := challengePagePollInterval, challengePagePollMax
+	challengePagePollInterval, challengePagePollMax = 20*time.Millisecond, 40*time.Millisecond
+	t.Cleanup(func() { challengePagePollInterval, challengePagePollMax = first, longest })
+}
+
+// Someone who needs a minute for the check must not find it refused because
+// Kazoo kept loading the page meanwhile.
+func TestTheCheckPageIsLookedAtSparingly(t *testing.T) {
+	looks, at := 0, time.Duration(0)
+	for wait := challengePagePollInterval; at+wait <= signedSessionVerifyTimeout; wait = min(wait*3/2, challengePagePollMax) {
+		at += wait
+		looks++
+		if at <= time.Minute && looks > 5 {
+			t.Fatalf("%d looks in the first minute", looks)
+		}
+	}
+	if looks > 15 {
+		t.Fatalf("%d looks during one check", looks)
+	}
+}
+
 // The zarz page cannot call Kazoo back (the server keeps only mornye://
 // callbacks), but once the user passes the check the page embeds the grant.
 // The waiting verification must collect it from there, with no paste.
 func TestVerificationCollectsTheGrantFromTheSolvedPage(t *testing.T) {
 	resetVerificationState(t)
-	oldInterval := challengePagePollInterval
-	challengePagePollInterval = 20 * time.Millisecond
-	t.Cleanup(func() { challengePagePollInterval = oldInterval })
+	pollFast(t)
 
 	f := newFakeZarz(t)
 	var mu sync.Mutex

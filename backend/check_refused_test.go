@@ -62,9 +62,7 @@ func TestARefusedCheckIsNotRepeated(t *testing.T) {
 func TestARefusalEndsTheWaitForTheCheck(t *testing.T) {
 	resetVerificationState(t)
 	resetQueue(t)
-	old := challengePagePollInterval
-	challengePagePollInterval = 20 * time.Millisecond
-	t.Cleanup(func() { challengePagePollInterval = old })
+	pollFast(t)
 	f := newFakeZarz(t)
 	f.srv.Config.Handler.(*http.ServeMux).HandleFunc("/v2/challenge", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "3540")
