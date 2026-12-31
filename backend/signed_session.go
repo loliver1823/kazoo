@@ -119,6 +119,9 @@ type signedSession struct {
 	// refusedUntil: the server said there were too many checks. Asking again
 	// before then, even when the user wants to, only makes it longer.
 	refusedUntil time.Time
+	// goneUntil: the address answers with an ordinary web page, so the service
+	// is no longer there. askedAt is when a home server last looked for itself.
+	goneUntil, askedAt time.Time
 	// lastPreverify is when the last early replacement check started.
 	lastPreverify time.Time
 	// personPassedAt is when someone last completed a check. A pass refused
@@ -407,6 +410,16 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 		}
 		return record, nil
 	}
+	if s.cfg.name == "community" {
+		// Nobody is asked to do a check for a service that is gone.
+		if ChecksNeedAPerson.Load() && !checkWanted.Load() && time.Since(s.askedAt) > time.Hour && time.Now().After(s.goneUntil) {
+			s.askedAt = time.Now()
+			_, _ = s.bootstrap(record)
+		}
+		if time.Now().Before(s.goneUntil) {
+			return nil, &signedSessionError{name: s.cfg.name, err: errServiceGone, unprompted: true}
+		}
+	}
 	if err := checkPostponed(); err != nil {
 		return nil, &signedSessionError{name: s.cfg.name, err: err, unprompted: true}
 	}
@@ -434,7 +447,7 @@ func (s *signedSession) ensure() (*signedSessionRecord, error) {
 	}
 	s.verifyPrompted = false
 	if err := s.establishLocked(record); err != nil {
-		if !errors.Is(err, ErrDownloadCancelled) {
+		if !errors.Is(err, ErrDownloadCancelled) && !errors.Is(err, errServiceGone) {
 			Notef("check for %s not completed: %v", s.cfg.name, err)
 			s.verifyFailedAt, s.verifyErr = time.Now(), err
 			s.verifyFailures++
@@ -473,6 +486,13 @@ func checkPostponed() error {
 	}
 	return errors.New("browser check not completed, " + waitForPersonText + "; asking again in 60 min")
 }
+
+const (
+	serviceGoneText = "this service is no longer there"
+	serviceGoneFor  = 24 * time.Hour
+)
+
+var errServiceGone = errors.New(serviceGoneText)
 
 const waitForPersonText = "waiting for someone to start it"
 
@@ -711,6 +731,11 @@ func (s *signedSession) bootstrap(record *signedSessionRecord) (*signedSessionBo
 	}
 	var result signedSessionBootstrap
 	if err := json.Unmarshal(body, &result); err != nil {
+		if s.cfg.name == "community" {
+			Notef("%s answers with a web page, leaving it alone for a day", s.cfg.name)
+			s.goneUntil = time.Now().Add(serviceGoneFor)
+			return nil, errServiceGone
+		}
 		return nil, fmt.Errorf("verification bootstrap response is not valid JSON: %w", err)
 	}
 	return &result, nil

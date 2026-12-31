@@ -50,7 +50,20 @@ const (
 	zarzQobuzService  = "Qobuz"
 	zarzAmazonService = "Amazon"
 	zarzTidalService  = "Tidal (zarz)"
+
+	zarzAmazonProvider = "amazeamazeamaze"
 )
+
+// zarzProviders are the providers a pass for this identity (qobuz-web) covers.
+// For the others the gateway answers 403 on Amazon tickets and 428
+// VERIFY_REQUIRED on Tidal ones. The 428 reads as "the pass is gone", so asking
+// for a Tidal song threw away the check someone had just done (measured
+// 2026-12-31).
+var zarzProviders = map[string]bool{"qbz": true}
+
+const notWithThisPassText = "zarz only gives Qobuz songs"
+
+var errNotWithThisPass = errors.New(notWithThisPassText)
 
 func zarzAppVersion() string {
 	return "qobuz-web@1.2.21"
@@ -298,6 +311,9 @@ func parseZarzTicket(body []byte) (string, error) {
 // provider route, retrying what the server says is retryable. A response it
 // does not retry is returned as is, for the caller to read or report.
 func zarzProviderRequest(client *http.Client, service, provider, resource, path string, payload []byte) (*zarzResponse, error) {
+	if !zarzProviders[provider] {
+		return nil, errNotWithThisPass // before anyone is asked for a check
+	}
 	ticketBody, err := json.Marshal(map[string]string{
 		"capability":    "download_ticket",
 		"provider":      provider,

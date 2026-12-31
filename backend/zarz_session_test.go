@@ -243,6 +243,39 @@ func useFakeZarz(t *testing.T, f *fakeZarz) (*fakeBrowser, string) {
 	return browser, dir
 }
 
+// allowZarz lets a test use the routes the live gateway refuses this identity.
+func allowZarz(t *testing.T, provider string) {
+	t.Helper()
+	old := zarzProviders
+	zarzProviders = map[string]bool{"qbz": true, provider: true}
+	t.Cleanup(func() { zarzProviders = old })
+}
+
+// A song from Tidal or Amazon must not use up, or ask for, the check that the
+// Qobuz songs need.
+func TestThePassIsKeptForQobuz(t *testing.T) {
+	f := newFakeZarz(t)
+	f.dl = qobuzOK
+	browser, _ := useFakeZarz(t, f)
+
+	_, tidalErr := (&TidalDownloader{}).getTidalZarzDownloadURL(1, "LOSSLESS")
+	_, amazonErr := NewAmazonDownloader().resolveAmazonZarzStream("B0ABCDEFGH", "24")
+	for _, err := range []error{tidalErr, amazonErr} {
+		if !errors.Is(err, errNotWithThisPass) {
+			t.Fatalf("err = %v", err)
+		}
+		if _, waits := SourceBreakWait("tidal", err.Error()); waits {
+			t.Fatal("a song waits for a source that will not have it")
+		}
+	}
+	if len(f.bootstrapQueries) != 0 || len(f.ticketBodies) != 0 || browser.count() != 0 {
+		t.Fatalf("asked zarz anyway: %d checks, %d tickets", len(f.bootstrapQueries), len(f.ticketBodies))
+	}
+	if _, err := NewQobuzDownloader().getQobuzZarzDownloadURL(1, "27"); err != nil || len(f.ticketBodies) != 1 {
+		t.Fatalf("Qobuz: %v, %d tickets", err, len(f.ticketBodies))
+	}
+}
+
 func qobuzOK(w http.ResponseWriter, _ int) {
 	_, _ = io.WriteString(w, `{"success":true,"data":{"url":"https://streaming-qobuz-std.akamaized.net/file?id=1","bit_depth":24,"sampling_rate":96}}`)
 }
@@ -640,6 +673,7 @@ func TestAmazonZarzStream(t *testing.T) {
 	}
 	useFakeZarz(t, f)
 
+	allowZarz(t, zarzAmazonProvider)
 	stream, err := NewAmazonDownloader().resolveAmazonZarzStream("B0ABCDEFGH", "24")
 	if err != nil {
 		t.Fatalf("stream: %v", err)
@@ -665,6 +699,7 @@ func TestTidalZarzManifest(t *testing.T) {
 	}
 	useFakeZarz(t, f)
 
+	allowZarz(t, "tid")
 	got, err := (&TidalDownloader{}).getTidalZarzDownloadURL(441821360, "HI_RES_LOSSLESS")
 	if err != nil {
 		t.Fatalf("download URL: %v", err)

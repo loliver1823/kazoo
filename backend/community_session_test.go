@@ -256,3 +256,38 @@ func TestVerificationStopsWithoutEntropy(t *testing.T) {
 		t.Fatalf("spotbye verification went ahead without entropy (bootstraps %d, challenges %d)", bootstraps, browser.count())
 	}
 }
+
+// The old host now shows a web page: a home server finds out by itself, and
+// nobody is asked to do a check for it.
+func TestAServiceThatIsGoneIsLeftAlone(t *testing.T) {
+	resetVerificationState(t)
+	browser, _ := useFakeZarz(t, newFakeZarz(t))
+	asked := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		_, _ = w.Write([]byte("<!DOCTYPE html><title>Support us</title>"))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	cfg := communitySession.cfg
+	cfg.dir = func() (string, error) { return dir, nil }
+	cfg.baseURL = func() string { return srv.URL }
+	for _, home := range []bool{true, false} {
+		ChecksNeedAPerson.Store(home)
+		t.Cleanup(func() { ChecksNeedAPerson.Store(false) })
+		asked = 0
+		s := &signedSession{cfg: cfg}
+		for range 3 {
+			_, err := s.ensure()
+			if !errors.Is(err, errServiceGone) {
+				t.Fatalf("home %v: err = %v", home, err)
+			}
+			if _, waits := SourceBreakWait("tidal", "community verification failed: "+err.Error()); waits {
+				t.Fatal("songs wait for a service that is gone")
+			}
+		}
+		if asked != 1 || browser.count() != 0 {
+			t.Fatalf("home %v: asked %d times, %d checks", home, asked, browser.count())
+		}
+	}
+}

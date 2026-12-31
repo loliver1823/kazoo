@@ -94,6 +94,9 @@ func SourceBreakWait(service, msg string) (wait time.Duration, ok bool) {
 	if left := ServiceCooldownRemaining(service); left > 0 {
 		return left, true
 	}
+	if strings.Contains(msg, serviceGoneText) || strings.Contains(msg, notWithThisPassText) {
+		return 0, false // waiting changes nothing
+	}
 	if IsBreakMessage(msg) {
 		return breakWait(msg), true
 	}

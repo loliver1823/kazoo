@@ -113,7 +113,7 @@ func (a *AmazonDownloader) resolveAmazonZarzStream(asin, quality string) (*amazo
 	}
 
 	Dbgf("Fetching from zarz Amazon route (ASIN: %s, codec: %s)...\n", asin, codec)
-	resp, err := zarzProviderRequest(a.client, zarzAmazonService, "amazeamazeamaze", asin, "/dl/amazeamazeamaze", payload)
+	resp, err := zarzProviderRequest(a.client, zarzAmazonService, zarzAmazonProvider, asin, "/dl/amazeamazeamaze", payload)
 	if err != nil {
 		return nil, err
 	}
@@ -487,6 +487,9 @@ func (a *AmazonDownloader) DownloadByURL(amazonURL, outputDir, quality, filename
 func (a *AmazonDownloader) DownloadBySpotifyID(spotifyTrackID, outputDir, quality, filenameFormat, playlistName, playlistOwner string, includeTrackNumber bool, position int, spotifyTrackName, spotifyArtistName, spotifyAlbumName, spotifyAlbumArtist, spotifyReleaseDate, spotifyCoverURL string, spotifyTrackNumber, spotifyDiscNumber, spotifyTotalTracks int, embedMaxQualityCover bool, spotifyTotalDiscs int, spotifyCopyright, spotifyPublisher, spotifyComposer, metadataSeparator, isrcOverride, spotifyURL string,
 	useFirstArtistOnly bool, useSingleGenre bool, embedGenre bool,
 ) (string, error) {
+	if !zarzProviders[zarzAmazonProvider] {
+		return "", errNotWithThisPass // no need to look the song up
+	}
 
 	amazonURL, err := a.GetAmazonURLFromSpotify(spotifyTrackID)
 	if err != nil {
