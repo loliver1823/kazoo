@@ -1,10 +1,11 @@
 // When the check that a person is asking opens by itself. A home library can't
-// show it, so it opens on the PC of whoever is using Kazoo: once, not again and
-// again. A check left alone is not opened again for an hour. After one that
-// passed, the next comes when the pass has run out, but not within minutes: a
-// service that wants another check at once would only keep asking.
+// show it, so it opens on a PC someone is using: once, not again and again. A
+// check left alone is not opened again for an hour. A service may give one batch
+// of songs per check, so after a check that brought songs the next opens as soon
+// as it is needed. After one that brought none it waits: a service that wants
+// another check at once would only keep asking.
 const KEY = "kazoo_auto_check";
-const PRESENT_FOR = 60_000;
+export const PRESENT_FOR = 60_000;
 export const AFTER_UNFINISHED = 60 * 60_000;
 export const AFTER_PASSED = 15 * 60_000;
 
@@ -13,9 +14,10 @@ export interface LastAutoCheck {
     passed: boolean;
 }
 
-export function shouldOpenCheck(o: { needed: boolean; focused: boolean; lastInputAt: number; last: LastAutoCheck | null; now: number }): boolean {
-    if (!o.needed || !o.focused || !o.lastInputAt || o.now - o.lastInputAt > PRESENT_FOR) return false;
-    return !o.last || o.now - o.last.at >= (o.last.passed ? AFTER_PASSED : AFTER_UNFINISHED);
+export function checkIsDue(o: { last: LastAutoCheck | null; passWorked: boolean; now: number }): boolean {
+    if (!o.last) return true;
+    if (!o.last.passed) return o.now - o.last.at >= AFTER_UNFINISHED;
+    return o.passWorked || o.now - o.last.at >= AFTER_PASSED;
 }
 
 export function readLastCheck(): LastAutoCheck | null {

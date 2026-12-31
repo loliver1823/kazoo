@@ -1,10 +1,11 @@
 import { act, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ needed: true, connected: true, start: vi.fn() }))
-vi.mock('@/hooks/useDownloadProgress', () => ({ useDownloadProgress: () => ({ needs_person: mocks.needed }) }))
+const mocks = vi.hoisted(() => ({ needed: true, worked: false, connected: true, atPC: false, start: vi.fn() }))
+vi.mock('@/hooks/useDownloadProgress', () => ({ useDownloadProgress: () => ({ needs_person: mocks.needed, pass_worked: mocks.worked }) }))
 vi.mock('../../../wailsjs/go/main/App', () => ({
     HomeStatus: () => Promise.resolve({ connected: mocks.connected }),
+    SomeoneAtPC: () => Promise.resolve(mocks.atPC),
     StartVerification: () => { mocks.start(); return Promise.resolve() },
 }))
 vi.mock('@/lib/toast-with-sound', () => ({ toastWithSound: { info: vi.fn() } }))
@@ -24,6 +25,7 @@ describe('AutoCheck', () => {
         vi.useFakeTimers()
         localStorage.clear()
         mocks.needed = mocks.connected = focused = true
+        mocks.worked = mocks.atPC = false
         mocks.start.mockClear()
         vi.spyOn(document, 'hasFocus').mockImplementation(() => focused)
     })
@@ -56,6 +58,26 @@ describe('AutoCheck', () => {
         await waitActive(AFTER_PASSED - 30_000)
         expect(mocks.start).not.toHaveBeenCalled()
         await waitActive(60_000)
+        expect(mocks.start).toHaveBeenCalledTimes(1)
+    })
+
+    it('opens the next one at once after a check that brought songs', async () => {
+        noteCheck(true)
+        mocks.worked = true
+        render(<AutoCheck />)
+        await waitActive(2_000)
+        expect(mocks.start).toHaveBeenCalledTimes(1)
+    })
+
+    it('opens while another program is used, but only once', async () => {
+        focused = false
+        mocks.atPC = true
+        mocks.worked = true
+        render(<AutoCheck />)
+        await wait(1_500)
+        expect(mocks.start).toHaveBeenCalledTimes(1)
+        noteCheck(false) // left alone
+        await wait(AFTER_UNFINISHED - 60_000)
         expect(mocks.start).toHaveBeenCalledTimes(1)
     })
 

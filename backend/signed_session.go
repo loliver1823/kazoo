@@ -131,6 +131,10 @@ type signedSession struct {
 	personPassedAt time.Time
 	passRefusals   int
 	passRefused    bool
+	// given counts the songs that came with the current or last pass. A
+	// service may end a pass after a batch: then it worked, and the next check
+	// is worth asking for at once.
+	given atomic.Int32
 }
 
 const (
@@ -153,6 +157,7 @@ func (s *signedSession) verifyCooldownLocked() time.Duration {
 func (s *signedSession) verifySucceededLocked() {
 	s.verifyFailedAt, s.verifyFailures = time.Time{}, 0
 	s.passRefused = false
+	s.given.Store(0)
 	if s.verifyPrompted {
 		s.personPassedAt = time.Now()
 	}
@@ -576,7 +581,12 @@ func (s *signedSession) invalidate(used *signedSessionRecord) {
 		record.clearCredentials()
 		_ = s.saveLocked(record)
 		cleared = true
-		if s.personPassedAt.IsZero() || time.Since(s.personPassedAt) > passFreshFor {
+		if n := s.given.Load(); n > 0 {
+			s.passRefusals = 0 // used up, not refused
+			if !s.personPassedAt.IsZero() {
+				Notef("the %s pass ended after %d songs in %v", s.cfg.name, n, time.Since(s.personPassedAt).Round(time.Second))
+			}
+		} else if s.personPassedAt.IsZero() || time.Since(s.personPassedAt) > passFreshFor {
 			s.passRefusals = 0
 		} else if s.passRefusals++; s.passRefusals >= 2 {
 			s.refusedUntil, s.passRefused, s.passRefusals = time.Now().Add(passRefusedPause), true, 0

@@ -377,6 +377,8 @@ export function SetTracksSaved(arg1:Array<number>,arg2:boolean):Promise<void>;
 
 export function SkipDownloadItem(arg1:string,arg2:string):Promise<void>;
 
+export function SomeoneAtPC():Promise<boolean>;
+
 export function StartServe(arg1:string):Promise<void>;
 
 export function StartVerification():Promise<void>;

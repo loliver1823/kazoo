@@ -380,6 +380,9 @@ func zarzProviderRequest(client *http.Client, service, provider, resource, path 
 			if stage != service+" zarz download" {
 				return nil, zarzStatusError(stage, r)
 			}
+			if r.Status == http.StatusOK {
+				zarzSession.given.Add(1)
+			}
 			return r, nil
 		}
 		if r.Status == http.StatusTooManyRequests {

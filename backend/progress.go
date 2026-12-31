@@ -132,6 +132,8 @@ type ProgressInfo struct {
 	// NeedsPerson: a song waits for a check that only opens when someone is
 	// there (home server), and asking for one now makes sense.
 	NeedsPerson bool `json:"needs_person"`
+	// PassWorked: the last check brought songs, so another one will too.
+	PassWorked bool `json:"pass_worked"`
 }
 
 type DownloadQueueInfo struct {
@@ -330,6 +332,7 @@ func GetDownloadProgress() ProgressInfo {
 
 	return ProgressInfo{
 		NeedsPerson:     needsPerson,
+		PassWorked:      zarzSession.given.Load() > 0,
 		IsDownloading:   downloading,
 		MBDownloaded:    progress,
 		SpeedMBps:       speed,

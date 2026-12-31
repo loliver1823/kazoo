@@ -176,3 +176,32 @@ func TestAPassRefusedRightAfterTheCheckIsNotAskedForAgain(t *testing.T) {
 		t.Fatal("asked again")
 	}
 }
+
+// A service may give one batch of songs per check. A pass that ends after its
+// batch was used up, not refused: the next check is asked for as usual, however
+// often that happens.
+func TestAPassThatBroughtSongsIsUsedUpNotRefused(t *testing.T) {
+	resetVerificationState(t)
+	resetQueue(t)
+	f := newFakeZarz(t)
+	f.bootstrapSession = true
+	useFakeZarz(t, f)
+	t.Cleanup(func() { zarzSession.given.Store(0) })
+
+	for batch := range 4 {
+		if _, err := zarzSession.ensure(); err != nil {
+			t.Fatalf("batch %d: %v", batch, err)
+		}
+		if GetDownloadProgress().PassWorked {
+			t.Fatal("a new pass has brought nothing yet")
+		}
+		zarzSession.mu.Lock()
+		zarzSession.personPassedAt = time.Now()
+		zarzSession.mu.Unlock()
+		zarzSession.given.Add(27)
+		zarzSession.invalidate(nil)
+		if !GetDownloadProgress().PassWorked {
+			t.Fatal("the page is not told that the check brought songs")
+		}
+	}
+}

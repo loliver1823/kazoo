@@ -7,7 +7,7 @@ package main
 var homeLocalMethods = map[string]bool{
 	// The app itself.
 	"GetAppVersion": true, "CheckForUpdate": true, "ApplyUpdate": true, "Quit": true,
-	"LogStatusConsole": true, "GetServeCapabilities": true,
+	"LogStatusConsole": true, "GetServeCapabilities": true, "SomeoneAtPC": true,
 	// This PC's preferences. Settings combine them with the server's shared
 	// download settings (home_client.go).
 	"LoadSettings": true, "SaveSettings": true,

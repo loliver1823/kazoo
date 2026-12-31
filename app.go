@@ -489,6 +489,12 @@ func (a *App) StartVerification() {
 	backend.StartVerification()
 }
 
+// SomeoneAtPC reports whether this PC is being used right now, in any program,
+// and shows nothing full-screen: a check may then open by itself.
+func (a *App) SomeoneAtPC() bool {
+	return !a.serveMode && someoneAtPC(time.Minute)
+}
+
 // GetPendingVerification is the verification check waiting for the user, or
 // "" (for a frontend that connected after it opened).
 func (a *App) GetPendingVerification() string {

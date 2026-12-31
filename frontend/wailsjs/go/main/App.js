@@ -750,6 +750,10 @@ export function SkipDownloadItem(arg1, arg2) {
   return window['go']['main']['App']['SkipDownloadItem'](arg1, arg2);
 }
 
+export function SomeoneAtPC() {
+  return window['go']['main']['App']['SomeoneAtPC']();
+}
+
 export function StartServe(arg1) {
   return window['go']['main']['App']['StartServe'](arg1);
 }

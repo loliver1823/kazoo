@@ -1491,6 +1491,7 @@ export namespace backend {
 	    cooldown_message: string;
 	    cooldown_event_id: number;
 	    needs_person: boolean;
+	    pass_worked: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new ProgressInfo(source);
@@ -1508,6 +1509,7 @@ export namespace backend {
 	        this.cooldown_message = source["cooldown_message"];
 	        this.cooldown_event_id = source["cooldown_event_id"];
 	        this.needs_person = source["needs_person"];
+	        this.pass_worked = source["pass_worked"];
 	    }
 	}
 	export class QobuzArtistHit {

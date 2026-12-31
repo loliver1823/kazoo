@@ -12,6 +12,7 @@ export interface DownloadProgressInfo {
     cooldown_message?: string;
     cooldown_event_id?: number;
     needs_person?: boolean;
+    pass_worked?: boolean;
 }
 const feed = createPollFeed<DownloadProgressInfo>({
     initial: {
