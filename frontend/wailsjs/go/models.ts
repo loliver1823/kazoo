@@ -531,8 +531,6 @@ export namespace backend {
 	    fallback_from?: string;
 	    fallback_reason?: string;
 	    note?: string;
-	    retry_at?: number;
-	    retries?: number;
 	    people?: number[];
 	
 	    static createFrom(source: any = {}) {
@@ -578,8 +576,6 @@ export namespace backend {
 	        this.fallback_from = source["fallback_from"];
 	        this.fallback_reason = source["fallback_reason"];
 	        this.note = source["note"];
-	        this.retry_at = source["retry_at"];
-	        this.retries = source["retries"];
 	        this.people = source["people"];
 	    }
 	}

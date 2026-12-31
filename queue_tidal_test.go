@@ -39,8 +39,8 @@ func TestTidalCatalogueFillsInAMissingLink(t *testing.T) {
 		if have && (got.Status != backend.StatusCompleted || got.Source != "tidal" || gotURL != link) {
 			t.Fatalf("asked %v with %q; row = %s (%q)", *asked, gotURL, got.Status, got.ErrorMessage)
 		}
-		if !have && (got.Status != backend.StatusFailed || got.RetryAt == 0 || strings.Contains(strings.Join(*asked, " "), "tidal") || !strings.Contains(got.ErrorMessage, "tidal: not on Tidal")) {
-			t.Fatalf("asked %v; row = %s, retry %d (%q)", *asked, got.Status, got.RetryAt, got.ErrorMessage)
+		if !have && (got.Status != backend.StatusFailed || strings.Contains(strings.Join(*asked, " "), "tidal") || !strings.Contains(got.ErrorMessage, "tidal: not on Tidal")) {
+			t.Fatalf("asked %v; row = %s (%q)", *asked, got.Status, got.ErrorMessage)
 		}
 	}
 }

@@ -414,7 +414,6 @@ func (a *App) runDownloadQueue() {
 		}
 		item, ctx, end, ok := backend.ClaimNextQueued()
 		if !ok {
-			backend.RetryFailedDownloads(time.Now())
 			time.Sleep(1200 * time.Millisecond)
 			continue
 		}

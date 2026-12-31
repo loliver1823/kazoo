@@ -1,7 +1,7 @@
 // Download queue view: the session timer follows the wall clock on every
 // poll, and the paused / waiting banners follow the backend flags.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, cleanup, act } from '@testing-library/react'
+import { render, screen, cleanup, act, fireEvent } from '@testing-library/react'
 import { createElement } from 'react'
 
 const backend = vi.hoisted(() => ({
@@ -111,6 +111,29 @@ describe('DownloadQueueView', () => {
             expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', value)
             expect(screen.queryByText(/Preparing|resolving|tagging/i)).toBeNull()
         }
+    })
+
+    it('retries all failed songs, or all but the ones removed', async () => {
+        const row = (id: string, status: string) => ({ id, track_name: id, status, retry_at: 1 })
+        backend.GetDownloadQueue.mockResolvedValue(queueInfo({ failed_count: 2, queue: [row('Bad', 'failed'), row('Worse', 'failed'), row('Next', 'queued'), row('Done', 'completed')].map((r) => ({ ...r, progress: 1 })) }))
+        render(createElement(DownloadQueueView))
+        await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+        expect(screen.queryByText(/by itself/)).toBeNull()
+        const press = (name: string | RegExp) => act(async () => { fireEvent.click(screen.getByRole('button', { name })); await vi.advanceTimersByTimeAsync(0) })
+
+        await press(/^Retry all \(2\)$/)
+        expect(backend.RequeueDownloadItems).toHaveBeenLastCalledWith(['Bad', 'Worse'])
+        await press('Retry Bad')
+        expect(backend.RequeueDownloadItems).toHaveBeenLastCalledWith(['Bad'])
+        expect(screen.queryByRole('button', { name: 'Retry Next' })).toBeNull()
+
+        backend.GetDownloadQueue.mockResolvedValue(queueInfo({ failed_count: 1, queue: [row('Bad', 'failed')] }))
+        await press('Remove Worse from the queue')
+        expect(backend.RemoveDownloadItems).toHaveBeenLastCalledWith(['Worse'])
+        await press(/^Retry all \(1\)$/)
+        expect(backend.RequeueDownloadItems).toHaveBeenLastCalledWith(['Bad'])
+        // A button on a song does not also select it.
+        expect(screen.queryByText(/ selected$/)).toBeNull()
     })
 
     it('offers the backup while everything waits for the fast source, unless it takes no checks', async () => {

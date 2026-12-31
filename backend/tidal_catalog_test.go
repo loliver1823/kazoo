@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 type fakeTidalSong struct {
@@ -118,40 +117,21 @@ func TestFindTidalTrack(t *testing.T) {
 	}
 }
 
-func TestFailedSongsAreTriedAgain(t *testing.T) {
-	resetVerificationState(t)
-	f := newFakeZarz(t)
-	f.bootstrapSession = true
-	useFakeZarz(t, f)
-	resetQueue(t, DownloadItem{ID: "x", SpotifyID: "sp", Status: StatusQueued}, DownloadItem{ID: "old", SpotifyID: "sp2", Status: StatusFailed})
-	row := func() DownloadItem { return GetDownloadQueue().Queue[0] }
-
+func TestAFailedSongWaitsForSomeoneToRetryIt(t *testing.T) {
+	resetQueue(t, DownloadItem{ID: "x", SpotifyID: "sp", Status: StatusQueued}, DownloadItem{ID: "y", SpotifyID: "sp2", Status: StatusQueued})
 	FailDownloadItem("x", "not found")
-	at := time.Unix(row().RetryAt, 0)
-	if d := time.Until(at); d < 59*time.Minute || d > 61*time.Minute {
-		t.Fatalf("first retry in %v", d)
+	FailDownloadItem("y", "not found")
+	if q := GetDownloadQueue(); q.FailedCount != 2 || q.QueuedCount != 0 {
+		t.Fatalf("%d failed, %d queued", q.FailedCount, q.QueuedCount)
 	}
-	// Nobody is asked to do a check for a retry.
-	if n := RetryFailedDownloads(at.Add(time.Minute)); n != 0 {
-		t.Fatal("tried again without a session")
-	}
-	if _, err := zarzSession.ensure(); err != nil {
+	// Remove one, retry the rest.
+	if err := RemoveDownloadItems([]string{"y"}); err != nil {
 		t.Fatal(err)
 	}
-	if n := RetryFailedDownloads(at.Add(-time.Minute)); n != 0 {
-		t.Fatal("tried again too early")
+	if err := RequeueDownloadItems([]string{"x"}); err != nil {
+		t.Fatal(err)
 	}
-	for i := range failedRetryWaits {
-		at = time.Unix(row().RetryAt, 0)
-		if n := RetryFailedDownloads(at); n != 1 || row().Status != StatusQueued || row().Retries != i+1 {
-			t.Fatalf("retry %d: %d, %+v", i+1, n, row())
-		}
-		FailDownloadItem("x", "not found")
-	}
-	if row().RetryAt != 0 || row().Status != StatusFailed {
-		t.Fatalf("still trying: %+v", row())
-	}
-	if err := RequeueDownloadItems([]string{"x"}); err != nil || row().Retries != 0 {
-		t.Fatalf("Retry button: %v, %+v", err, row())
+	if q := GetDownloadQueue(); len(q.Queue) != 1 || q.Queue[0].ID != "x" || q.Queue[0].Status != StatusQueued || q.Queue[0].ErrorMessage != "" {
+		t.Fatalf("queue = %+v", q.Queue)
 	}
 }

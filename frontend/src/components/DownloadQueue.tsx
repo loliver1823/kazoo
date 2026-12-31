@@ -1,4 +1,4 @@
-import { formatRetry, formatWait } from "@/lib/wait";
+import { formatWait } from "@/lib/wait";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { X, Download, Loader2, CheckCircle2, XCircle, Clock, FileCheck, Trash2, HardDrive, Zap, Timer, FileDown, Pause, Play, RotateCcw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -44,11 +44,12 @@ const getStatusBadge = (status: string) => status === "failed"
 interface QueueRowProps {
     item: backend.DownloadItem;
     selected: boolean;
-    retryText: string;
     onRowClick: (id: string, e: React.MouseEvent) => void;
+    onRetry: (ids: string[]) => void;
+    onRemove: (ids: string[]) => void;
 }
 // One song. Memoised: a long queue redraws only the songs that changed.
-const QueueRow = memo(function QueueRow({ item, selected, retryText, onRowClick }: QueueRowProps) {
+const QueueRow = memo(function QueueRow({ item, selected, onRowClick, onRetry, onRemove }: QueueRowProps) {
     return (<div onClick={(e) => onRowClick(item.id, e)}
             className={`border rounded-lg p-3 transition-colors cursor-pointer select-none ${selected ? "bg-accent ring-1 ring-primary" : "hover:bg-muted/30"}`}>
             <div className="flex items-start gap-3">
@@ -72,6 +73,18 @@ const QueueRow = memo(function QueueRow({ item, selected, retryText, onRowClick 
                       </button>
                     )}
                     {getStatusBadge(item.status)}
+                    {item.status === "failed" && (
+                      <Button size="sm" variant="secondary" className="h-8 text-xs gap-1.5" aria-label={`Retry ${item.track_name}`}
+                        onClick={(e) => { e.stopPropagation(); onRetry([item.id]); }}>
+                        <RotateCcw className="h-3.5 w-3.5"/> Retry
+                      </Button>
+                    )}
+                    {(item.status === "failed" || item.status === "queued" || item.status === "skipped") && (
+                      <Button size="sm" variant="ghost" className="h-8 text-xs gap-1.5" aria-label={`Remove ${item.track_name} from the queue`} title="Remove from the queue"
+                        onClick={(e) => { e.stopPropagation(); onRemove([item.id]); }}>
+                        <X className="h-3.5 w-3.5"/> Remove
+                      </Button>
+                    )}
                   </div>
                 </div>
 
@@ -109,10 +122,6 @@ const QueueRow = memo(function QueueRow({ item, selected, retryText, onRowClick 
 
                 {item.status === "failed" && item.error_message && (<div className="mt-1.5 text-xs text-red-500 bg-red-50 dark:bg-red-950/20 rounded px-2 py-1">
                   {item.error_message}
-                </div>)}
-
-                {retryText && (<div className="mt-1 text-xs text-muted-foreground">
-                  {retryText}
                 </div>)}
 
 
@@ -243,32 +252,37 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
 
     // Failed/skipped items keep their metadata, so retry is just a requeue —
     // the backend runner picks them up again.
-    const retrySelected = async () => {
-        if (!retryable.length || retrying) return;
+    const unselect = useCallback((ids: string[]) => setSelected((prev) => new Set([...prev].filter((id) => !ids.includes(id)))), []);
+    const retry = useCallback(async (ids: string[]) => {
+        if (!ids.length) return;
         setRetrying(true);
         try {
-            await RequeueDownloadItems(retryable.map((i) => i.id));
-            setSelected(new Set());
+            await RequeueDownloadItems(ids);
+            unselect(ids);
         } catch (error) {
             toast.error(`Failed to retry: ${error}`);
         } finally {
             setRetrying(false);
             await refreshQueue();
         }
-    };
+    }, [unselect]);
+    const failedIDs = queueInfo.queue.filter((i) => i.status === "failed").map((i) => i.id);
 
+    const remove = useCallback(async (ids: string[]) => {
+        try {
+            await RemoveDownloadItems(ids);
+            unselect(ids);
+        } catch (error) {
+            toast.error(`Failed to remove: ${error}`);
+        }
+        await refreshQueue();
+    }, [unselect]);
     const removeSelected = async () => {
         if (!selectedItems.length) return;
         // An active download is cancelled and removed once it has stopped;
         // the call returns when that has happened.
         if (selectedItems.some((i) => i.status === "downloading")) toast.info("Stopping the download before removing it…");
-        try {
-            await RemoveDownloadItems(selectedItems.map((i) => i.id));
-            setSelected(new Set());
-        } catch (error) {
-            toast.error(`Failed to remove: ${error}`);
-        }
-        await refreshQueue();
+        await remove(selectedItems.map((i) => i.id));
     };
 
     // Everything waits for the fast source: a check opens the backup meanwhile.
@@ -284,6 +298,11 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-lg font-semibold hover:text-primary transition-colors cursor-pointer" title="Click to reset the queue" onClick={handleReset}>Download Queue</h2>
           <div className="flex items-center gap-2">
+            {failedIDs.length > 0 && (<Button variant="secondary" size="sm" className="h-8 text-xs gap-1.5" disabled={retrying} onClick={() => void retry(failedIDs)}
+              title="Put every failed song back in the queue">
+              <RotateCcw className="h-3.5 w-3.5"/>
+              Retry all ({failedIDs.length})
+            </Button>)}
             <Button variant="ghost" size="sm" className="h-7 text-xs gap-1.5" onClick={togglePause}
               title={queueInfo.paused ? "Resume downloads" : "Pause all downloads (current file finishes first)"}>
               {queueInfo.paused ? <Play className="h-3 w-3"/> : <Pause className="h-3 w-3"/>}
@@ -345,7 +364,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
         {selected.size > 0 && (
           <div className="flex items-center gap-2 mt-3 rounded-lg bg-accent/60 border px-3 py-2 text-sm">
             <span className="text-muted-foreground">{selected.size} selected</span>
-            <Button size="sm" variant="secondary" className="h-7 text-xs gap-1.5" disabled={!retryable.length || retrying} onClick={retrySelected}>
+            <Button size="sm" variant="secondary" className="h-7 text-xs gap-1.5" disabled={!retryable.length || retrying} onClick={() => void retry(retryable.map((i) => i.id))}>
               <RotateCcw className="h-3 w-3"/> Retry ({retryable.length})
             </Button>
             <Button size="sm" variant="ghost" className="h-7 text-xs gap-1.5" onClick={removeSelected}>
@@ -422,8 +441,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
           </div>) : filteredQueue.length === 0 ? (<div className="text-center py-12 text-muted-foreground">
              <p>No downloads with status "{filterStatus}"</p>
              <Button variant="link" onClick={() => setFilterStatus("all")}>Clear filter</Button>
-            </div>) : (filteredQueue.map((item) => (<QueueRow key={item.id} item={item} selected={selected.has(item.id)} onRowClick={onRowClick}
-            retryText={item.status !== "failed" || !item.retry_at ? "" : item.retry_at > nowSecs ? `Tries again by itself in ${formatRetry(item.retry_at - nowSecs)}` : "Tries again by itself with your next downloads"}/>)))}
+            </div>) : (filteredQueue.map((item) => (<QueueRow key={item.id} item={item} selected={selected.has(item.id)} onRowClick={onRowClick} onRetry={retry} onRemove={remove}/>)))}
           {hiddenDone > 0 && (
             <button type="button" onClick={() => setShowAllDone(true)}
               className="w-full text-center text-sm text-muted-foreground hover:text-foreground py-2 rounded-lg border border-dashed cursor-pointer transition-colors">
