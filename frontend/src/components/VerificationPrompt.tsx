@@ -6,6 +6,7 @@ import { GetPendingVerification, HomeStatus, SubmitVerificationGrant } from "../
 import { BrowserOpenURL, EventsOff, EventsOn } from "../../wailsjs/runtime/runtime";
 import { toastWithSound as toast } from "@/lib/toast-with-sound";
 import { takeCheckRequest } from "@/lib/verification";
+import { noteCheck } from "@/lib/auto-check";
 
 // Community download verification. The backend opens the check in the
 // browser and collects the result itself (from the callback, or for zarz
@@ -36,6 +37,7 @@ export function VerificationPrompt() {
         });
         EventsOn("community:verified", () => {
             setTarget(null);
+            noteCheck(true);
             toast.success("Verification complete - downloads unlocked");
         });
         EventsOn("community:verify-failed", (message: string) => {

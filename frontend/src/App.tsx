@@ -20,6 +20,7 @@ import { ArtistInfo } from "@/components/ArtistInfo";
 import { DownloadQueue, QueuePage } from "@/components/DownloadQueue";
 import { CooldownBanner } from "@/components/CooldownBanner";
 import { VerificationPrompt } from "@/components/VerificationPrompt";
+import { AutoCheck } from "@/components/AutoCheck";
 import { HomeBanner } from "@/components/HomeBanner";
 import { PageErrorBoundary } from "@/components/PageErrorBoundary";
 import { Spinner } from "@/components/ui/spinner";
@@ -540,6 +541,7 @@ function AppContent() {
 
             <CooldownBanner />
             <VerificationPrompt />
+            <AutoCheck />
             <HomeBanner />
 
 

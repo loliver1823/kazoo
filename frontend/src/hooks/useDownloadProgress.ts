@@ -11,6 +11,7 @@ export interface DownloadProgressInfo {
     cooldown_secs?: number;
     cooldown_message?: string;
     cooldown_event_id?: number;
+    needs_person?: boolean;
 }
 const feed = createPollFeed<DownloadProgressInfo>({
     initial: {

@@ -153,6 +153,27 @@ func ResumeAfterCheck() {
 	downloadQueueLock.Unlock()
 }
 
+// needsPersonLocked reports whether a song waits for someone to start the
+// check, also while others still download. Not while the queue is paused, a
+// check was just asked for or the service wants no more of them. The caller
+// holds downloadQueueLock.
+func needsPersonLocked(nowMs int64) bool {
+	if !ChecksNeedAPerson.Load() || checkWanted.Load() || IsQueuePaused() || checksRefused(nowMs) {
+		return false
+	}
+	parkedMu.Lock()
+	defer parkedMu.Unlock()
+	for i := range downloadQueue {
+		if downloadQueue[i].Status != StatusQueued {
+			continue
+		}
+		if p := parkedItems[downloadQueue[i].ID]; p.person && !p.limit && p.untilMs > nowMs {
+			return true
+		}
+	}
+	return false
+}
+
 func unparkItem(id string) {
 	parkedMu.Lock()
 	delete(parkedItems, id)

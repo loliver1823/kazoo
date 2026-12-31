@@ -92,6 +92,7 @@ func TestAHomeServerOpensACheckOnlyWhenSomeoneAsks(t *testing.T) {
 	browser, _ := useFakeZarz(t, f)
 	ChecksNeedAPerson.Store(true)
 	t.Cleanup(func() { ChecksNeedAPerson.Store(false); checkWanted.Store(false) })
+	changeLimits(func(l *serviceLimitState) { l.RefusedUntil = 0 }) // left by other tests
 
 	for range parkMaxRounds + 2 {
 		_, err := zarzSession.ensure()
@@ -108,6 +109,18 @@ func TestAHomeServerOpensACheckOnlyWhenSomeoneAsks(t *testing.T) {
 	if q := GetDownloadQueue(); q.Queue[0].Status != StatusQueued || !q.NeedsCheck || q.CooldownMessage != parkPersonMessage {
 		t.Fatalf("%s, needs check %v, %q", q.Queue[0].Status, q.NeedsCheck, q.CooldownMessage)
 	}
+	if !GetDownloadProgress().NeedsPerson {
+		t.Fatal("the page is not told that a song waits for a person")
+	}
+	SetQueuePaused(true)
+	paused := GetDownloadProgress().NeedsPerson
+	SetQueuePaused(false)
+	changeLimits(func(l *serviceLimitState) { l.RefusedUntil = time.Now().Add(time.Hour).Unix() })
+	refused := GetDownloadProgress().NeedsPerson
+	changeLimits(func(l *serviceLimitState) { l.RefusedUntil = 0 })
+	if paused || refused {
+		t.Fatalf("asks for a person while paused (%v) or refused (%v)", paused, refused)
+	}
 
 	// A request nobody needed any more has lapsed.
 	StartVerification()
@@ -119,6 +132,9 @@ func TestAHomeServerOpensACheckOnlyWhenSomeoneAsks(t *testing.T) {
 	StartVerification()
 	if parkedUntil("x", getCurrentTimeMillis()) != 0 {
 		t.Fatal("the song still waits")
+	}
+	if GetDownloadProgress().NeedsPerson {
+		t.Fatal("still asks for a person after someone started the check")
 	}
 	if _, err := zarzSession.ensure(); err != nil || browser.count() != 1 {
 		t.Fatalf("after asking: %v, %d checks", err, browser.count())

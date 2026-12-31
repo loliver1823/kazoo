@@ -129,6 +129,9 @@ type ProgressInfo struct {
 	CooldownSecs    int     `json:"cooldown_secs"`
 	CooldownMessage string  `json:"cooldown_message"`
 	CooldownEventID int64   `json:"cooldown_event_id"`
+	// NeedsPerson: a song waits for a check that only opens when someone is
+	// there (home server), and asking for one now makes sense.
+	NeedsPerson bool `json:"needs_person"`
 }
 
 type DownloadQueueInfo struct {
@@ -312,6 +315,7 @@ func GetDownloadProgress() ProgressInfo {
 	now := getCurrentTimeMillis()
 	downloadQueueLock.RLock()
 	cdUntilMs, cdMessage := queueWaitLocked(now)
+	needsPerson := needsPersonLocked(now)
 	downloadQueueLock.RUnlock()
 	cooldownLock.RLock()
 	cdEventID := cooldownEventID
@@ -325,6 +329,7 @@ func GetDownloadProgress() ProgressInfo {
 	}
 
 	return ProgressInfo{
+		NeedsPerson:     needsPerson,
 		IsDownloading:   downloading,
 		MBDownloaded:    progress,
 		SpeedMBps:       speed,

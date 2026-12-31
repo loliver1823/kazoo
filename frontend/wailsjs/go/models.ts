@@ -1490,6 +1490,7 @@ export namespace backend {
 	    cooldown_secs: number;
 	    cooldown_message: string;
 	    cooldown_event_id: number;
+	    needs_person: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new ProgressInfo(source);
@@ -1506,6 +1507,7 @@ export namespace backend {
 	        this.cooldown_secs = source["cooldown_secs"];
 	        this.cooldown_message = source["cooldown_message"];
 	        this.cooldown_event_id = source["cooldown_event_id"];
+	        this.needs_person = source["needs_person"];
 	    }
 	}
 	export class QobuzArtistHit {
@@ -1778,6 +1780,7 @@ export namespace backend {
 		    return a;
 		}
 	}
+	
 	
 	export class SpotifyProfile {
 	    id: string;

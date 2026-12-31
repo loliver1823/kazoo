@@ -365,7 +365,7 @@ export function DownloadQueueView({ onClose }: { onClose?: () => void }) {
                 : queueInfo.cooldown_message.includes("no more tries")
                 ? `The check service says there were too many tries. Kazoo goes on by itself in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : queueInfo.cooldown_message.includes("someone")
-                ? "These tracks need a quick check that a person is asking. It opens when you press the button."
+                ? "These tracks need a quick check that a person is asking. It opens once by itself while you use Kazoo, or when you press the button."
                 : queueInfo.needs_check
                 ? `These tracks need a quick check in the browser. Kazoo asks again in ${formatWait(queueInfo.cooldown_secs || 0)}.`
                 : `No source can deliver these tracks right now. Kazoo tries again in ${formatWait(queueInfo.cooldown_secs || 0)}.`}

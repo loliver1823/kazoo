@@ -187,6 +187,13 @@ func (s *signedSession) noteRefusal() {
 	changeLimits(func(l *serviceLimitState) { l.RefusedUntil, l.PassRefused = until, passRefused })
 }
 
+// checksRefused reports whether the check service wants to be left alone.
+func checksRefused(nowMs int64) bool {
+	limitsMu.Lock()
+	defer limitsMu.Unlock()
+	return limits.RefusedUntil*1000 > nowMs
+}
+
 // GetServiceLimits is what the services allow now.
 func GetServiceLimits(now time.Time) ServiceLimits {
 	limitsMu.Lock()
